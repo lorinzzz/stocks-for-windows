@@ -1,0 +1,39 @@
+// WP3-C OWNED FILE (theme + search overlay). Replace the TODO bodies; keep the
+// exported names and signatures (main.slint wires to them). You may add
+// properties/callbacks but not rename/remove these. Do not edit other files.
+//
+// Token values are fixed by docs/design-spec.md §3 (dark only).
+
+import { RowData } from "common.slint";
+
+export global Theme {
+    // Spec §3 tokens — keep these names.
+    out property <color> window-bg: #1E1E20;
+    out property <color> panel-bg: #232326;
+    out property <color> elevated-card: #2A2A2D;
+    out property <color> separator: #38383A;
+    out property <color> text-primary: #F5F5F7;
+    out property <color> text-secondary: #98989D;
+    out property <color> gain: #30D158;
+    out property <color> loss: #FF453A;
+    out property <color> accent: #0A84FF;
+    // accent at 18% over panel-bg (spec §3 SelectionFill)
+    out property <color> selection-fill: #1F354D;
+
+    // TODO(WP3-C): Segoe UI Variable font stack helpers (Display/Text) if
+    // Slint exposes them, per spec §4.
+}
+
+// Floating search overlay per spec §2 (search field): results list with
+// symbol + name + exchange, + button, Esc/✕ closes.
+export component SearchOverlay inherits Rectangle {
+    in property <[RowData]> results;
+    in property <string> query;
+    callback query-changed(string);
+    callback add-requested(string);
+    callback close();
+
+    background: #B4000000; // TODO(WP3-C): dimmed backdrop + elevated panel per spec
+    // TODO(WP3-C): centered elevated panel, text field bound to query-changed,
+    // result rows with add buttons calling add-requested(symbol), Esc => close().
+}

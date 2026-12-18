@@ -1,10 +1,78 @@
+// ORCHESTRATOR-OWNED app shell. Work-package agents must NOT edit this file;
+// request contract changes in your final report instead.
+//
+// Wiring summary:
+// - Sidebar (ui/sidebar.slint, WP3-A) and DetailPane (ui/detail.slint, WP3-B)
+//   plus Theme/SearchOverlay (ui/theme.slint, WP3-C) are imported below.
+// - Rust (integration, WP4) writes the `in-out` state and implements the
+//   callbacks at the bottom; the display rules live in src/data (WP2).
+
+import { Theme, SearchOverlay } from "theme.slint";
+import { Sidebar } from "sidebar.slint";
+import { DetailPane } from "detail.slint";
+import { RowData, PointData } from "common.slint";
+
 export component MainWindow inherits Window {
     title: "Stocks";
     preferred-width: 1000px;
     preferred-height: 680px;
-    background: #1E1E20;
+    background: Theme.window-bg;
 
-    Rectangle {
-        background: #1E1E20;
+    // --- app state (Rust writes; UI reads) ---
+    in-out property <string> watchlist-name: "My Symbols";
+    in-out property <int> selected-index;
+    in-out property <string> selected-symbol;
+    in-out property <string> detail-name;
+    in-out property <string> detail-exchange;
+    in-out property <string> detail-price;
+    in-out property <string> detail-change;
+    in-out property <bool> detail-gain: true;
+    in-out property <string> detail-secondary;
+    in-out property <int> selected-range;       // index into ChartRange::ALL
+    in-out property <bool> search-open: false;
+    in-out property <[RowData]> rows;
+    in-out property <[RowData]> search-results;
+    in-out property <[PointData]> detail-series;
+    in-out property <string> detail-series-commands;
+
+    // --- UI -> Rust ---
+    callback row-selected(int);
+    callback remove-requested(int);
+    callback range-selected(int);
+    callback search-query-changed(string);
+    callback search-add-requested(string);
+    callback search-close();
+    callback refresh();
+
+    HorizontalLayout {
+        Sidebar {
+            watchlist-name: root.watchlist-name;
+            rows: root.rows;
+            selected-index: root.selected-index;
+            row-selected(i) => { root.row-selected(i); }
+            remove-requested(i) => { root.remove-requested(i); }
+            search-clicked => { root.search-open = true; }
+        }
+
+        DetailPane {
+            symbol: root.selected-symbol;
+            name: root.detail-name;
+            exchange-currency: root.detail-exchange;
+            price: root.detail-price;
+            change: root.detail-change;
+            gain: root.detail-gain;
+            secondary: root.detail-secondary;
+            range-index: root.selected-range;
+            series: root.detail-series;
+            series-commands: root.detail-series-commands;
+            range-selected(i) => { root.selected-range = i; root.range-selected(i); }
+        }
+    }
+
+    if root.search-open : SearchOverlay {
+        results: root.search-results;
+        query-changed(s) => { root.search-query-changed(s); }
+        add-requested(sym) => { root.search-add-requested(sym); }
+        close => { root.search-open = false; root.search-close(); }
     }
 }

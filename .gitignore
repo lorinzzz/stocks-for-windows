@@ -1,6 +1,7 @@
 /target
 *.pdb
 .DS_Store
+.agents/
 .opencode/*
 !.opencode/skills/
 !.opencode/skills/**

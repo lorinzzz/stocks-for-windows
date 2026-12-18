@@ -7,7 +7,10 @@ edition = "2021"
 slint = "1.19"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"], default-features = false }
+chrono = "0.4"
+dirs = "6"
+thiserror = "2"
 
 [build-dependencies]
 slint-build = "1.19"

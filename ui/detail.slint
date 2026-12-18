@@ -1,0 +1,33 @@
+// WP3-B OWNED FILE (detail pane). Replace the TODO body; keep the exported
+// name and signatures (main.slint wires to them). Do not edit other files.
+//
+// Build per docs/design-spec.md §1-§6: detail header (symbol, name,
+// exchange-currency, large price ~28px, change colored by gain, secondary
+// extended-hours line); range selector 1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL
+// (labels fixed, from ChartRange::label order; selected = accent, click =>
+// range-selected(index)); line chart from `series` colored by gain,
+// baseline dotted separator, y-axis labels in text-secondary, hover
+// crosshair snapping to nearest point. Chart area ≈45% of pane height,
+// news placeholder cards fill the rest per spec.
+
+import { Theme } from "theme.slint";
+import { PointData } from "common.slint";
+
+export component DetailPane inherits Rectangle {
+    in property <string> symbol;
+    in property <string> name;
+    in property <string> exchange-currency;
+    in property <string> price;
+    in property <string> change;
+    in property <bool> gain;
+    in property <string> secondary;
+    in property <int> range-index;
+    in property <[PointData]> series;
+    // Precomputed path commands for the price polyline (Slint Path.commands
+    // is a string; Rust builds it at integration). May be empty in previews.
+    in property <string> series-commands;
+    callback range-selected(int);
+
+    background: Theme.window-bg;
+    // TODO(WP3-B): full detail pane per spec.
+}

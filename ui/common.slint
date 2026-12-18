@@ -1,0 +1,20 @@
+// ORCHESTRATOR-OWNED shared UI structs. Agents must not edit this file.
+// RowData = one watchlist row (sidebar) or one search result.
+export struct RowData {
+    symbol: string,
+    name: string,
+    price: string,
+    change: string,      // primary change text per the active mode
+    secondary: string,    // extended-hours line; empty during regular hours
+    gain: bool,
+    spark: [float],
+    // Precomputed SVG-style path commands for the sparkline polyline
+    // (Slint Path.commands is a string; Rust builds it at integration).
+    spark-commands: string,
+}
+
+// One point of the detail-chart series.
+export struct PointData {
+    t-ms: int,
+    price: float,
+}

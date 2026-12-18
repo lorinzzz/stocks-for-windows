@@ -1,0 +1,25 @@
+// WP3-A OWNED FILE (sidebar). Replace the TODO body; keep the exported name
+// and signatures (main.slint wires to them — you may add private helpers but
+// not rename/remove these). Do not edit other files.
+//
+// Build per docs/design-spec.md §1-§5: 260px panel; watchlist header with
+// name; search field (click => search-clicked()); scrollable virtualized
+// rows (56px) from `rows`; selected highlight via selection-fill + accent;
+// hover reveals remove action; pinned "Business News" entry at the bottom;
+// Up/Down keyboard navigation; sparkline drawn from `spark` per row,
+// colored gain/loss. Placeholder rows in the stub compile but render nothing.
+
+import { Theme } from "theme.slint";
+import { RowData } from "common.slint";
+
+export component Sidebar inherits Rectangle {
+    in property <string> watchlist-name;
+    in property <[RowData]> rows;
+    in property <int> selected-index;
+    callback row-selected(int);
+    callback remove-requested(int);
+    callback search-clicked();
+
+    background: Theme.panel-bg;
+    // TODO(WP3-A): full sidebar per spec.
+}
