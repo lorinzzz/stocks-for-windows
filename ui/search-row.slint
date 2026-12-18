@@ -1,0 +1,27 @@
+// FW2-C OWNED FILE (search result row). Replace the TODO body; keep the
+// exported component name and these in-properties/callbacks exactly (you may
+// add private helpers). Do not edit other files.
+//
+// Apple reference (docs/reference-notes.md §3): one search result row,
+// ~66px, two lines:
+//   line 1: circled add-state control (blue + in light ring, or blue filled
+//           circle with white check when already added) · bold ticker ·
+//           gray small-caps EXCHANGE · CURRENCY · right-aligned bold price
+//           + plain colored change text (NO pill)
+//   line 2: gray company name
+// Selected/highlighted row renders a gray rounded-rect background.
+// The + fires add-requested(symbol); the whole row fires selected().
+
+import { Theme } from "theme.slint";
+import { RowData } from "common.slint";
+
+export component SearchResultRow inherits Rectangle {
+    in property <RowData> result;
+    in property <bool> added;        // true -> checkmark state instead of +
+    in property <bool> highlighted;  // gray rounded background
+    callback add-requested(string);
+    callback selected();
+
+    background: transparent;
+    // TODO(FW2-C): full row per the reference.
+}

@@ -802,6 +802,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         candles.push(Candle {
             t_ms: normalize_ts_ms(*t_s),
             price: *price,
+            volume: None,
         });
     }
     candles.sort_by_key(|c| c.t_ms);
@@ -1208,14 +1209,16 @@ mod tests {
             view.candles[0],
             Candle {
                 t_ms: 1_797_498_000_000,
-                price: 328.05
+                price: 328.05,
+                volume: None,
             }
         );
         assert_eq!(
             *view.candles.last().unwrap(),
             Candle {
                 t_ms: 1_797_555_597_000,
-                price: 329.6835
+                price: 329.6835,
+                volume: None,
             }
         );
 
@@ -1300,14 +1303,16 @@ mod tests {
             q.spark[0],
             Candle {
                 t_ms: 1_797_517_800_000,
-                price: 325.3949890136719
+                price: 325.3949890136719,
+                volume: None,
             }
         );
         assert_eq!(
             *q.spark.last().unwrap(),
             Candle {
                 t_ms: 1_797_540_900_000,
-                price: 328.70001220703125
+                price: 328.70001220703125,
+                volume: None,
             }
         );
         assert!(q
@@ -1472,11 +1477,13 @@ mod tests {
             vec![
                 Candle {
                     t_ms: et_ms(2, 9 * 3_600 + 35 * 60),
-                    price: 10.2
+                    price: 10.2,
+                    volume: None,
                 },
                 Candle {
                     t_ms: et_ms(2, 9 * 3_600 + 40 * 60),
-                    price: 10.6
+                    price: 10.6,
+                    volume: None,
                 }
             ]
         );
@@ -1537,11 +1544,13 @@ mod tests {
             vec![
                 Candle {
                     t_ms: et_ms(3, 9 * 3_600 + 35 * 60),
-                    price: 20.0
+                    price: 20.0,
+                    volume: None,
                 },
                 Candle {
                     t_ms: et_ms(3, 9 * 3_600 + 40 * 60),
-                    price: 19.5
+                    price: 19.5,
+                    volume: None,
                 }
             ]
         );
@@ -1623,11 +1632,13 @@ mod tests {
             vec![
                 Candle {
                     t_ms: t0 * 1000,
-                    price: 10.5
+                    price: 10.5,
+                    volume: None,
                 },
                 Candle {
                     t_ms: (t0 + 300) * 1000,
-                    price: 11.0
+                    price: 11.0,
+                    volume: None,
                 }
             ]
         );
@@ -1883,6 +1894,7 @@ mod tests {
             candles: vec![Candle {
                 t_ms: et_ms(3, REG_OPEN_S + 300),
                 price: 1.0,
+                volume: None,
             }],
             ..Default::default()
         };

@@ -14,7 +14,7 @@ use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
 use crate::store::WatchlistStore;
-use crate::{MainWindow, PointData, RowData};
+use crate::{ListCheck, MainWindow, PointData, RowData, StatItem};
 use slint::{
     ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, invoke_from_event_loop,
 };
@@ -67,8 +67,8 @@ struct RowPrepared {
     currency: String,
 }
 
-fn prepare_row(q: &QuoteSnapshot) -> RowPrepared {
-    let display = session::row_display(q, ChangeMode::PercentageChange);
+fn prepare_row(q: &QuoteSnapshot, mode: ChangeMode) -> RowPrepared {
+    let display = session::row_display(q, mode);
     let prices: Vec<f64> = q.spark.iter().map(|c| c.price).collect();
     RowPrepared {
         symbol: q.symbol.clone(),
@@ -108,24 +108,49 @@ struct SeriesPrepared {
     commands: String,
     points: Vec<(i32, f32)>,
     hover_labels: Vec<String>,
+    hover_dates: Vec<String>,
+    hover_prices: Vec<String>,
     axis_labels: Vec<String>,
     axis_x_labels: Vec<String>,
+    volume_bars: Vec<f32>,
 }
 
 fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
     let prices: Vec<f64> = series.candles.iter().map(|c| c.price).collect();
-    // Hover labels: compact readouts, e.g. "Mon, 4:00 PM  231.45".
+    // Hover labels: legacy full readout plus the FW2-B two-line split
+    // (bold date line / blue price line).
+    let hover_dates: Vec<String> = series
+        .candles
+        .iter()
+        .map(|c| session::format_hover(c.t_ms, series.range, offset_sec))
+        .collect();
+    let hover_prices: Vec<String> = series
+        .candles
+        .iter()
+        .map(|c| session::format_price(c.price))
+        .collect();
     let hover_labels = series
         .candles
         .iter()
-        .map(|c| {
-            format!(
-                "{}  {}",
-                session::format_hover(c.t_ms, series.range, offset_sec),
-                session::format_price(c.price)
-            )
-        })
+        .enumerate()
+        .map(|(i, _)| format!("{}  {}", hover_dates[i], hover_prices[i]))
         .collect();
+    // Volume band: normalized 0..1 bar heights; empty when no volume data.
+    let raw_volumes: Vec<f64> = series.candles.iter().filter_map(|c| c.volume).collect();
+    let volume_bars: Vec<f32> = if raw_volumes.is_empty() {
+        Vec::new()
+    } else {
+        let vmax = raw_volumes.iter().cloned().fold(0.0f64, f64::max);
+        series
+            .candles
+            .iter()
+            .map(|c| {
+                c.volume
+                    .map(|v| if vmax > 0.0 { (v / vmax) as f32 } else { 0.0 })
+                    .unwrap_or(0.0)
+            })
+            .collect()
+    };
     SeriesPrepared {
         commands: path_commands(&prices, 100.0, 100.0),
         points: series
@@ -138,8 +163,11 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
             })
             .collect(),
         hover_labels,
+        hover_dates,
+        hover_prices,
         axis_labels: axis_labels(&prices),
         axis_x_labels: axis_x_labels(series, offset_sec),
+        volume_bars,
     }
 }
 
@@ -257,7 +285,7 @@ fn set_search_results(app: &MainWindow, prepared: Vec<RowPrepared>) {
 }
 
 fn update_detail_header(app: &MainWindow, q: &QuoteSnapshot) {
-    let display = session::row_display(q, ChangeMode::PercentageChange);
+    let display = session::row_display(q, ChangeMode::default());
     app.set_detail_name(q.name.clone().into());
     let exch = if q.exchange.is_empty() {
         q.currency.clone()
@@ -297,6 +325,14 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
     let hover: ModelRc<SharedString> =
         ModelRc::new(VecModel::from(s.hover_labels.iter().map(Into::into).collect::<Vec<_>>()));
     app.set_detail_hover_labels(hover);
+    let hover_dates: ModelRc<SharedString> =
+        ModelRc::new(VecModel::from(s.hover_dates.iter().map(Into::into).collect::<Vec<_>>()));
+    app.set_detail_hover_dates(hover_dates);
+    let hover_prices: ModelRc<SharedString> =
+        ModelRc::new(VecModel::from(s.hover_prices.iter().map(Into::into).collect::<Vec<_>>()));
+    app.set_detail_hover_prices(hover_prices);
+    let volumes: ModelRc<f32> = ModelRc::new(VecModel::from(s.volume_bars.clone()));
+    app.set_detail_volume_bars(volumes);
     let axis: ModelRc<SharedString> =
         ModelRc::new(VecModel::from(s.axis_labels.iter().map(Into::into).collect::<Vec<_>>()));
     app.set_detail_axis_labels(axis);
@@ -304,7 +340,26 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
         s.axis_x_labels.iter().map(Into::into).collect::<Vec<_>>(),
     ));
     app.set_detail_axis_x_labels(axis_x);
+    // Stats grid placeholder: labels with dash values until the quote
+    // endpoint (FW2-F) supplies the data.
+    let stats: ModelRc<StatItem> = ModelRc::new(VecModel::from(
+        STATS_LABELS
+            .iter()
+            .map(|l| StatItem {
+                label: (*l).into(),
+                value: session::DASH.into(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    app.set_detail_stats(stats);
 }
+
+/// Stats grid labels, column-major (docs/reference-notes.md §4):
+/// Open/High/Low | Vol/P-E/Mkt Cap | 52W H/L/Avg Vol | Yield/Beta/EPS.
+const STATS_LABELS: [&str; 12] = [
+    "Open", "Vol", "52W H", "Yield", "High", "P-E", "52W L", "Beta", "Low", "Mkt Cap", "Avg Vol",
+    "EPS",
+];
 
 // ---------------------------------------------------------------------------
 // App entry
@@ -316,6 +371,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
     let client = Arc::new(YahooClient::new());
     let snapshots: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(HashMap::new()));
+    // Global watchlist change display mode (FW2-D: cycles on badge click).
+    let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
     // (last refresh ms, current interval ms)
     let last_refresh: Shared<(i64, u64)> = Arc::new(Mutex::new((0, REGULAR_REFRESH_MS)));
     let (tx, rx) = mpsc::channel::<Request>();
@@ -437,6 +494,207 @@ pub fn run() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // ---- FW2 menu / dialog handlers (watchlist management) -----------------
+
+    // Rebuild sidebar rows from cached snapshots without a network refresh.
+    let rebuild = |app: &MainWindow, store: &Shared<WatchlistStore>,
+                   snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+                   change_mode: &Shared<ChangeMode>| {
+        let st = store.lock().unwrap();
+        let mode = *change_mode.lock().unwrap();
+        let map = snapshots.lock().unwrap();
+        let prepared: Vec<RowPrepared> = st
+            .current()
+            .symbols
+            .iter()
+            .map(|sym| {
+                map.get(sym)
+                    .map(|q| prepare_row(q, mode))
+                    .unwrap_or_else(|| placeholder_row(sym))
+            })
+            .collect();
+        app.set_watchlist_name(st.current().name.clone().into());
+        drop(map);
+        drop(st);
+        set_rows(app, prepared);
+    };
+
+    // Populate the checks model: every list with the active one checked.
+    let list_checks = |store: &Shared<WatchlistStore>| -> Vec<ListCheck> {
+        let st = store.lock().unwrap();
+        st.lists()
+            .iter()
+            .enumerate()
+            .map(|(i, l)| ListCheck {
+                name: l.name.clone().into(),
+                checked: i == st.current_index(),
+            })
+            .collect()
+    };
+
+    // User-list names excluding "My Symbols" (Manage dialog space).
+    let manageable_names = |store: &Shared<WatchlistStore>| -> Vec<String> {
+        let st = store.lock().unwrap();
+        st.lists().iter().skip(1).map(|l| l.name.clone()).collect()
+    };
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let weak = app.as_weak();
+        app.on_change_mode_clicked(move || {
+            let app = weak.unwrap();
+            let mut mode = change_mode.lock().unwrap();
+            *mode = mode.next();
+            let mode = *mode;
+            drop(mode);
+            rebuild(&app, &store, &snapshots, &change_mode);
+        });
+    }
+
+    {
+        let store = store.clone();
+        let weak = app.as_weak();
+        app.on_watchlist_menu_clicked(move || {
+            let app = weak.unwrap();
+            let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from(list_checks(&store)));
+            app.set_watchlist_checks(checks);
+            app.set_watchlist_menu_open(true);
+        });
+    }
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_select_list(move |i| {
+            let app = weak.unwrap();
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                st.set_current(i.max(0) as usize);
+                let _ = st.save();
+                st.current().symbols.clone()
+            };
+            rebuild(&app, &store, &snapshots, &change_mode);
+            tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_new_list_submitted(move |name| {
+            let app = weak.unwrap();
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                st.new_list(&name);
+                // Switch to the newly created (last user) list.
+                let new_idx = st.lists().len().saturating_sub(1);
+                st.set_current(new_idx);
+                let _ = st.save();
+                st.current().symbols.clone()
+            };
+            rebuild(&app, &store, &snapshots, &change_mode);
+            tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let weak = app.as_weak();
+        app.on_list_renamed(move |i, name| {
+            let app = weak.unwrap();
+            // `i` is in Manage-dialog space (user lists) -> store index + 1.
+            let store_idx = i.max(0) as usize + 1;
+            {
+                let mut st = store.lock().unwrap();
+                st.rename_list(store_idx, &name);
+                let _ = st.save();
+            }
+            let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+                manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
+            ));
+            app.set_manageable_list_names(names);
+            rebuild(&app, &store, &snapshots, &change_mode);
+        });
+    }
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_list_deleted(move |i| {
+            let app = weak.unwrap();
+            let store_idx = i.max(0) as usize + 1;
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                st.remove_list(store_idx);
+                let _ = st.save();
+                st.current().symbols.clone()
+            };
+            let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+                manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
+            ));
+            app.set_manageable_list_names(names);
+            app.set_managed_selected_index(0);
+            rebuild(&app, &store, &snapshots, &change_mode);
+            tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
+    {
+        let store = store.clone();
+        let weak = app.as_weak();
+        app.on_list_moved(move |from, to| {
+            let app = weak.unwrap();
+            let from_idx = from.max(0) as usize + 1;
+            let to_idx = to.max(0) as usize + 1;
+            {
+                let mut st = store.lock().unwrap();
+                st.move_list(from_idx, to_idx);
+                let _ = st.save();
+            }
+            let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+                manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
+            ));
+            app.set_manageable_list_names(names);
+        });
+    }
+
+    // Membership dialog works in FULL list space (index 0 = My Symbols).
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_membership_toggled(move |list_idx, symbol, on| {
+            let app = weak.unwrap();
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                if on {
+                    st.add_symbol(list_idx.max(0) as usize, &symbol);
+                } else {
+                    st.remove_symbol(list_idx.max(0) as usize, &symbol);
+                }
+                let _ = st.save();
+                st.current().symbols.clone()
+            };
+            rebuild(&app, &store, &snapshots, &change_mode);
+            tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
     // on_search_close: nothing to do (main.slint clears search-open itself).
 
     // ---- Worker thread ----------------------------------------------------
@@ -445,6 +703,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let snapshots_w = snapshots.clone();
     let last_refresh_w = last_refresh.clone();
     let store_w = store.clone();
+    let mode_w = change_mode.clone();
     let tx_w = tx.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
@@ -466,9 +725,22 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     let weak = weak.clone();
                     let snapshots_c = snapshots_w.clone();
                     let store_c = store_w.clone();
+                    let mode_c = mode_w.clone();
                     let tx_c = tx_w.clone();
+                    let any_pre = snaps.iter().any(|s| s.session == MarketSession::PreMarket);
+                    let any_post = snaps.iter().any(|s| s.session == MarketSession::PostMarket);
+                    let market_status = if any_regular {
+                        "Market Open"
+                    } else if any_pre {
+                        "Pre-Market"
+                    } else if any_post {
+                        "Post-Market"
+                    } else {
+                        "Market Closed"
+                    };
                     let _ = invoke_from_event_loop(move || {
                         let app = weak.unwrap();
+                        app.set_market_status(market_status.into());
                         {
                             let mut map = snapshots_c.lock().unwrap();
                             for s in &snaps {
@@ -478,13 +750,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         // Rows follow STORE order so indexes stay in sync.
                         let st = store_c.lock().unwrap();
                         let map = snapshots_c.lock().unwrap();
+                        let mode = *mode_c.lock().unwrap();
                         let prepared: Vec<RowPrepared> = st
                             .current()
                             .symbols
                             .iter()
                             .map(|sym| {
                                 map.get(sym)
-                                    .map(prepare_row)
+                                    .map(|q| prepare_row(q, mode))
                                     .unwrap_or_else(|| placeholder_row(sym))
                             })
                             .collect();

@@ -26,3 +26,16 @@ export struct PointData {
     t-ms: int,
     price: float,
 }
+
+// One cell of the detail-pane stats grid (12 items, column-major order:
+// Open/High/Low | Vol/P-E/MktCap | 52W H/L/AvgVol | Yield/Beta/EPS).
+export struct StatItem {
+    label: string,
+    value: string,
+}
+
+// One watchlist row in menus/dialogs with a membership flag.
+export struct ListCheck {
+    name: string,
+    checked: bool,
+}

@@ -33,7 +33,7 @@
 //     readout price; `hover-labels` avoids its locale-decimal caveat.
 
 import { Theme } from "theme.slint";
-import { PointData } from "common.slint";
+import { PointData, StatItem } from "common.slint";
 
 // Static skeleton news card (spec §2 "Placeholder news card", §7: v1 has no
 // real news content). Neutral elevated surface, headline + source · time.
@@ -127,6 +127,11 @@ export component DetailPane inherits Rectangle {
     // Up to 5 x-axis tick labels, left->right, evenly spaced (Rust formats
     // per range: time-of-day for 1D/1W, dates for longer ranges).
     in property <[string]> axis-x-labels;
+    // --- FW2-B contracts (wire these in the redesign; keep names) ---
+    in property <[string]> hover-dates;        // two-line readout, line 1 (bold date)
+    in property <[string]> hover-prices;       // two-line readout, line 2 (blue price)
+    in property <[float]> volume-bars;         // bar heights 0..1 for the volume band below the x strip
+    in property <[StatItem]> stats;            // 12 cells, column-major, for the stats grid
     callback range-selected(int);
 
     // --- private helpers -----------------------------------------------------

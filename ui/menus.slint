@@ -1,0 +1,73 @@
+// FW2-E OWNED FILE (watchlist menus + dialogs). Replace the TODO bodies;
+// keep every exported component name and these in-properties/callbacks
+// exactly (add private helpers freely). Do not edit other files.
+//
+// Apple reference (docs/reference-notes.md §2, §5):
+//  - Panels: dark translucent, radius 8-12, soft shadow, blue selection
+//    bars, ~120-160ms fades; NO backdrop blur.
+//  - WatchlistMenu opens near the sidebar header; items = every list with
+//    a checkmark on the active one, then a gap/hairline, then
+//    "Manage Watchlists" and "New Watchlist". Hover = full-width blue bar.
+//  - ManageDialog: centered on the DETAIL pane (~400px), title, subtitle
+//    "Create, rename, reorder, and delete watchlists.", bordered inset list
+//    of ONLY user lists, blue selection bar, + and - buttons bottom-left,
+//    gray Done bottom-right. Rename happens INLINE: when
+//    rename-target != "" the selected row shows a text field; Enter commits
+//    via list-renamed(selected-index, text). Delete via - (no confirm).
+//  - NewListDialog (~350px): title, subtitle "Enter a name for this
+//    watchlist.", "Name:" label, full-width field with placeholder
+//    "New Watchlist", blue focus ring, bottom-right Cancel + Save where
+//    Save is DISABLED until the field has text, then blue.
+//  - AddSymbolDialog: title, copy "Choose which watchlists SYMBOL appears
+//    in.", checkbox rows (~28px, ~15px rounded-square boxes, blue + white
+//    check when on) over checks; "New Watchlist" button bottom-right;
+//    toggles fire membership-toggled(index) immediately.
+
+import { Theme } from "theme.slint";
+import { ListCheck } from "common.slint";
+
+export component WatchlistMenu inherits Rectangle {
+    in property <[ListCheck]> lists;   // every list; checked marks the ACTIVE one
+    callback select-list(int);
+    callback manage-clicked();
+    callback new-list-clicked();
+    callback close();
+
+    background: transparent;
+    // TODO(FW2-E): popup panel per reference.
+}
+
+export component ManageDialog inherits Rectangle {
+    in property <[string]> list-names; // user lists only (no My Symbols)
+    in property <int> selected-index;
+    in property <string> rename-target; // non-empty -> inline rename field on selected row
+    callback selected(int);
+    callback add-clicked();
+    callback remove-clicked();
+    callback rename-submitted(int, string);
+    callback move-list(int, int);
+    callback done();
+    callback close();
+
+    background: #66000000; // dimmed backdrop, no blur
+    // TODO(FW2-E): centered dialog per reference.
+}
+
+export component NewListDialog inherits Rectangle {
+    callback submitted(string);
+    callback cancelled();
+
+    background: #66000000;
+    // TODO(FW2-E): per reference (Save disabled until text).
+}
+
+export component AddSymbolDialog inherits Rectangle {
+    in property <string> symbol;
+    in property <[ListCheck]> checks;
+    callback membership-toggled(int, bool);
+    callback new-list-clicked();
+    callback close();
+
+    background: #66000000;
+    // TODO(FW2-E): per reference.
+}

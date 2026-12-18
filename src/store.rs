@@ -260,6 +260,26 @@ impl WatchlistStore {
         true
     }
 
+    /// Reorder watchlists (FW2-E Manage dialog). Index 0 ("My Symbols") stays
+    /// pinned; `from`/`to` are indices into the full list array. Returns false
+    /// on no-ops or out-of-range.
+    pub fn move_list(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from == 0 || to == 0 || from >= self.lists.len() || to >= self.lists.len()
+        {
+            return false;
+        }
+        let list = self.lists.remove(from);
+        self.lists.insert(to, list);
+        // Keep `current` pointing at the same list.
+        let name = self.lists[self.current].name.clone();
+        self.current = self
+            .lists
+            .iter()
+            .position(|l| l.name == name)
+            .unwrap_or(self.current);
+        true
+    }
+
     /// Every symbol across all lists, deduplicated (the "My Symbols" union).
     pub fn all_symbols(&self) -> Vec<String> {
         self.lists[0].symbols.clone()

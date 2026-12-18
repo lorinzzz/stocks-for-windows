@@ -210,9 +210,18 @@ export component Sidebar inherits Rectangle {
     in property <string> watchlist-name;
     in property <[RowData]> rows;
     in property <int> selected-index;
+    // --- FW2-A contracts (keep these names; wire them in the redesign) ---
+    in property <string> market-status;          // footer right label
+    in property <bool> search-open;              // inline search mode (results below the field)
+    in property <[RowData]> search-results;       // rows to render while searching
     callback row-selected(int);
     callback remove-requested(int);
-    callback search-clicked();
+    callback search-clicked();                   // legacy; superseded by search-exited flow
+    callback search-exited();                    // Done button leaves search mode
+    callback search-query-changed(string);
+    callback search-add-requested(string);
+    callback change-mode-clicked();              // clicking a row's change value cycles the mode
+    callback watchlist-menu-clicked();           // header name / stacked-chevron click
 
     width: 260px;
     background: Theme.panel-bg;

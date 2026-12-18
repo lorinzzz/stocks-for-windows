@@ -1,16 +1,19 @@
 // ORCHESTRATOR-OWNED app shell. Work-package agents must NOT edit this file;
 // request contract changes in your final report instead.
 //
-// Wiring summary:
-// - Sidebar (ui/sidebar.slint, WP3-A) and DetailPane (ui/detail.slint, WP3-B)
-//   plus Theme/SearchOverlay (ui/theme.slint, WP3-C) are imported below.
-// - Rust (integration, WP4) writes the `in-out` state and implements the
-//   callbacks at the bottom; the display rules live in src/data (WP2).
+// Wiring summary (Fidelity Wave 2):
+// - Sidebar (ui/sidebar.slint, FW2-A) renders inline search mode
+//   (ui/search-row.slint rows, FW2-C) when search-open is true.
+// - DetailPane (ui/detail.slint, FW2-B) renders the restyled header/chart,
+//   volume band, stats grid, and two-line hover readout.
+// - Menus/dialogs (ui/menus.slint, FW2-E): watchlist popup + Manage /
+//   New / Add-to-Watchlist dialogs, driven by Rust via the in-out state.
 
-import { Theme, SearchOverlay } from "theme.slint";
+import { Theme } from "theme.slint";
 import { Sidebar } from "sidebar.slint";
 import { DetailPane } from "detail.slint";
-import { RowData, PointData } from "common.slint";
+import { RowData, PointData, StatItem, ListCheck } from "common.slint";
+import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog } from "menus.slint";
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -29,15 +32,33 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-gain: true;
     in-out property <string> detail-secondary;
     in-out property <bool> detail-secondary-gain: true;   // colors detail-secondary per spec §6
-    in-out property <[string]> detail-hover-labels;       // per-point full readout text, parallel to detail-series
-    in-out property <[string]> detail-axis-labels;       // 5 y-axis labels, bottom→top
-    in-out property <[string]> detail-axis-x-labels;   // up to 5 x-axis ticks, left→right
-    in-out property <int> selected-range;       // index into ChartRange::ALL
+    in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <[RowData]> rows;
     in-out property <[RowData]> search-results;
     in-out property <[PointData]> detail-series;
     in-out property <string> detail-series-commands;
+    in-out property <[string]> detail-axis-labels;       // 5 y-axis labels, bottom→top
+    in-out property <[string]> detail-axis-x-labels;   // up to 5 x-axis ticks, left→right
+    // FW2-B contracts (volume band + stats grid + two-line hover readout)
+    in-out property <[float]> detail-volume-bars;
+    in-out property <[StatItem]> detail-stats;
+    in-out property <[string]> detail-hover-labels;      // legacy full readouts (removed at FW2-B merge)
+    in-out property <[string]> detail-hover-dates;       // FW2-B two-line readout, line 1
+    in-out property <[string]> detail-hover-prices;      // FW2-B two-line readout, line 2 (blue)
+    // FW2-A contract: sidebar footer live/closed status
+    in-out property <string> market-status;
+    // FW2-E contracts: watchlist menus + dialogs
+    in-out property <bool> watchlist-menu-open: false;
+    in-out property <[ListCheck]> watchlist-checks;
+    in-out property <bool> manage-open: false;
+    in-out property <[string]> manageable-list-names;
+    in-out property <int> managed-selected-index;
+    in-out property <string> managed-rename-target;
+    in-out property <bool> new-list-open: false;
+    in-out property <bool> add-symbol-open: false;
+    in-out property <string> add-symbol-target;
+    in-out property <[ListCheck]> add-symbol-checks;
 
     // --- UI -> Rust ---
     callback row-selected(int);
@@ -47,15 +68,31 @@ export component MainWindow inherits Window {
     callback search-add-requested(string);
     callback search-close();
     callback refresh();
+    callback change-mode-clicked();          // cycles Price -> % -> Cap (global)
+    callback watchlist-menu-clicked();      // opens the watchlist popup
+    callback select-list(int);
+    callback new-list-submitted(string);
+    callback list-renamed(int, string);
+    callback list-deleted(int);
+    callback list-moved(int, int);           // reorder in Manage dialog
+    callback membership-toggled(int, string, bool); // (list idx, symbol, on)
 
     HorizontalLayout {
         Sidebar {
             watchlist-name: root.watchlist-name;
+            market-status: root.market-status;
             rows: root.rows;
             selected-index: root.selected-index;
+            search-open: root.search-open;
+            search-results: root.search-results;
             row-selected(i) => { root.row-selected(i); }
             remove-requested(i) => { root.remove-requested(i); }
             search-clicked => { root.search-open = true; }
+            search-exited => { root.search-open = false; root.search-close(); }
+            search-query-changed(s) => { root.search-query-changed(s); }
+            search-add-requested(sym) => { root.search-add-requested(sym); }
+            change-mode-clicked => { root.change-mode-clicked(); }
+            watchlist-menu-clicked => { root.watchlist-menu-clicked(); }
         }
 
         DetailPane {
@@ -67,9 +104,13 @@ export component MainWindow inherits Window {
             gain: root.detail-gain;
             secondary: root.detail-secondary;
             secondary-gain: root.detail-secondary-gain;
-            hover-labels: root.detail-hover-labels;
+            hover-labels: root.detail-hover-labels;     // legacy slot until FW2-B merge
+            hover-dates: root.detail-hover-dates;
+            hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;
             axis-x-labels: root.detail-axis-x-labels;
+            volume-bars: root.detail-volume-bars;
+            stats: root.detail-stats;
             range-index: root.selected-range;
             series: root.detail-series;
             series-commands: root.detail-series-commands;
@@ -77,10 +118,39 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.search-open : SearchOverlay {
-        results: root.search-results;
-        query-changed(s) => { root.search-query-changed(s); }
-        add-requested(sym) => { root.search-add-requested(sym); }
-        close => { root.search-open = false; root.search-close(); }
+    // --- FW2-E overlays ---
+
+    if root.watchlist-menu-open : WatchlistMenu {
+        lists: root.watchlist-checks;
+        select-list(i) => { root.watchlist-menu-open = false; root.select-list(i); }
+        manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }
+        new-list-clicked => { root.watchlist-menu-open = false; root.new-list-open = true; }
+        close => { root.watchlist-menu-open = false; }
+    }
+
+    if root.manage-open : ManageDialog {
+        list-names: root.manageable-list-names;
+        selected-index: root.managed-selected-index;
+        rename-target: root.managed-rename-target;
+        selected(i) => { root.managed-selected-index = i; root.managed-rename-target = ""; }
+        add-clicked => { root.new-list-open = true; }
+        remove-clicked => { root.list-deleted(root.managed-selected-index); }
+        rename-submitted(i, name) => { root.list-renamed(i, name); root.managed-rename-target = ""; }
+        move-list(from, to) => { root.list-moved(from, to); }
+        done => { root.manage-open = false; }
+        close => { root.manage-open = false; }
+    }
+
+    if root.new-list-open : NewListDialog {
+        submitted(name) => { root.new-list-open = false; root.new-list-submitted(name); }
+        cancelled => { root.new-list-open = false; }
+    }
+
+    if root.add-symbol-open : AddSymbolDialog {
+        symbol: root.add-symbol-target;
+        checks: root.add-symbol-checks;
+        membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
+        new-list-clicked => { root.new-list-open = true; }
+        close => { root.add-symbol-open = false; }
     }
 }

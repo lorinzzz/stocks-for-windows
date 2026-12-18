@@ -35,10 +35,12 @@ const MONTHS: [&str; 12] = [
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Apple Stocks' cycling order for the watchlist change column.
+/// Default is the PRICE DELTA (`+145.55`), per both official references
+/// (macOS 27 guide stills and the Ventura video) — not the percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChangeMode {
-    PriceChange,
     #[default]
+    PriceChange,
     PercentageChange,
     MarketCap,
 }
@@ -334,6 +336,7 @@ mod tests {
             spark: vec![Candle {
                 t_ms: day_start_ms(),
                 price: 101.0,
+                volume: None,
             }],
         }
     }
@@ -882,7 +885,7 @@ mod tests {
 
     #[test]
     fn change_mode_cycles_in_apple_order() {
-        assert_eq!(ChangeMode::default(), ChangeMode::PercentageChange);
+        assert_eq!(ChangeMode::default(), ChangeMode::PriceChange);
         assert_eq!(ChangeMode::PriceChange.next(), ChangeMode::PercentageChange);
         assert_eq!(ChangeMode::PercentageChange.next(), ChangeMode::MarketCap);
         assert_eq!(ChangeMode::MarketCap.next(), ChangeMode::PriceChange);

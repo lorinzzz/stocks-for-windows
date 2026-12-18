@@ -94,6 +94,10 @@ impl ChartRange {
 pub struct Candle {
     pub t_ms: i64,
     pub price: f64,
+    /// Bar volume at this point, when the endpoint provides it (used by the
+    /// detail chart's volume band). Absent for e.g. index intraday points.
+    #[serde(default)]
+    pub volume: Option<f64>,
 }
 
 /// UTC epoch-ms bounds of each trading session, from the Yahoo chart response
