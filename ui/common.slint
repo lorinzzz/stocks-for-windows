@@ -7,6 +7,9 @@ export struct RowData {
     change: string,      // primary change text per the active mode
     secondary: string,    // extended-hours line; empty during regular hours
     gain: bool,
+    // Sign of the EXTENDED-hours move (may differ from `gain`, e.g. +2.4%
+    // regular close with -0.6% after hours -> secondary-gain = false).
+    secondary-gain: bool,
     spark: [float],
     // Precomputed SVG-style path commands for the sparkline polyline
     // (Slint Path.commands is a string; Rust builds it at integration).

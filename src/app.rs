@@ -60,6 +60,7 @@ struct RowPrepared {
     change: String,
     secondary: String,
     gain: bool,
+    secondary_gain: bool,
     spark: Vec<f32>,
     spark_commands: String,
     exchange: String,
@@ -76,6 +77,10 @@ fn prepare_row(q: &QuoteSnapshot) -> RowPrepared {
         change: display.change,
         secondary: display.secondary,
         gain: display.gain,
+        secondary_gain: q
+            .extended_change_pct()
+            .map(|v| v > 0.0)
+            .unwrap_or(display.gain),
         spark: prices.iter().map(|p| *p as f32).collect(),
         spark_commands: path_commands(&prices, 100.0, 100.0),
         exchange: q.exchange.clone(),
@@ -91,6 +96,7 @@ fn placeholder_row(symbol: &str) -> RowPrepared {
         change: String::new(),
         secondary: String::new(),
         gain: false,
+        secondary_gain: false,
         spark: Vec::new(),
         spark_commands: String::new(),
         exchange: String::new(),
@@ -187,6 +193,7 @@ fn into_row_data(p: RowPrepared) -> RowData {
         change: p.change.into(),
         secondary: p.secondary.into(),
         gain: p.gain,
+        secondary_gain: p.secondary_gain,
         spark: ModelRc::new(VecModel::from(p.spark)),
         spark_commands: p.spark_commands.into(),
         exchange: p.exchange.into(),
@@ -481,6 +488,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                             change: String::new(),
                             secondary: String::new(),
                             gain: false,
+                            secondary_gain: false,
                             spark: Vec::new(),
                             spark_commands: String::new(),
                             exchange: r.exchange.clone(),

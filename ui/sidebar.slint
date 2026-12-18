@@ -10,10 +10,11 @@
 // colored gain/loss. Placeholder rows in the stub compile but render nothing.
 //
 // Implementation notes (WP3-A):
-// - Rows are 56px tall fixed-height, so each row positions its texts / path
-//   absolutely inside the row Rectangle. The row width follows parent.width,
-//   and right-hand elements are anchored to `parent.width`, so the row still
-//   adapts if the sidebar is ever resized or a scrollbar appears.
+// - Rows position their texts / path inside the row Rectangle (fixed heights
+//   per row so the math stays exact): 56px normally, 66px when the row has an
+//   extended-hours `secondary` line (spec §6). The row fills the ListView's
+//   row layout width, and right-hand elements are anchored to `parent.width`,
+//   so they adapt if the sidebar is resized or a scrollbar appears.
 // - Sparkline: Path.commands is bound directly to row-data.spark-commands
 //   (host fills the SVG-style commands). Pure .slint can't reduce the
 //   `spark` float array (no array min/max, no loops in functions), so an
@@ -29,8 +30,9 @@ import { Theme } from "theme.slint";
 import { RowData } from "common.slint";
 import { ListView } from "std-widgets.slint";
 
-// One watchlist row (56 px). Pure presentation; selection and removal are
-// delegated to the Sidebar so the ListView stays virtualized.
+// One watchlist row (56 px, or 66 px with an extended-hours line). Pure
+// presentation; selection and removal are delegated to the Sidebar so the
+// ListView stays virtualized.
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
     in property <bool> is-selected;
@@ -39,14 +41,26 @@ component WatchRow inherits Rectangle {
 
     // A Rectangle fills its parent, so the ListView's row layout gives the
     // row the full viewport width; inner elements anchor to root.width.
-    height: 56px;
+    //
+    // Extended-hours line (spec §6): when `secondary` is non-empty the row
+    // grows from 56px to 66px to make room for a third, 11px line under the
+    // primary change. With an empty `secondary` the row is exactly the
+    // original 56px layout.
+    private property <bool> has-secondary: root.row-data.secondary != "";
+    private property <length> row-h: root.has-secondary ? 66px : 56px;
+    height: root.row-h;
+
+    // Vertical centers of the sparkline and the remove button follow the row
+    // height so both stay vertically centered when the row grows.
+    private property <length> spark-y: root.has-secondary ? 23px : 18px;
+    private property <length> remove-y: root.has-secondary ? 25px : 20px;
 
     // True when the pointer is inside the remove-button hit box in the right
-    // gutter (the 16px circle at x = width-26, y = 20, with a 4px halo).
+    // gutter (the 16px circle at x = width-26, y = remove-y, with a 4px halo).
     private property <bool> remove-hot:
         ta.has-hover
             && ta.mouse-x >= root.width - 30px && ta.mouse-x <= root.width - 8px
-            && ta.mouse-y >= 18px && ta.mouse-y <= 38px;
+            && ta.mouse-y >= root.remove-y - 2px && ta.mouse-y <= root.remove-y + 18px;
 
     background: root.is-selected ? Theme.selection-fill
         : ta.has-hover ? Theme.elevated-card
@@ -92,7 +106,7 @@ component WatchRow inherits Rectangle {
     // Slint's default `contain` fit would squeeze a square path into 20px.
     Path {
         x: 108px;
-        y: 18px;
+        y: root.spark-y;
         width: 38px;
         height: 20px;
         viewbox-x: 0;
@@ -136,10 +150,30 @@ component WatchRow inherits Rectangle {
         overflow: elide;
     }
 
+    // Extended-hours line (spec §6): e.g. "After hours -0.60%". Sits below
+    // the primary change, right-aligned to the same right edge as price /
+    // change (width-34, outside the remove gutter), colored by the sign of
+    // the EXTENDED move and slightly muted. Its box starts at x=118 (right of
+    // the name column) and its y band (47..61) is below the sparkline band
+    // (23..43 in a 66px row), so it overlaps neither the sparkline nor the
+    // remove button.
+    if root.has-secondary : Text {
+        x: 118px;
+        y: 47px;
+        width: parent.width - 152px;
+        height: 14px;
+        text: root.row-data.secondary;
+        color: (root.row-data.secondary-gain ? Theme.gain : Theme.loss).transparentize(0.12);
+        font-size: 11px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
     // Hover-revealed remove action in the right gutter.
     if ta.has-hover : Rectangle {
         x: parent.width - 26px;
-        y: 20px;
+        y: root.remove-y;
         width: 16px;
         height: 16px;
         border-radius: 8px;
@@ -290,7 +324,8 @@ export component Sidebar inherits Rectangle {
                 }
             }
 
-            // Virtualized watchlist (rows are 56px each).
+            // Virtualized watchlist (rows are 56px, or 66px with an
+            // extended-hours `secondary` line; ListView measures each row).
             Rectangle {
                 vertical-stretch: 1;
                 clip: true;
