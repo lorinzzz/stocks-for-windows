@@ -1,30 +1,119 @@
-// FW2-E OWNED FILE (watchlist menus + dialogs). Replace the TODO bodies;
-// keep every exported component name and these in-properties/callbacks
-// exactly (add private helpers freely). Do not edit other files.
-//
-// Apple reference (docs/reference-notes.md §2, §5):
-//  - Panels: dark translucent, radius 8-12, soft shadow, blue selection
-//    bars, ~120-160ms fades; NO backdrop blur.
-//  - WatchlistMenu opens near the sidebar header; items = every list with
-//    a checkmark on the active one, then a gap/hairline, then
-//    "Manage Watchlists" and "New Watchlist". Hover = full-width blue bar.
-//  - ManageDialog: centered on the DETAIL pane (~400px), title, subtitle
-//    "Create, rename, reorder, and delete watchlists.", bordered inset list
-//    of ONLY user lists, blue selection bar, + and - buttons bottom-left,
-//    gray Done bottom-right. Rename happens INLINE: when
-//    rename-target != "" the selected row shows a text field; Enter commits
-//    via list-renamed(selected-index, text). Delete via - (no confirm).
-//  - NewListDialog (~350px): title, subtitle "Enter a name for this
-//    watchlist.", "Name:" label, full-width field with placeholder
-//    "New Watchlist", blue focus ring, bottom-right Cancel + Save where
-//    Save is DISABLED until the field has text, then blue.
-//  - AddSymbolDialog: title, copy "Choose which watchlists SYMBOL appears
-//    in.", checkbox rows (~28px, ~15px rounded-square boxes, blue + white
-//    check when on) over checks; "New Watchlist" button bottom-right;
-//    toggles fire membership-toggled(index) immediately.
-
 import { Theme } from "theme.slint";
 import { ListCheck } from "common.slint";
+
+global DialogColors {
+    // Slint reads eight-digit hex as RGBA. The reference's ARGB #66000000 is 40% black.
+    out property <color> backdrop: rgba(0, 0, 0, 0.4);
+    out property <color> subtle: Theme.text-primary.with-alpha(0.06);
+}
+
+component Label inherits Text {
+    font-family: Theme.font-text;
+    font-size: 13px;
+    color: Theme.text-primary;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Surface inherits Rectangle {
+    background: Theme.elevated-card.with-alpha(0.97);
+    border-width: 1px;
+    border-color: Theme.text-primary.with-alpha(0.14);
+    border-radius: 12px;
+    drop-shadow-blur: 28px;
+    drop-shadow-offset-y: 10px;
+    drop-shadow-color: rgba(0, 0, 0, 0.6);
+
+    // Keep clicks in panel padding off the dismissing backdrop.
+    TouchArea { scroll-event(ev) => { return accept; } }
+    @children
+}
+
+component DialogPanel inherits Surface {
+    in property <length> window-width;
+    in property <length> panel-width;
+    in property <string> title;
+    in property <string> subtitle;
+
+    // Center over the detail pane, falling back inside the window on resize.
+    width: min(root.panel-width, max(0px, root.window-width - 24px));
+    x: ((root.window-width + 260px - self.width) / 2).clamp(12px, root.window-width - self.width - 12px);
+    height: content.preferred-height;
+    content := VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 8px;
+            Label {
+                text: root.title;
+                horizontal-alignment: center;
+                font-size: 15px;
+                font-weight: FontWeight.bold;
+            }
+            Label { text: root.subtitle; color: Theme.text-secondary; wrap: word-wrap; }
+        }
+        @children
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> compact;
+    in property <bool> text-only;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    width: root.compact ? 22px : max(54px, caption.preferred-width + 20px);
+    height: root.compact ? 22px : 24px;
+    border-radius: root.compact ? 5px : 6px;
+    background: root.primary && root.enabled
+        ? (hit.pressed ? Theme.accent.darker(0.15) : hit.has-hover ? Theme.accent.brighter(0.12) : Theme.accent)
+        : hit.pressed ? Theme.text-primary.with-alpha(0.25) : hit.has-hover ? Theme.text-primary.with-alpha(0.19)
+        : root.text-only ? transparent : root.enabled ? Theme.text-primary.with-alpha(0.14) : DialogColors.subtle;
+    animate background { duration: 130ms; }
+    caption := Label {
+        text: root.label;
+        color: !root.enabled ? Theme.text-secondary : root.text-only ? Theme.accent : Theme.text-primary;
+        font-size: root.compact ? 17px : 13px;
+        horizontal-alignment: center;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    height: 27px;
+    border-radius: 5px;
+    background: hit.has-hover ? Theme.accent : transparent;
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        padding-right: 8px;
+        Label {
+            width: 24px;
+            horizontal-alignment: center;
+            text: root.checked ? "✓" : "";
+            color: hit.has-hover ? #FFFFFF : Theme.accent;
+            font-weight: FontWeight.bold;
+        }
+        Label { text: root.label; horizontal-stretch: 1; }
+    }
+    hit := TouchArea { clicked => { root.clicked(); } }
+}
+
+enum MenuAction { none, select, manage, create, dismiss }
 
 export component WatchlistMenu inherits Rectangle {
     in property <[ListCheck]> lists;   // every list; checked marks the ACTIVE one
@@ -33,8 +122,102 @@ export component WatchlistMenu inherits Rectangle {
     callback new-list-clicked();
     callback close();
 
-    background: transparent;
-    // TODO(FW2-E): popup panel per reference.
+    // main.slint removes the menu on every action, so finish the fade first.
+    private property <MenuAction> pending;
+    private property <int> list-index;
+    init => { keys.focus(); }
+    Timer {
+        interval: 140ms;
+        running: root.pending != MenuAction.none;
+        triggered => {
+            if (root.pending == MenuAction.select) { root.select-list(root.list-index); }
+            else if (root.pending == MenuAction.manage) { root.manage-clicked(); }
+            else if (root.pending == MenuAction.create) { root.new-list-clicked(); }
+            else { root.close(); }
+            root.pending = MenuAction.none;
+        }
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                if (root.pending == MenuAction.none) { root.pending = MenuAction.dismiss; }
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.pending = MenuAction.dismiss; }
+            scroll-event(ev) => { return accept; }
+        }
+        Surface {
+            width: min(210px, max(0px, root.width - 28px));
+            height: menu.preferred-height;
+            x: 14px;
+            y: min(84px, max(8px, root.height - self.height - 8px));
+            border-radius: 10px;
+            opacity: root.pending == MenuAction.none ? 1 : 0;
+            animate opacity { duration: 140ms; }
+            menu := VerticalLayout {
+                padding: 5px;
+                Flickable {
+                    height: min(lists-layout.preferred-height, max(27px, root.height - 170px));
+                    content-width: self.width;
+                    content-height: lists-layout.preferred-height;
+                    lists-layout := VerticalLayout {
+                        for entry[i] in root.lists : MenuRow {
+                            label: entry.name;
+                            checked: entry.checked;
+                            clicked => {
+                                root.list-index = i;
+                                root.pending = MenuAction.select;
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 11px;
+                    Rectangle { height: 1px; width: parent.width - 12px; background: Theme.separator; }
+                }
+                MenuRow { label: "Manage Watchlists"; clicked => { root.pending = MenuAction.manage; } }
+                MenuRow { label: "New Watchlist"; clicked => { root.pending = MenuAction.create; } }
+            }
+        }
+        if root.pending != MenuAction.none : TouchArea { }
+    }
+}
+
+component NameInput inherits TextInput {
+    font-family: Theme.font-text;
+    font-size: 13px;
+    color: Theme.text-primary;
+    vertical-alignment: center;
+    selection-background-color: Theme.accent;
+    selection-foreground-color: #FFFFFF;
+}
+
+component InlineRename inherits Rectangle {
+    in property <string> name;
+    callback submitted(string);
+
+    init => {
+        editor.text = root.name;
+        editor.focus();
+        editor.select-all();
+    }
+    background: Theme.window-bg;
+    border-radius: 4px;
+    editor := NameInput {
+        width: parent.width - 16px;
+        height: 100%;
+        accepted => { root.submitted(self.text); }
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: editor.has-focus ? Theme.accent : Theme.separator;
+        animate background { duration: 130ms; }
+    }
 }
 
 export component ManageDialog inherits Rectangle {
@@ -49,16 +232,237 @@ export component ManageDialog inherits Rectangle {
     callback done();
     callback close();
 
-    background: #66000000; // dimmed backdrop, no blur
-    // TODO(FW2-E): centered dialog per reference.
+    private property <bool> editing: root.rename-target != "";
+    private property <bool> has-selection: root.selected-index >= 0 && root.selected-index < root.list-names.length;
+    private property <int> drag-from: -1;
+    private property <int> drag-to: -1;
+    private property <length> drag-offset;
+    private property <length> row-height: 28px;
+    background: DialogColors.backdrop;
+    init => { keys.focus(); }
+    changed rename-target => { root.editing = root.rename-target != ""; }
+
+    function end-edit() {
+        root.editing = false;
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                if (root.editing) {
+                    root.end-edit();
+                    root.selected(root.selected-index);
+                } else { root.close(); }
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.close(); }
+            scroll-event(ev) => { return accept; }
+        }
+        DialogPanel {
+            window-width: root.width;
+            panel-width: 400px;
+            title: "Manage Watchlists";
+            subtitle: "Create, rename, reorder, and delete watchlists.";
+            Rectangle {
+                height: min(root.list-names.length.clamp(5, 10) * root.row-height,
+                            max(root.row-height, root.height - 180px)) + 8px;
+                background: Theme.panel-bg;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.separator;
+                Flickable {
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    content-width: self.width;
+                    content-height: root.list-names.length * root.row-height;
+                    mouse-drag-pan-enabled: false;
+                    for name[i] in root.list-names : row := Rectangle {
+                        private property <bool> active: i == root.selected-index;
+                        private property <bool> lifted: i == root.drag-from;
+                        y: i * root.row-height;
+                        height: root.row-height;
+                        z: row.lifted ? 1 : 0;
+                        // Keep the hit area stationary while the lifted label follows the pointer.
+                        Rectangle {
+                            y: row.lifted ? root.drag-offset
+                                : i > root.drag-from && i <= root.drag-to ? -root.row-height
+                                : i < root.drag-from && i >= root.drag-to ? root.row-height : 0px;
+                            background: row.lifted || (row.active && root.drag-from < 0) ? Theme.accent
+                                : hit.has-hover ? DialogColors.subtle : transparent;
+                            border-radius: 4px;
+                            animate background { duration: 120ms; }
+                            Label { width: parent.width - 16px; text: name; }
+                        }
+                        hit := TouchArea {
+                            private property <bool> dragged;
+                            moved => {
+                                if (self.pressed && (abs(self.mouse-y - self.pressed-y) > 4px || self.dragged)) {
+                                    self.dragged = true;
+                                    root.drag-from = i;
+                                    root.drag-offset = self.mouse-y - self.pressed-y;
+                                    root.drag-to = (i + round(root.drag-offset / root.row-height))
+                                        .clamp(0, root.list-names.length - 1);
+                                }
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) { self.dragged = false; }
+                                if (ev.kind == PointerEventKind.up && self.dragged) {
+                                    root.end-edit();
+                                    if (i != root.drag-to) { root.move-list(i, root.drag-to); }
+                                    root.selected(root.drag-to);
+                                }
+                                if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                                    root.drag-from = -1;
+                                    root.drag-to = -1;
+                                }
+                            }
+                            clicked => {
+                                if (!self.dragged) {
+                                    keys.focus();
+                                    root.editing = row.active;
+                                    root.selected(i);
+                                }
+                            }
+                        }
+                        if row.active && root.editing : InlineRename {
+                            name: name;
+                            submitted(text) => {
+                                root.end-edit();
+                                root.rename-submitted(i, text);
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                cross-axis-alignment: center;
+                ActionButton {
+                    compact: true;
+                    label: "+";
+                    clicked => { root.end-edit(); root.add-clicked(); }
+                }
+                ActionButton {
+                    compact: true;
+                    label: "−";
+                    enabled: root.has-selection;
+                    clicked => { root.end-edit(); root.remove-clicked(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton { label: "Done"; clicked => { root.done(); } }
+            }
+        }
+    }
 }
 
 export component NewListDialog inherits Rectangle {
     callback submitted(string);
     callback cancelled();
 
-    background: #66000000;
-    // TODO(FW2-E): per reference (Save disabled until text).
+    background: DialogColors.backdrop;
+    init => { input.focus(); }
+    FocusScope {
+        forward-focus: input;
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.cancelled(); }
+            scroll-event(ev) => { return accept; }
+        }
+        DialogPanel {
+            window-width: root.width;
+            panel-width: 350px;
+            title: "New Watchlist";
+            subtitle: "Enter a name for this watchlist.";
+            VerticalLayout {
+                spacing: 6px;
+                Label { text: "Name:"; }
+                Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    border-width: 2px;
+                    border-color: input.has-focus ? Theme.accent : Theme.separator;
+                    background: Theme.window-bg;
+                    animate border-color { duration: 130ms; }
+                    TouchArea { clicked => { input.focus(); } }
+                    if input.text == "" : Label {
+                        width: parent.width - 16px;
+                        text: "New Watchlist";
+                        color: Theme.text-secondary;
+                    }
+                    input := NameInput {
+                        width: parent.width - 16px;
+                        height: 100%;
+                        accessible-label: "Name";
+                        accepted => { if (self.text != "") { root.submitted(self.text); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton { label: "Cancel"; clicked => { root.cancelled(); } }
+                ActionButton {
+                    label: "Save";
+                    primary: true;
+                    enabled: input.text != "";
+                    clicked => { root.submitted(input.text); }
+                }
+            }
+        }
+    }
+}
+
+component MembershipRow inherits Rectangle {
+    in property <ListCheck> entry;
+    callback toggled(bool);
+    private property <bool> checked: root.entry.checked;
+    changed entry => { root.checked = root.entry.checked; }
+    height: 28px;
+    border-radius: 5px;
+    background: hit.has-hover ? DialogColors.subtle : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: checkbox;
+    accessible-label: root.entry.name;
+    accessible-checked: root.checked;
+    HorizontalLayout {
+        spacing: 8px;
+        padding-left: 4px;
+        padding-right: 4px;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.separator;
+            background: root.checked ? Theme.accent : Theme.window-bg;
+            animate background { duration: 120ms; }
+            Label {
+                text: root.checked ? "✓" : "";
+                color: #FFFFFF;
+                font-size: 12px;
+                font-weight: FontWeight.bold;
+            }
+        }
+        Label { text: root.entry.name; horizontal-stretch: 1; }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
 }
 
 export component AddSymbolDialog inherits Rectangle {
@@ -68,6 +472,44 @@ export component AddSymbolDialog inherits Rectangle {
     callback new-list-clicked();
     callback close();
 
-    background: #66000000;
-    // TODO(FW2-E): per reference.
+    background: DialogColors.backdrop;
+    init => { keys.focus(); }
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.close(); }
+            scroll-event(ev) => { return accept; }
+        }
+        DialogPanel {
+            window-width: root.width;
+            panel-width: 360px;
+            title: "Add to Watchlist";
+            subtitle: "Choose which watchlists \{root.symbol} appears in.";
+            Flickable {
+                height: min(rows.preferred-height, max(28px, min(280px, root.height - 180px)));
+                content-width: self.width;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    for entry[i] in root.checks : MembershipRow {
+                        entry: entry;
+                        toggled(on) => { root.membership-toggled(i, on); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: "New Watchlist";
+                    text-only: true;
+                    clicked => { root.new-list-clicked(); }
+                }
+            }
+        }
+    }
 }

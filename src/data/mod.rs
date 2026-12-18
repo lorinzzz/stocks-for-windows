@@ -12,3 +12,6 @@ pub mod session;
 
 /// WP2-C owns this file: symbol search client (Yahoo search endpoint).
 pub mod search;
+
+/// FW2-F owns this file: crumb/cookie-auth v7 quote endpoint -> QuoteStats.
+pub mod quote;

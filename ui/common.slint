@@ -19,6 +19,9 @@ export struct RowData {
     // Rust fills exchange and leaves currency empty until known.
     exchange: string,
     currency: string,
+    // true when the symbol is already in the CURRENT watchlist (drives
+    // the search row's checkmark state).
+    added: bool,
 }
 
 // One point of the detail-chart series.

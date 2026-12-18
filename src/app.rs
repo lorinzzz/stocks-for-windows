@@ -16,7 +16,8 @@ use crate::data::yahoo::YahooClient;
 use crate::store::WatchlistStore;
 use crate::{ListCheck, MainWindow, PointData, RowData, StatItem};
 use slint::{
-    ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, invoke_from_event_loop,
+    ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+    invoke_from_event_loop,
 };
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -65,6 +66,7 @@ struct RowPrepared {
     spark_commands: String,
     exchange: String,
     currency: String,
+    added: bool,
 }
 
 fn prepare_row(q: &QuoteSnapshot, mode: ChangeMode) -> RowPrepared {
@@ -85,6 +87,7 @@ fn prepare_row(q: &QuoteSnapshot, mode: ChangeMode) -> RowPrepared {
         spark_commands: path_commands(&prices, 100.0, 100.0),
         exchange: q.exchange.clone(),
         currency: q.currency.clone(),
+        added: false,
     }
 }
 
@@ -101,13 +104,13 @@ fn placeholder_row(symbol: &str) -> RowPrepared {
         spark_commands: String::new(),
         exchange: String::new(),
         currency: String::new(),
+        added: false,
     }
 }
 
 struct SeriesPrepared {
     commands: String,
     points: Vec<(i32, f32)>,
-    hover_labels: Vec<String>,
     hover_dates: Vec<String>,
     hover_prices: Vec<String>,
     axis_labels: Vec<String>,
@@ -128,12 +131,6 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
         .candles
         .iter()
         .map(|c| session::format_price(c.price))
-        .collect();
-    let hover_labels = series
-        .candles
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("{}  {}", hover_dates[i], hover_prices[i]))
         .collect();
     // Volume band: normalized 0..1 bar heights; empty when no volume data.
     let raw_volumes: Vec<f64> = series.candles.iter().filter_map(|c| c.volume).collect();
@@ -162,7 +159,6 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
                 (c.t_ms as i32, c.price as f32)
             })
             .collect(),
-        hover_labels,
         hover_dates,
         hover_prices,
         axis_labels: axis_labels(&prices),
@@ -269,6 +265,7 @@ fn into_row_data(p: RowPrepared) -> RowData {
         spark_commands: p.spark_commands.into(),
         exchange: p.exchange.into(),
         currency: p.currency.into(),
+        added: p.added,
     }
 }
 
@@ -322,9 +319,6 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
             .collect::<Vec<_>>(),
     ));
     app.set_detail_series(points);
-    let hover: ModelRc<SharedString> =
-        ModelRc::new(VecModel::from(s.hover_labels.iter().map(Into::into).collect::<Vec<_>>()));
-    app.set_detail_hover_labels(hover);
     let hover_dates: ModelRc<SharedString> =
         ModelRc::new(VecModel::from(s.hover_dates.iter().map(Into::into).collect::<Vec<_>>()));
     app.set_detail_hover_dates(hover_dates);
@@ -354,12 +348,94 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
     app.set_detail_stats(stats);
 }
 
-/// Stats grid labels, column-major (docs/reference-notes.md §4):
-/// Open/High/Low | Vol/P-E/Mkt Cap | 52W H/L/Avg Vol | Yield/Beta/EPS.
+/// Stats grid labels, row-major (docs/reference-notes.md §4): the model is
+/// 4 columns x 3 visual rows; items 0-3 = row 1, 4-7 = row 2, 8-11 = row 3.
 const STATS_LABELS: [&str; 12] = [
     "Open", "Vol", "52W H", "Yield", "High", "P-E", "52W L", "Beta", "Low", "Mkt Cap", "Avg Vol",
     "EPS",
 ];
+
+/// Apple compact volume/market-cap format: "5.288B", "1.149M", "335.0B".
+fn fmt_compact(v: f64) -> String {
+    let (div, suf) = if v >= 1e12 {
+        (1e12_f64, "T")
+    } else if v >= 1e9 {
+        (1e9_f64, "B")
+    } else if v >= 1e6 {
+        (1e6_f64, "M")
+    } else if v >= 1e3 {
+        (1e3_f64, "K")
+    } else {
+        return session::format_price(v);
+    };
+    let u = v / div;
+    if u >= 100.0 {
+        format!("{u:.1}{suf}")
+    } else {
+        format!("{u:.3}{suf}")
+    }
+}
+
+/// Build the 12-cell stats model; missing values render as the dash.
+fn stats_model(stats: Option<&crate::data::quote::QuoteStats>) -> ModelRc<StatItem> {
+    
+    let dash = || session::DASH.to_string();
+    let Some(s) = stats else {
+        return ModelRc::new(VecModel::from(
+            STATS_LABELS
+                .iter()
+                .map(|l| StatItem {
+                    label: (*l).into(),
+                    value: session::DASH.into(),
+                })
+                .collect::<Vec<_>>(),
+        ));
+    };
+    let vals: [String; 12] = [
+        s.open.map(session::format_price).unwrap_or_else(dash),
+        s.volume.map(fmt_compact).unwrap_or_else(dash),
+        s.fifty_two_week_high
+            .map(session::format_price)
+            .unwrap_or_else(dash),
+        s.yield_pct
+            .map(|v| format!("{}%", session::format_price(v)))
+            .unwrap_or_else(dash),
+        s.day_high.map(session::format_price).unwrap_or_else(dash),
+        s.pe_ratio.map(session::format_price).unwrap_or_else(dash),
+        s.fifty_two_week_low
+            .map(session::format_price)
+            .unwrap_or_else(dash),
+        s.beta.map(session::format_price).unwrap_or_else(dash),
+        s.day_low.map(session::format_price).unwrap_or_else(dash),
+        s.market_cap.map(fmt_compact).unwrap_or_else(dash),
+        s.avg_vol_3m.map(fmt_compact).unwrap_or_else(dash),
+        s.eps.map(session::format_price).unwrap_or_else(dash),
+    ];
+
+    ModelRc::new(VecModel::from(
+        STATS_LABELS
+            .iter()
+            .zip(vals.iter())
+            .map(|(l, v)| StatItem {
+                label: (*l).into(),
+                value: v.as_str().into(),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Apply the cached quote stats (or the dash placeholder) for a symbol.
+fn apply_cached_stats(
+    app: &MainWindow,
+    symbol: &str,
+    stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+) {
+    let model = {
+        let map = stats.lock().unwrap();
+        stats_model(map.get(symbol))
+    };
+    app.set_detail_stats(model);
+}
 
 // ---------------------------------------------------------------------------
 // App entry
@@ -371,6 +447,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
     let client = Arc::new(YahooClient::new());
     let snapshots: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(HashMap::new()));
+    // Per-symbol quote stats (crumb endpoint) for the detail stats grid.
+    let quote_stats: Shared<HashMap<String, crate::data::quote::QuoteStats>> =
+        Arc::new(Mutex::new(HashMap::new()));
     // Global watchlist change display mode (FW2-D: cycles on badge click).
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
     // (last refresh ms, current interval ms)
@@ -398,10 +477,29 @@ pub fn run() -> Result<(), slint::PlatformError> {
     {
         let store = store.clone();
         let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_row_selected(move |i| {
             let app = weak.unwrap();
+            // While searching, the index refers to the SEARCH results, not
+            // the watchlist rows (FW2-A integration note): show that
+            // symbol's detail without disturbing row selection.
+            if app.get_search_open() {
+                let results = app.get_search_results();
+                if let Some(row) = results.row_data(i.max(0) as usize) {
+                    let symbol = row.symbol.to_string();
+                    app.set_selected_symbol(symbol.clone().into());
+                    if let Some(q) = snapshots.lock().unwrap().get(&symbol) {
+                        let q = q.clone();
+                        update_detail_header(&app, &q);
+                    }
+                    apply_cached_stats(&app, &symbol, &quote_stats);
+                    let range = range_at(app.get_selected_range());
+                    tx.send(Request::Series(symbol, range)).ok();
+                }
+                return;
+            }
             app.set_selected_index(i);
             let symbol = {
                 let st = store.lock().unwrap();
@@ -416,6 +514,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 let q = q.clone();
                 update_detail_header(&app, &q);
             }
+            apply_cached_stats(&app, &symbol, &quote_stats);
             let range = range_at(app.get_selected_range());
             tx.send(Request::Series(symbol, range)).ok();
         });
@@ -704,6 +803,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let last_refresh_w = last_refresh.clone();
     let store_w = store.clone();
     let mode_w = change_mode.clone();
+    let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
@@ -726,6 +826,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     let snapshots_c = snapshots_w.clone();
                     let store_c = store_w.clone();
                     let mode_c = mode_w.clone();
+                    let quote_stats_c = quote_stats_w.clone();
                     let tx_c = tx_w.clone();
                     let any_pre = snaps.iter().any(|s| s.session == MarketSession::PreMarket);
                     let any_post = snaps.iter().any(|s| s.session == MarketSession::PostMarket);
@@ -738,6 +839,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     } else {
                         "Market Closed"
                     };
+                    // One batched crumb-auth quote call per refresh feeds the
+                    // stats grid (FW2-F). Failures are non-fatal.
+                    if let Ok(stats) =
+                        crate::data::quote::fetch_quote_stats(&search_client, &symbols)
+                    {
+                        let mut map = quote_stats_w.lock().unwrap();
+                        for s in stats {
+                            map.insert(s.symbol.clone(), s);
+                        }
+                    }
                     let _ = invoke_from_event_loop(move || {
                         let app = weak.unwrap();
                         app.set_market_status(market_status.into());
@@ -769,8 +880,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
                             let map = snapshots_c.lock().unwrap();
                             if let Some(q) = map.get(&selected) {
                                 let q = q.clone();
+                                drop(map);
                                 update_detail_header(&app, &q);
+                            } else {
+                                drop(map);
                             }
+                            apply_cached_stats(&app, &selected, &quote_stats_c);
                             let range = range_at(app.get_selected_range());
                             // Keep the intraday chart live with the quotes.
                             tx_c.send(Request::Series(selected, range)).ok();
@@ -813,6 +928,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
                             spark_commands: String::new(),
                             exchange: r.exchange.clone(),
                             currency: String::new(),
+                            // Membership checkmark state for the search rows.
+                            added: store_w
+                                .lock()
+                                .unwrap()
+                                .current()
+                                .symbols
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case(&r.symbol)),
                         })
                         .collect();
                     let weak = weak.clone();

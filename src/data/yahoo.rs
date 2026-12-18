@@ -522,6 +522,7 @@ struct RawIndicators {
 #[derive(Debug, Deserialize)]
 struct RawQuote {
     close: Option<Vec<Option<f64>>>,
+    volume: Option<Vec<Option<f64>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -760,7 +761,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let periods_v = meta_v.and_then(|m| v_get(m, "currentTradingPeriod"));
     let raw_windows = windows_from(typed_periods, periods_v);
 
-    // Timestamps (epoch seconds) and closes.
+    // Parallel arrays of timestamps (epoch seconds), closes, and optional volumes.
     let timestamps: Vec<Option<i64>> = match typed.as_ref().and_then(|t| t.timestamp.as_ref()) {
         Some(ts) => ts.clone(),
         None => result
@@ -770,12 +771,13 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
             .unwrap_or_default(),
     };
 
-    let closes: Vec<Option<f64>> = typed
+    let typed_quote = typed
         .as_ref()
         .and_then(|t| t.indicators.as_ref())
         .and_then(|i| i.quote.as_ref())
         .and_then(|q| q.first())
-        .and_then(|q| q.as_ref())
+        .and_then(|q| q.as_ref());
+    let closes: Vec<Option<f64>> = typed_quote
         .and_then(|q| q.close.as_ref())
         .map(|c| {
             c.iter()
@@ -789,6 +791,10 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
                 .map(|arr| arr.iter().map(|x| v_f64(Some(x))).collect())
         })
         .unwrap_or_default();
+    let volumes = typed_quote.and_then(|q| q.volume.as_ref());
+    let raw_volumes = result
+        .pointer("/indicators/quote/0/volume")
+        .and_then(Value::as_array);
 
     let mut candles: Vec<Candle> = Vec::new();
     for (i, ts) in timestamps.iter().enumerate() {
@@ -799,10 +805,14 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         if !price.is_finite() || *price <= 0.0 {
             continue;
         }
+        let volume = volumes
+            .and_then(|values| values.get(i).copied().flatten())
+            .filter(|v| v.is_finite())
+            .or_else(|| v_f64(raw_volumes.and_then(|values| values.get(i))));
         candles.push(Candle {
             t_ms: normalize_ts_ms(*t_s),
             price: *price,
-            volume: None,
+            volume,
         });
     }
     candles.sort_by_key(|c| c.t_ms);
@@ -1210,7 +1220,7 @@ mod tests {
             Candle {
                 t_ms: 1_797_498_000_000,
                 price: 328.05,
-                volume: None,
+                volume: Some(0.0),
             }
         );
         assert_eq!(
@@ -1218,7 +1228,7 @@ mod tests {
             Candle {
                 t_ms: 1_797_555_597_000,
                 price: 329.6835,
-                volume: None,
+                volume: Some(0.0),
             }
         );
 
@@ -1304,7 +1314,7 @@ mod tests {
             Candle {
                 t_ms: 1_797_517_800_000,
                 price: 325.3949890136719,
-                volume: None,
+                volume: Some(2_446_500.0),
             }
         );
         assert_eq!(
@@ -1312,7 +1322,7 @@ mod tests {
             Candle {
                 t_ms: 1_797_540_900_000,
                 price: 328.70001220703125,
-                volume: None,
+                volume: Some(3_776_548.0),
             }
         );
         assert!(q
@@ -1615,7 +1625,10 @@ mod tests {
                         "currentTradingPeriod": "unexpected"
                     },
                     "timestamp": ["bad", t0, t0 + 300, null],
-                    "indicators": { "quote": [{ "close": [null, "10.5", 11.0, 12.0] }] }
+                    "indicators": { "quote": [{
+                        "close": [null, "10.5", 11.0, 12.0],
+                        "volume": [99, "200", null]
+                    }] }
                 }],
                 "error": null
             }
@@ -1633,7 +1646,7 @@ mod tests {
                 Candle {
                     t_ms: t0 * 1000,
                     price: 10.5,
-                    volume: None,
+                    volume: Some(200.0),
                 },
                 Candle {
                     t_ms: (t0 + 300) * 1000,
@@ -1827,6 +1840,8 @@ mod tests {
             .all(|c| c.t_ms >= thu_reg.0 && c.t_ms < thu_reg.1));
         approx(q.spark.first().unwrap().price, 325.3949890136719);
         approx(q.spark.last().unwrap().price, 328.70001220703125);
+        assert_eq!(q.spark.first().unwrap().volume, Some(2_446_500.0));
+        assert_eq!(q.spark.last().unwrap().volume, Some(3_776_548.0));
         // Pre-market price = last Friday pre-market candle (the live 04:38:08 ET tick).
         approx(q.extended_price.unwrap(), 330.17);
         // Pre-market base = Thursday's close (the most recent regular close).
@@ -1838,6 +1853,7 @@ mod tests {
         assert_eq!(series.first().unwrap().t_ms, thu_reg.0);
         assert_eq!(series.last().unwrap().t_ms, 1_797_586_688_000);
         approx(series.last().unwrap().price, 330.17);
+        assert_eq!(series.last().unwrap().volume, Some(0.0));
         assert!(series.iter().all(|c| c.t_ms >= thu_reg.0));
     }
 

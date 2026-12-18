@@ -43,9 +43,8 @@ export component MainWindow inherits Window {
     // FW2-B contracts (volume band + stats grid + two-line hover readout)
     in-out property <[float]> detail-volume-bars;
     in-out property <[StatItem]> detail-stats;
-    in-out property <[string]> detail-hover-labels;      // legacy full readouts (removed at FW2-B merge)
-    in-out property <[string]> detail-hover-dates;       // FW2-B two-line readout, line 1
-    in-out property <[string]> detail-hover-prices;      // FW2-B two-line readout, line 2 (blue)
+    in-out property <[string]> detail-hover-dates;       // two-line readout, line 1
+    in-out property <[string]> detail-hover-prices;      // two-line readout, line 2 (blue)
     // FW2-A contract: sidebar footer live/closed status
     in-out property <string> market-status;
     // FW2-E contracts: watchlist menus + dialogs
@@ -104,7 +103,6 @@ export component MainWindow inherits Window {
             gain: root.detail-gain;
             secondary: root.detail-secondary;
             secondary-gain: root.detail-secondary-gain;
-            hover-labels: root.detail-hover-labels;     // legacy slot until FW2-B merge
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;

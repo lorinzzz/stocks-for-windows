@@ -1,27 +1,115 @@
-// FW2-C OWNED FILE (search result row). Replace the TODO body; keep the
-// exported component name and these in-properties/callbacks exactly (you may
-// add private helpers). Do not edit other files.
-//
-// Apple reference (docs/reference-notes.md §3): one search result row,
-// ~66px, two lines:
-//   line 1: circled add-state control (blue + in light ring, or blue filled
-//           circle with white check when already added) · bold ticker ·
-//           gray small-caps EXCHANGE · CURRENCY · right-aligned bold price
-//           + plain colored change text (NO pill)
-//   line 2: gray company name
-// Selected/highlighted row renders a gray rounded-rect background.
-// The + fires add-requested(symbol); the whole row fires selected().
-
 import { Theme } from "theme.slint";
 import { RowData } from "common.slint";
 
 export component SearchResultRow inherits Rectangle {
     in property <RowData> result;
-    in property <bool> added;        // true -> checkmark state instead of +
-    in property <bool> highlighted;  // gray rounded background
+    in property <bool> added;
+    in property <bool> highlighted;
     callback add-requested(string);
     callback selected();
 
-    background: transparent;
-    // TODO(FW2-C): full row per the reference.
+    private property <string> metadata: root.result.exchange != "" && root.result.currency != ""
+        ? "\{root.result.exchange} · \{root.result.currency}"
+        : root.result.exchange + root.result.currency;
+
+    height: 66px;
+    border-radius: 8px;
+    background: root.highlighted ? Theme.selection-fill
+        : (row-touch.has-hover || add-touch.has-hover) ? Theme.elevated-card
+        : transparent;
+
+    // The add target sits above the row target so it receives its own clicks.
+    row-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: add-touch.has-hover
+                ? (root.added ? Theme.accent : Theme.separator).brighter(0.45)
+                : root.added ? Theme.accent : Theme.separator;
+            background: root.added ? Theme.accent : Theme.elevated-card;
+
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.added ? "M 3.5 8.5 L 6.5 11.5 L 12.5 4.5"
+                    : "M 3.5 8 L 12.5 8 M 8 3.5 L 8 12.5";
+                stroke: root.added ? #FFFFFF : Theme.accent;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+
+            add-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.add-requested(root.result.symbol); }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                cross-axis-alignment: center;
+
+                Text {
+                    horizontal-stretch: 0;
+                    text: root.result.symbol;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-text;
+                    font-size: 15px;
+                    font-weight: FontWeight.bold;
+                    overflow: elide;
+                }
+
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.metadata;
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-text;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+
+                if root.result.price != "" : Text {
+                    text: root.result.price;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-text;
+                    font-size: 15px;
+                    font-weight: FontWeight.bold;
+                }
+
+                if root.result.change != "" : Text {
+                    text: root.result.change;
+                    color: root.result.gain ? Theme.gain : Theme.loss;
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                }
+            }
+
+            Text {
+                text: root.result.name;
+                color: Theme.text-secondary;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
 }

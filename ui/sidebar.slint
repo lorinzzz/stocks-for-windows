@@ -1,207 +1,166 @@
-// WP3-A OWNED FILE (sidebar). Replace the TODO body; keep the exported name
-// and signatures (main.slint wires to them — you may add private helpers but
-// not rename/remove these). Do not edit other files.
-//
-// Build per docs/design-spec.md §1-§5: 260px panel; watchlist header with
-// name; search field (click => search-clicked()); scrollable virtualized
-// rows (56px) from `rows`; selected highlight via selection-fill + accent;
-// hover reveals remove action; pinned "Business News" entry at the bottom;
-// Up/Down keyboard navigation; sparkline drawn from `spark` per row,
-// colored gain/loss. Placeholder rows in the stub compile but render nothing.
-//
-// Implementation notes (WP3-A):
-// - Rows position their texts / path inside the row Rectangle (fixed heights
-//   per row so the math stays exact): 56px normally, 66px when the row has an
-//   extended-hours `secondary` line (spec §6). The row fills the ListView's
-//   row layout width, and right-hand elements are anchored to `parent.width`,
-//   so they adapt if the sidebar is resized or a scrollbar appears.
-// - Sparkline: Path.commands is bound directly to row-data.spark-commands
-//   (host fills the SVG-style commands). Pure .slint can't reduce the
-//   `spark` float array (no array min/max, no loops in functions), so an
-//   empty spark-commands string simply draws nothing.
-// - Remove action lives in a 34px right gutter so it never covers the price
-//   column. Hit-testing uses the single row TouchArea's mouse-x (no nested
-//   TouchArea above the row hover => no has-hover flicker).
-// - Keyboard: FocusScope wrapping the panel, focused on init and on row
-//   click; Up/Down call row-selected(clamped) and ensure-row-visible().
-// - "Business News" is purely visual (hover tint, no callback in main.slint).
-
 import { Theme } from "theme.slint";
 import { RowData } from "common.slint";
+import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
 
-// One watchlist row (56 px, or 66 px with an extended-hours line). Pure
-// presentation; selection and removal are delegated to the Sidebar so the
-// ListView stays virtualized.
+component CloseButton inherits TouchArea {
+    width: 24px;
+    height: 24px;
+    mouse-cursor: pointer;
+    accessible-role: button;
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.has-hover ? Theme.text-secondary : Theme.text-secondary.darker(0.35);
+        Text {
+            text: "×";
+            color: Theme.text-primary;
+            font-size: 14px;
+            font-weight: 600;
+        }
+    }
+}
+
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
     in property <bool> is-selected;
     callback select();
     callback remove();
+    callback change-mode();
 
-    // A Rectangle fills its parent, so the ListView's row layout gives the
-    // row the full viewport width; inner elements anchor to root.width.
-    //
-    // Extended-hours line (spec §6): when `secondary` is non-empty the row
-    // grows from 56px to 66px to make room for a third, 11px line under the
-    // primary change. With an empty `secondary` the row is exactly the
-    // original 56px layout.
-    private property <bool> has-secondary: root.row-data.secondary != "";
-    private property <length> row-h: root.has-secondary ? 66px : 56px;
-    height: root.row-h;
+    height: 90px;
+    private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
+    private property <length> right-edge: root.width - 34px;
+    // Let a non-overlay scrollbar take space from the graph, not the ticker.
+    private property <length> spark-width: min(68px, root.width - 192px);
+    private property <length> label-x: 18px + root.spark-width + 6px;
+    private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
 
-    // Vertical centers of the sparkline and the remove button follow the row
-    // height so both stay vertically centered when the row grows.
-    private property <length> spark-y: root.has-secondary ? 23px : 18px;
-    private property <length> remove-y: root.has-secondary ? 25px : 20px;
-
-    // True when the pointer is inside the remove-button hit box in the right
-    // gutter (the 16px circle at x = width-26, y = remove-y, with a 4px halo).
-    private property <bool> remove-hot:
-        ta.has-hover
-            && ta.mouse-x >= root.width - 30px && ta.mouse-x <= root.width - 8px
-            && ta.mouse-y >= root.remove-y - 2px && ta.mouse-y <= root.remove-y + 18px;
-
-    background: root.is-selected ? Theme.selection-fill
-        : ta.has-hover ? Theme.elevated-card
-        : transparent;
-    animate background { duration: 120ms; }
-
-    // Accent left edge of the selected row.
-    if root.is-selected : Rectangle {
-        x: 0;
-        y: 0;
-        width: 3px;
-        height: parent.height;
-        background: Theme.accent;
+    Rectangle {
+        width: parent.width - 28px;
+        height: parent.height - 6px;
+        border-radius: 10px;
+        background: root.is-selected ? Theme.selection-fill
+            : row-touch.has-hover ? Theme.elevated-card : transparent;
+        animate background { duration: 120ms; }
     }
 
-    // Left column: symbol over company name. 112px wide so long names
-    // ("NVIDIA Corporation") fit at 260px; the sparkline starts after it.
-    Text {
-        x: 14px;
-        y: 10px;
-        width: 112px;
-        height: 20px;
-        text: root.row-data.symbol;
-        color: Theme.text-primary;
-        font-size: 15px;
-        font-weight: 600;
-        overflow: elide;
-        vertical-alignment: center;
-    }
-    Text {
-        x: 14px;
-        y: 31px;
-        width: 112px;
-        height: 16px;
-        text: root.row-data.name;
-        color: Theme.text-secondary;
-        font-size: 12px;
-        overflow: elide;
-        vertical-alignment: center;
-    }
-
-    // Sparkline between the name column and the price column. The host
-    // generates commands in a 100x100 box, so pin the viewbox and stretch:
-    // Slint's default `contain` fit would squeeze a square path into 20px.
-    Path {
-        x: 128px;
-        y: root.spark-y;
-        width: 28px;
-        height: 20px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 100;
-        viewbox-height: 100;
-        fit: fill;
-        stroke: root.row-data.gain ? Theme.gain : Theme.loss;
-        stroke-width: 1.5px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: transparent;
-        commands: root.row-data.spark-commands;
-    }
-
-    // Right column: price over change, right-aligned in the content area
-    // (ends 34px from the right edge, leaving the remove gutter clear).
-    Text {
-        x: parent.width - 98px;
-        y: 10px;
-        width: 64px;
-        height: 20px;
-        text: root.row-data.price;
-        color: Theme.text-primary;
-        font-size: 15px;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    Text {
-        x: parent.width - 98px;
-        y: 31px;
-        width: 64px;
-        height: 16px;
-        text: root.row-data.change;
-        color: root.row-data.gain ? Theme.gain : Theme.loss;
-        font-size: 13px;
-        font-weight: 500;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-
-    // Extended-hours line (spec §6): e.g. "After hours -0.60%". Sits below
-    // the primary change, right-aligned to the same right edge as price /
-    // change (width-34, outside the remove gutter), colored by the sign of
-    // the EXTENDED move and slightly muted. Its box starts at x=122 (right of
-    // the name column) and its y band (47..61) is below the sparkline band
-    // (23..43 in a 66px row), so it overlaps neither the sparkline nor the
-    // remove button.
-    if root.has-secondary : Text {
-        x: 122px;
-        y: 47px;
-        width: parent.width - 156px;
-        height: 14px;
-        text: root.row-data.secondary;
-        color: (root.row-data.secondary-gain ? Theme.gain : Theme.loss).transparentize(0.12);
-        font-size: 11px;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-
-    // Hover-revealed remove action in the right gutter.
-    if ta.has-hover : Rectangle {
-        x: parent.width - 26px;
-        y: root.remove-y;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: root.remove-hot ? Theme.separator : transparent;
+    // The host supplies a 100×100 polyline. Draw the baseline separately so
+    // the stroke pattern never applies to the curve or to a missing quote.
+    if root.row-data.spark-commands != "" : Rectangle {
+        x: 18px;
+        width: root.spark-width;
+        height: 30px;
         Path {
-            x: 0;
-            y: 0;
-            width: 16px;
-            height: 16px;
-            viewbox-width: 16;
-            viewbox-height: 16;
-            commands: "M 4.5 4.5 L 11.5 11.5 M 4.5 11.5 L 11.5 4.5";
-            stroke: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
-            stroke-width: 1.3px;
+            viewbox-width: 68;
+            viewbox-height: 30;
+            fit: fill;
+            commands: "M 0 29 L 68 29";
+            stroke: root.trend.transparentize(0.32);
+            stroke-width: 1px;
+            stroke-dash-array: [4px, 3px];
+        }
+        Path {
+            viewbox-width: 100;
+            viewbox-height: 100;
+            fit: fill;
+            commands: root.row-data.spark-commands;
+            stroke: root.trend;
+            stroke-width: 1.5px;
             stroke-line-cap: round;
+            stroke-line-join: round;
         }
     }
 
-    // Row-wide hit area: the remove hit box deletes, anywhere else selects.
-    ta := TouchArea {
+    // Each label can use the space left by its own right-aligned value.
+    Text {
+        x: root.label-x;
+        y: root.line-y;
+        width: price.x - self.x - 6px;
+        height: 22px;
+        text: root.row-data.symbol;
+        font-family: Theme.font-text;
+        font-size: 15px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: root.label-x;
+        y: badge.y;
+        width: badge.x - self.x - 6px;
+        height: badge.height;
+        text: root.row-data.name;
+        font-family: Theme.font-text;
+        font-size: 12px;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    price := Text {
+        x: root.right-edge - self.width;
+        y: root.line-y;
+        width: min(self.preferred-width, 82px);
+        height: 22px;
+        text: root.row-data.price;
+        font-family: Theme.font-text;
+        font-size: 15px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // Extended-hours moves have their own sign and fit inside the same pitch.
+    if root.row-data.secondary != "" : Text {
+        x: root.label-x;
+        y: badge.y + badge.height + 2px;
+        width: root.right-edge - self.x;
+        height: 16px;
+        text: root.row-data.secondary;
+        font-family: Theme.font-text;
+        font-size: 11px;
+        color: root.row-data.secondary-gain ? Theme.gain : Theme.loss;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    row-touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => {
-            if (root.remove-hot) {
-                root.remove();
-            } else {
-                root.select();
+        clicked => { root.select(); }
+
+        badge := Rectangle {
+            x: root.right-edge - self.width;
+            y: root.line-y + 25px;
+            width: min(change.preferred-width + 16px, 82px);
+            height: 20px;
+            border-radius: 5px;
+            visible: root.row-data.change != "";
+            background: root.row-data.change == "—" ? Theme.text-secondary : root.trend;
+            change := Text {
+                width: parent.width - 12px;
+                text: root.row-data.change;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary.brighter(0.05);
+                horizontal-alignment: center;
+                overflow: elide;
             }
+            TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Change display: " + root.row-data.change;
+                clicked => { root.change-mode(); }
+            }
+        }
+        if row-touch.has-hover : CloseButton {
+            x: root.right-edge + 1px;
+            accessible-label: "Remove " + root.row-data.symbol;
+            clicked => { root.remove(); }
         }
     }
 }
@@ -210,198 +169,301 @@ export component Sidebar inherits Rectangle {
     in property <string> watchlist-name;
     in property <[RowData]> rows;
     in property <int> selected-index;
-    // --- FW2-A contracts (keep these names; wire them in the redesign) ---
-    in property <string> market-status;          // footer right label
-    in property <bool> search-open;              // inline search mode (results below the field)
-    in property <[RowData]> search-results;       // rows to render while searching
+    in property <string> market-status;
+    in property <bool> search-open;
+    in property <[RowData]> search-results;
     callback row-selected(int);
     callback remove-requested(int);
-    callback search-clicked();                   // legacy; superseded by search-exited flow
-    callback search-exited();                    // Done button leaves search mode
+    callback search-clicked();
+    callback search-exited();
     callback search-query-changed(string);
     callback search-add-requested(string);
-    callback change-mode-clicked();              // clicking a row's change value cycles the mode
-    callback watchlist-menu-clicked();           // header name / stacked-chevron click
+    callback change-mode-clicked();
+    callback watchlist-menu-clicked();
 
     width: 260px;
     background: Theme.panel-bg;
 
-    // Next index requested by keyboard navigation (clamped to the model).
-    private property <int> nav-target: 0;
+    function clear-search() {
+        input.text = "";
+        input.x = 0px;
+        root.search-query-changed("");
+    }
 
-    // Give the sidebar focus on startup so Up/Down work before any click.
     init => { key-scope.focus(); }
+    changed search-open => {
+        if root.search-open {
+            input.focus();
+        } else {
+            if input.text != "" { root.clear-search(); }
+            key-scope.focus();
+        }
+    }
+
+    function navigate(index: int) {
+        root.row-selected(index);
+        list.ensure-row-visible(index, ScrollBehavior.smooth);
+    }
 
     key-scope := FocusScope {
-        key-pressed(ev) => {
-            if (ev.text == Key.DownArrow) {
-                if root.rows.length > 0 {
-                    root.nav-target = max(min(root.selected-index + 1, root.rows.length - 1), 0);
-                    root.row-selected(root.nav-target);
-                    list.ensure-row-visible(root.nav-target, ScrollBehavior.smooth);
-                }
+        capture-key-pressed(ev) => {
+            if root.search-open && ev.text == Key.Escape {
+                root.search-exited();
                 return accept;
             }
-            if (ev.text == Key.UpArrow) {
-                if root.rows.length > 0 {
-                    root.nav-target = max(min(root.selected-index - 1, root.rows.length - 1), 0);
-                    root.row-selected(root.nav-target);
-                    list.ensure-row-visible(root.nav-target, ScrollBehavior.smooth);
-                }
+            return reject;
+        }
+        key-pressed(ev) => {
+            if root.search-open || root.rows.length == 0 { return reject; }
+            if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
+                root.navigate(clamp(root.selected-index + (ev.text == Key.DownArrow ? 1 : -1),
+                    0, root.rows.length - 1));
                 return accept;
             }
             return reject;
         }
 
         VerticalLayout {
-            // Watchlist header: name + chevron (visual only in v1).
             HorizontalLayout {
-                height: 40px;
+                height: 56px;
                 padding-left: 14px;
-                padding-right: 12px;
-                spacing: 5px;
-                alignment: start;
+                padding-right: 14px;
+                spacing: 8px;
+                cross-axis-alignment: center;
 
-                Text {
-                    height: 40px;
-                    text: root.watchlist-name;
-                    color: Theme.text-primary;
-                    font-size: 13px;
-                    font-weight: 600;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
-                Text {
-                    height: 40px;
-                    text: "v";
-                    color: Theme.text-secondary;
-                    font-size: 9px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-            }
-
-            // Search field trigger (32px tall field inside a 44px band).
-            Rectangle {
-                height: 44px;
-
-                Rectangle {
-                    x: 12px;
-                    y: 3px;
-                    width: parent.width - 24px;
-                    height: 32px;
-                    border-radius: 8px;
+                field := Rectangle {
+                    horizontal-stretch: 1;
+                    height: 34px;
+                    border-radius: self.height / 2;
                     background: Theme.elevated-card;
-                    border-width: search-ta.has-hover ? 1px : 0px;
-                    border-color: Theme.accent;
+                    border-width: root.search-open ? 2px : 1px;
+                    border-color: root.search-open ? Theme.accent : Theme.separator;
 
-                    // Magnifier: ring + handle.
-                    Rectangle {
-                        x: 10px;
-                        y: 12.5px;
-                        width: 7px;
-                        height: 7px;
-                        border-radius: 3.5px;
-                        border-width: 1.3px;
-                        border-color: Theme.text-secondary;
-                        background: transparent;
+                    TouchArea {
+                        mouse-cursor: text;
+                        clicked => {
+                            if root.search-open { input.focus(); }
+                            else { root.search-clicked(); }
+                        }
                     }
                     Rectangle {
-                        x: 14.4px;
-                        y: 18.4px;
-                        width: 4.6px;
-                        height: 1.3px;
+                        x: 11px;
+                        y: 10px;
+                        width: 11px;
+                        height: 11px;
+                        border-radius: 5.5px;
+                        border-width: 1.6px;
+                        border-color: Theme.text-secondary;
+                    }
+                    Rectangle {
+                        x: 19px;
+                        y: 21px;
+                        width: 6px;
+                        height: 1.6px;
                         background: Theme.text-secondary;
                         transform-rotation: 45deg;
                     }
 
-                    Text {
-                        x: 27px;
-                        y: 0;
-                        width: parent.width - 36px;
-                        height: parent.height;
-                        text: "Search for a symbol";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    Rectangle {
+                        x: 31px;
+                        width: field.width - self.x - (input.text == "" ? 12px : 31px);
+                        clip: true;
+                        if input.text == "" : Text {
+                            width: 100%;
+                            text: root.search-open ? "Search Stocks" : "Stocks";
+                            font-family: Theme.font-text;
+                            font-size: 13px;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                        input := TextInput {
+                            enabled: root.search-open;
+                            accessible-label: "Search Stocks";
+                            width: max(parent.width, self.preferred-width);
+                            height: 100%;
+                            x: 0px;
+                            vertical-alignment: center;
+                            font-family: Theme.font-text;
+                            font-size: 13px;
+                            color: Theme.text-primary;
+                            selection-background-color: Theme.accent;
+                            selection-foreground-color: Theme.text-primary;
+                            edited => { root.search-query-changed(self.text); }
+                            cursor-position-changed(pos) => {
+                                self.x = clamp(self.x, parent.width - self.width, 0px);
+                                if pos.x + self.x < 0px {
+                                    self.x = -pos.x;
+                                } else if pos.x + self.x > parent.width - self.text-cursor-width {
+                                    self.x = parent.width - self.text-cursor-width - pos.x;
+                                }
+                            }
+                        }
                     }
-
-                    search-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.search-clicked(); }
+                    if root.search-open && input.text != "" : CloseButton {
+                        x: field.width - self.width - 5px;
+                        accessible-label: "Clear search";
+                        clicked => {
+                            root.clear-search();
+                            input.focus();
+                        }
+                    }
+                }
+                if root.search-open : TouchArea {
+                    width: 40px;
+                    height: field.height;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Done";
+                    clicked => { root.search-exited(); }
+                    Text {
+                        text: "Done";
+                        font-family: Theme.font-text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: parent.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
                     }
                 }
             }
 
-            // Virtualized watchlist (rows are 56px, or 66px with an
-            // extended-hours `secondary` line; ListView measures each row).
+            if root.search-open : Rectangle {
+                height: 24px;
+                Text {
+                    width: parent.width - 36px;
+                    text: "Add symbols to \"" + root.watchlist-name + ".\"";
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    overflow: elide;
+                }
+            }
+            if !root.search-open : VerticalLayout {
+                height: 70px;
+                padding-left: 18px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: "Business News";
+                    font-family: Theme.font-text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: "From  News";
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            header := TouchArea {
+                height: 42px;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.watchlist-name;
+                clicked => { root.watchlist-menu-clicked(); }
+                title := Text {
+                    x: 18px;
+                    width: min(self.preferred-width, parent.width - 54px);
+                    text: root.watchlist-name;
+                    font-family: Theme.font-text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    overflow: elide;
+                }
+                Path {
+                    x: title.x + title.width + 6px;
+                    width: 12px;
+                    height: 16px;
+                    viewbox-width: 12;
+                    viewbox-height: 16;
+                    commands: "M 1 6 L 6 1 L 11 6 M 1 10 L 6 15 L 11 10";
+                    stroke: header.has-hover ? Theme.text-primary : Theme.text-secondary;
+                    stroke-width: 1.8px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+
             Rectangle {
                 vertical-stretch: 1;
                 clip: true;
-
                 list := ListView {
+                    visible: !root.search-open;
                     for row[i] in root.rows : WatchRow {
                         row-data: row;
                         is-selected: i == root.selected-index;
                         select => {
-                            root.row-selected(i);
                             key-scope.focus();
+                            root.row-selected(i);
                         }
                         remove => { root.remove-requested(i); }
+                        change-mode => { root.change-mode-clicked(); }
                     }
                 }
-
-                // Empty watchlist state (spec §6).
-                if root.rows.length == 0 : Text {
-                    width: parent.width - 48px;
-                    text: "No symbols in this watchlist. Use search to add one.";
-                    color: Theme.text-secondary;
+                if !root.search-open && root.rows.length == 0 : Text {
+                    width: parent.width - 36px;
+                    text: "Add symbols to see stock quotes.";
+                    font-family: Theme.font-text;
                     font-size: 12px;
+                    color: Theme.text-secondary;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
+                if root.search-open : ListView {
+                    for result[i] in root.search-results : TouchArea {
+                        height: 66px;
+                        // Show feedback immediately while Rust refreshes quotes.
+                        private property <string> requested-symbol;
+                        private property <string> requested-list;
+                        SearchResultRow {
+                            result: result;
+                            highlighted: parent.has-hover;
+                            added: parent.requested-symbol == result.symbol
+                                && parent.requested-list == root.watchlist-name;
+                            add-requested(sym) => {
+                                parent.requested-symbol = sym;
+                                parent.requested-list = root.watchlist-name;
+                                root.search-add-requested(sym);
+                                input.focus();
+                            }
+                            selected => { root.row-selected(i); }
+                        }
+                    }
+                }
             }
 
-            // Pinned Business News entry (purely visual in v1: hoverable,
-            // fires nothing — main.slint has no callback for it yet). The 8px
-            // bottom padding keeps the row off the window edge without
-            // extending its hover area.
-            Rectangle {
-                height: 1px;
-                background: Theme.separator;
-            }
-            VerticalLayout {
-                padding-bottom: 8px;
-                Rectangle {
-                    height: 40px;
-                    background: bn-ta.has-hover ? Theme.elevated-card : transparent;
-                    animate background { duration: 120ms; }
-
-                    Text {
-                        x: 14px;
-                        y: 0;
-                        height: parent.height;
-                        text: "Business News";
-                        color: Theme.text-primary;
-                        font-size: 13px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                    bn-ta := TouchArea {
-                        mouse-cursor: pointer;
-                    }
+            Rectangle { height: 1px; background: Theme.separator; }
+            HorizontalLayout {
+                height: 34px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Text {
+                    text: "yahoo!finance";
+                    font-family: Theme.font-text;
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.market-status;
+                    font-family: Theme.font-text;
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: right;
+                    overflow: elide;
                 }
             }
         }
     }
 
-    // Panel edge divider against the detail pane.
     Rectangle {
         x: parent.width - 1px;
-        y: 0;
         width: 1px;
-        height: parent.height;
         background: Theme.separator;
     }
 }
