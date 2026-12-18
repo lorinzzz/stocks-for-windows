@@ -52,9 +52,12 @@ impl ChartRange {
     }
 
     /// `(range, interval)` parameters for the Yahoo v8 chart endpoint.
+    /// NOTE: D1 deliberately requests 5d/5m — Yahoo's "1d" rolls to the new
+    /// trading day once pre-market opens, leaving only a few minutes of
+    /// candles; the caller slices the response to the anchor session.
     pub fn yahoo_params(self) -> (&'static str, &'static str) {
         match self {
-            ChartRange::D1 => ("1d", "5m"),
+            ChartRange::D1 => ("5d", "5m"),
             ChartRange::W1 => ("5d", "15m"),
             ChartRange::M1 => ("1mo", "30m"),
             ChartRange::M3 => ("3mo", "1d"),
@@ -130,7 +133,8 @@ pub struct QuoteSnapshot {
     /// Base for the extended-hours move: the most recent REGULAR close.
     /// During post-market that is TODAY's regular close (`regular_price`,
     /// e.g. 102.4 in the acceptance scenario); during pre-market it is the
-    /// prior close (`regular_prev_close`). The data layer (WP2-A) must set
+    /// anchor day's close — also `regular_price` (Friday pre-market moves
+    /// are measured from Thursday's close). The data layer (WP2-A) must set
     /// this accordingly — None means "fall back to regular_prev_close".
     pub extended_prev_close: Option<f64>,
     pub session: MarketSession,

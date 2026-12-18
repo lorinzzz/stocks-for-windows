@@ -21,8 +21,11 @@
 //!   with ?range={range}&interval={interval}&includePrePost=true.
 //!   query2.finance.yahoo.com is tried once as a last-ditch fallback if query1 fails with a
 //!   retryable error (429 / 5xx / transport error) on every attempt.
-//! - fetch_snapshots: ONE chart request per symbol with ChartRange::D1 ("1d", "5m",
-//!   includePrePost=true). That single response provides both the quote and the sparkline.
+//! - fetch_snapshots: ONE chart request per symbol with ChartRange::D1 ("5d", "5m",
+//!   includePrePost=true) — a 5-day window, because Yahoo's "1d" range rolls over to the
+//!   new trading day once pre-market opens (leaving only a few minutes of pre-market
+//!   candles). That single response provides both the quote and the sparkline; the caller
+//!   slices it back to the anchor session (see "D1 ANCHOR" below).
 //!   Symbols are fetched in groups of at most MAX_IN_FLIGHT (=4) scoped threads.
 //! - Retry: 429, 5xx and transport errors are retried up to 3 times with 1s/2s/4s backoff.
 //!   4xx (other than 429) and malformed payloads are not retried.
@@ -35,8 +38,15 @@
 //! - Parse tolerantly: typed `#[derive(Deserialize)]` structs with Option fields are tried
 //!   first; any field that is missing, null or wrongly typed falls back to a
 //!   `serde_json::Value` reader. Missing fields become None/defaults, never a panic.
-//! - Sparkline: the regular-session candles (between the regular window bounds when known;
-//!   all candles when the windows are absent).
+//! - Prev close: `regular_prev_close` = meta.previousClose first (the prior regular-session
+//!   close), falling back to meta.chartPreviousClose. With the 5d/5m D1 payload
+//!   chartPreviousClose is the close BEFORE the whole 5-day range (verified live:
+//!   previousClose=326.57 vs chartPreviousClose=338.65), so it must only be a fallback.
+//! - Sparkline: the regular-session candles of the ANCHOR session only (`[anchor_start,
+//!   anchor_end)` from `anchor_regular_window`), i.e. the most recent completed-or-current
+//!   regular session. Pre/post candles and earlier days in the 5d payload are excluded.
+//!   If no anchor can be computed, the previous fallback applies (regular window bounds
+//!   when known, else every candle).
 //! - Extended price: the close of the last candle inside the relevant extended session's
 //!   window (falling back to meta.preMarketPrice / meta.postMarketPrice).
 //!     * PostMarket -> last candle in the post window; `extended_prev_close` =
@@ -47,7 +57,8 @@
 //!       relies on this to keep showing "After hours -0.60%" beneath the regular number
 //!       until a new pre-market quote replaces it.
 //!     * PreMarket -> last candle in the pre window; `extended_prev_close` =
-//!       Some(regular_prev_close) (the prior regular close).
+//!       Some(regular_price) — the MOST RECENT regular close (e.g. Friday
+//!       pre-market moves are measured from Thursday's close).
 //!     * Regular -> both None (no after-hours line during regular trading).
 //!   If no extended candle/meta price exists -> both None.
 //!   Session classification is delegated to `session::classify_session` (WP2-B).
@@ -64,17 +75,35 @@
 //! 08:30..15:00 EST. So windows are `(start * 1000, end * 1000)` UTC epoch-ms with NO
 //! gmtoffset arithmetic (gmtoffset is only needed for local-time hover labels).
 //!
-//! DAY REALIGNMENT: after the close (and on weekends/holidays) Yahoo rolls
-//! `currentTradingPeriod` to the NEXT session while `timestamp[]`/meta still describe the
-//! session that just finished (the fixture was fetched 2026-12-18 07:53 UTC: its windows
-//! are for Dec 18 while its 193 candles span Dec 17 09:00Z .. Dec 18 01:00Z). Using the raw
-//! windows verbatim would never match a candle to its session. `align_windows_to_candles`
-//! therefore shifts all three windows by an integer number of days (-7..=+1) to the offset
-//! that captures the most candles; if no shift captures any candle (e.g. no candles at all)
-//! the raw windows are kept. The realigned windows are what `QuoteSnapshot.windows` exposes
-//! and what session classification and extended-price extraction use, so they always
-//! describe the trading day the prices belong to. (A DST change can leave the shifted
-//! windows off by one hour for a week at most; harmless for session classification.)
+//! DAY REALIGNMENT: Yahoo's `currentTradingPeriod` describes the exchange's current/next
+//! session, which can be a different day than the prices/candles returned (the checked-in
+//! fixture was fetched 2026-12-18 02:53 EST before Friday's pre-market opened: its 193
+//! candles are Thursday's 09:00Z..01:00Z session while its windows are Friday's; on a
+//! weekend they point at Monday). `align_windows_to_candles` therefore shifts all three
+//! windows by a whole number of days (-7..=+1) until the LATEST candle falls inside the
+//! shifted `[pre.start, post.end]` span (smallest |shift| wins); if no shift captures the
+//! latest candle (no candles at all, or no windows) the raw windows are kept. This anchors
+//! the windows to the session the latest prices belong to, which matters now that the D1
+//! payload spans 5 days: a "most candles captured" rule would pick a full earlier day over
+//! the partial current session. The realigned windows are what `QuoteSnapshot.windows`
+//! exposes and what session classification and extended-price extraction use.
+//!
+//! D1 ANCHOR (5d/5m payload slicing): `anchor_regular_window(now_ms, gmtoffset_sec)` gives
+//! the weekday 09:30–16:00 exchange-local regular session the 1D view belongs to:
+//!   * now inside a weekday regular session -> that in-progress window;
+//!   * otherwise the most recent COMPLETED weekday regular session strictly before now
+//!     (walking back over Sat/Sun; at most 7 days).
+//! `fetch_series(D1)` slices the 5d candles to `[anchor_start, last candle]` (anchor
+//! session's regular open through the latest tick, so pre-market Friday shows Thursday's
+//! regular + post-market + Friday pre-market so far; falls back to every candle when the
+//! anchor is unavailable or captures nothing). `build_snapshot` builds `spark` ONLY from
+//! `[anchor_start, anchor_end)` — the most recent completed-or-current regular session — so
+//! the sparkline never shows pre-market noise or older days. Session-local time uses
+//! `meta.gmtoffset` (UTC + gmtoffset_sec); DST transitions inside the 5-day look-back are
+//! ignored (offset taken as constant — acceptable: at worst a boundary is an hour off for a
+//! few days around a DST switch, and Yahoo's 5-minute bars still align in practice).
+//! A holiday weekday the anchor does not know about simply has no candles in its window:
+//! the spark is empty and the D1 series falls back to every candle.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -218,12 +247,19 @@ impl YahooClient {
         let resolved_symbol = if view.symbol.is_empty() {
             symbol.to_ascii_uppercase()
         } else {
-            view.symbol
+            view.symbol.clone()
+        };
+        let candles = if range == ChartRange::D1 {
+            // D1 arrives as a 5d/5m window (see ChartRange::yahoo_params); slice it back to
+            // the anchor regular session's open through the latest candle.
+            d1_series_candles(&view, now_epoch_ms())
+        } else {
+            view.candles.clone()
         };
         Ok(Series {
             symbol: resolved_symbol,
             range,
-            candles: view.candles,
+            candles,
         })
     }
 
@@ -576,13 +612,26 @@ fn windows_from(typed: Option<&RawTradingPeriods>, value: Option<&Value>) -> Ses
     }
 }
 
-/// Realign `raw` windows to the trading day the candle series actually covers. See the
-/// module comment ("DAY REALIGNMENT"). Returns `raw` unchanged when there are no candles,
-/// no windows, or no day shift that captures any candle.
-fn align_windows_to_candles(raw: SessionWindows, candles: &[Candle]) -> SessionWindows {
-    if candles.is_empty() {
-        return raw;
+/// Shift every window of `windows` by `shift_ms` (saturating).
+fn shift_windows(windows: SessionWindows, shift_ms: i64) -> SessionWindows {
+    let add = |w: Option<(i64, i64)>| {
+        w.map(|(s, e)| (s.saturating_add(shift_ms), e.saturating_add(shift_ms)))
+    };
+    SessionWindows {
+        pre: add(windows.pre),
+        regular: add(windows.regular),
+        post: add(windows.post),
     }
+}
+
+/// Realign `raw` windows to the trading day of the LATEST candle. See the module comment
+/// ("DAY REALIGNMENT"). Returns `raw` unchanged when there are no candles, no windows, or
+/// no whole-day shift (-7..=+1) that captures the latest candle inside `[pre.start,
+/// post.end]`; among capturing shifts the smallest |shift| wins.
+fn align_windows_to_candles(raw: SessionWindows, candles: &[Candle]) -> SessionWindows {
+    let Some(last) = candles.last() else {
+        return raw;
+    };
     let all = [raw.pre, raw.regular, raw.post];
     let Some(day_start) = all.iter().flatten().map(|w| w.0).min() else {
         return raw;
@@ -593,38 +642,24 @@ fn align_windows_to_candles(raw: SessionWindows, candles: &[Candle]) -> SessionW
     if day_end <= day_start {
         return raw;
     }
-    let mut best: Option<(i64, usize)> = None; // (day shift, candles captured)
+    let mut best: Option<i64> = None;
     for k in -7i64..=1 {
         let shift = k.saturating_mul(DAY_MS);
         let lo = day_start.saturating_add(shift);
         let hi = day_end.saturating_add(shift);
-        let score = candles
-            .iter()
-            .filter(|c| c.t_ms >= lo && c.t_ms < hi)
-            .count();
-        if score == 0 {
-            continue;
-        }
-        let better = match best {
-            None => true,
-            Some((bk, bs)) => score > bs || (score == bs && k.abs() < bk.abs()),
-        };
-        if better {
-            best = Some((k, score));
+        // `<= hi`: a candle stamped exactly at the post close still belongs to that day.
+        if last.t_ms >= lo && last.t_ms <= hi {
+            let better = match best {
+                None => true,
+                Some(bk) => k.abs() < bk.abs(),
+            };
+            if better {
+                best = Some(k);
+            }
         }
     }
     match best {
-        Some((k, _)) if k != 0 => {
-            let shift = k * DAY_MS;
-            let add = |w: Option<(i64, i64)>| {
-                w.map(|(s, e)| (s.saturating_add(shift), e.saturating_add(shift)))
-            };
-            SessionWindows {
-                pre: add(raw.pre),
-                regular: add(raw.regular),
-                post: add(raw.post),
-            }
-        }
+        Some(k) if k != 0 => shift_windows(raw, k * DAY_MS),
         _ => raw,
     }
 }
@@ -689,12 +724,15 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         tmeta.and_then(|m| m.regular_market_price),
         "regularMarketPrice",
     );
+    // Prior regular-session close. `previousClose` first: with the 5d/5m D1 payload
+    // `chartPreviousClose` is the close before the whole 5-day range (5 sessions ago), not
+    // the previous regular close; the 1d range reported both identically.
     let chart_prev = pick_f64(
         tmeta.and_then(|m| m.chart_previous_close),
         "chartPreviousClose",
     );
     let previous_close = pick_f64(tmeta.and_then(|m| m.previous_close), "previousClose");
-    let prev_close = chart_prev.or(previous_close);
+    let prev_close = previous_close.or(chart_prev);
     let pre_market_price = pick_f64(tmeta.and_then(|m| m.pre_market_price), "preMarketPrice");
     let post_market_price = pick_f64(tmeta.and_then(|m| m.post_market_price), "postMarketPrice");
     let regular_market_time_s = tmeta
@@ -791,6 +829,102 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
 // Snapshot / session building
 // ---------------------------------------------------------------------------
 
+/// Local-time start (09:30) and end (16:00) of the regular session, ms since local midnight.
+const REGULAR_START_LOCAL_MS: i64 = 9 * 3_600_000 + 1_800_000;
+const REGULAR_END_LOCAL_MS: i64 = 16 * 3_600_000;
+
+/// The regular-session window `(start_ms, end_ms)` (UTC epoch-ms) that the 1D series and
+/// the sparkline are anchored to, given `now_ms` and the exchange's UTC offset in seconds
+/// (`meta.gmtoffset`; exchange local time = UTC + gmtoffset_sec).
+///
+/// - If `now` falls INSIDE a weekday 09:30–16:00 regular session (exchange local time),
+///   returns that in-progress window.
+/// - Otherwise returns the most recent COMPLETED weekday 09:30–16:00 regular session
+///   strictly before `now`: walks back day by day, skipping Sat/Sun, up to 7 days.
+///   (So Friday pre-market anchors to Thursday's completed session, mid-session Friday to
+///   Friday, and Saturday/Sunday/Monday pre-open to Friday.)
+/// - `None` when the arithmetic overflows ("nothing sane").
+///
+/// Approximation: `gmtoffset_sec` is held constant over the walk-back, so a DST transition
+/// inside the 5-day look-back window is ignored (a boundary may be an hour off for a few
+/// days around a DST switch; Yahoo's 5-minute bars still align in practice).
+fn anchor_regular_window(now_ms: i64, gmtoffset_sec: i32) -> Option<(i64, i64)> {
+    let offset_ms = (gmtoffset_sec as i64).checked_mul(1000)?;
+    let local_now_ms = now_ms.checked_add(offset_ms)?;
+    let local_day = local_now_ms.div_euclid(DAY_MS);
+    let local_tod_ms = local_now_ms.rem_euclid(DAY_MS);
+    // 1970-01-01 was a Thursday. Sunday = 0 .. Saturday = 6.
+    let weekday = |day: i64| (day.rem_euclid(7) + 4).rem_euclid(7);
+    let is_weekday = |day: i64| (1..=5).contains(&weekday(day));
+    let to_utc_ms = |day: i64, tod_ms: i64| -> Option<i64> {
+        day.checked_mul(DAY_MS)?
+            .checked_add(tod_ms)?
+            .checked_sub(offset_ms)
+    };
+
+    // 1. In progress: `now` inside today's (weekday) regular session.
+    if is_weekday(local_day)
+        && (REGULAR_START_LOCAL_MS..REGULAR_END_LOCAL_MS).contains(&local_tod_ms)
+    {
+        let start = to_utc_ms(local_day, REGULAR_START_LOCAL_MS)?;
+        let end = to_utc_ms(local_day, REGULAR_END_LOCAL_MS)?;
+        return Some((start, end));
+    }
+
+    // 2. Most recent completed weekday regular session strictly before now.
+    for back in 0..=7i64 {
+        let day = local_day.checked_sub(back)?;
+        if !is_weekday(day) {
+            continue;
+        }
+        let start = to_utc_ms(day, REGULAR_START_LOCAL_MS)?;
+        let end = to_utc_ms(day, REGULAR_END_LOCAL_MS)?;
+        if end <= now_ms {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// D1 chart series from the 5d/5m payload: candles from the anchor session's 09:30 open
+/// through the latest candle (`[anchor_start, last candle]`). That includes the anchor
+/// session's regular hours, its post-market and any later pre-market candles (e.g.
+/// pre-market Friday: Thursday's regular open -> Thursday post -> Friday pre so far).
+/// Falls back to every candle when no anchor can be computed, or when the slice would be
+/// empty (the anchor window holds no candles, e.g. an unknown holiday).
+fn d1_series_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
+    if let Some((start, _end)) = anchor_regular_window(now_ms, view.gmtoffset_sec) {
+        let sliced: Vec<Candle> = view
+            .candles
+            .iter()
+            .copied()
+            .filter(|c| c.t_ms >= start)
+            .collect();
+        if !sliced.is_empty() {
+            return sliced;
+        }
+    }
+    view.candles.clone()
+}
+
+/// Sparkline candles: ONLY the regular session of the anchor regular session
+/// (`[anchor_start, anchor_end)`), i.e. the most recent completed-or-current regular
+/// session. Pre/post candles and earlier days in the 5d payload are excluded. If no anchor
+/// can be computed, the previous fallback applies: the realigned `windows.regular` bounds
+/// when known, else every candle. (An anchor that captures no candles yields an empty
+/// spark, not the fallback.)
+fn spark_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
+    match anchor_regular_window(now_ms, view.gmtoffset_sec).or(view.windows.regular) {
+        Some((start, end)) => view
+            .candles
+            .iter()
+            .copied()
+            .filter(|c| c.t_ms >= start && c.t_ms < end)
+            .collect(),
+        None => view.candles.clone(),
+    }
+}
+
 /// Close of the last candle inside `window` (`[start, end)`), if any.
 fn last_close_in(candles: &[Candle], window: Option<(i64, i64)>) -> Option<f64> {
     let (s, e) = window?;
@@ -829,7 +963,9 @@ fn build_snapshot(
 
     // Extended-hours base follows the updated `QuoteSnapshot::extended_prev_close` docs:
     // post-market (and Closed with a post quote) uses TODAY's regular close
-    // (`regular_price`); pre-market uses the PRIOR close (`regular_prev_close`).
+    // (`regular_price`); pre-market uses the MOST RECENT regular close, which
+    // during pre-market is also `regular_price` (the anchor day's close) —
+    // e.g. Friday pre-market moves are measured from Thursday's close.
     // While Closed after the post session, keep the last after-hours price so the UI can
     // still show "After hours ..." (see session::secondary_line). Regular hours show none.
     let post_price = last_close_in(&view.candles, view.windows.post)
@@ -847,20 +983,13 @@ fn build_snapshot(
             MarketSession::PostMarket | MarketSession::Closed => {
                 (post_price, post_price.map(|_| regular_price))
             }
-            MarketSession::PreMarket => (pre_price, pre_price.map(|_| regular_prev_close)),
+            MarketSession::PreMarket => (pre_price, pre_price.map(|_| regular_price)),
             MarketSession::Regular => (None, None),
         }
     };
 
-    let spark: Vec<Candle> = match view.windows.regular {
-        Some((s, e)) => view
-            .candles
-            .iter()
-            .copied()
-            .filter(|c| c.t_ms >= s && c.t_ms < e)
-            .collect(),
-        None => view.candles.clone(),
-    };
+    // Sparkline: the regular session of the anchor session only (see spark_candles).
+    let spark: Vec<Candle> = spark_candles(view, now_ms);
 
     let last_updated_ms = view
         .regular_market_time_s
@@ -949,6 +1078,8 @@ mod tests {
     /// https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1d&interval=5m&includePrePost=true
     /// on 2026-12-18 ~07:50 UTC. 193 candles for the 2026-12-17 session (Dec 17 09:00Z pre
     /// open .. Dec 18 01:00Z post close); meta windows already rolled to the Dec 18 session.
+    /// (Live D1 fetches now request 5d/5m — see ChartRange::yahoo_params — but this capture
+    /// still exercises every parser path; the 5-day shape is covered by synthesized payloads.)
     const AAPL_FIXTURE: &str = include_str!("../../tests/fixtures/chart_aapl.json");
 
     fn aapl_payload() -> Value {
@@ -964,6 +1095,97 @@ mod tests {
             (actual - expected).abs() < 1e-6,
             "expected {expected}, got {actual}"
         );
+    }
+
+    // ---- synthetic 5-day payloads ----------------------------------------
+    // Week of Mon 2026-12-14 .. Fri 2026-12-18 in EST (gmtoffset -18000, i.e. no DST).
+    // `MON_0000_ET_S` = 2026-12-14 00:00:00 EST = 05:00:00 UTC, derived from the real
+    // fixture (Thu 2026-12-17 09:00Z pre-open = 1_797_498_000 s = Mon + 3d + 4h ET).
+    const DAY_S: i64 = 86_400;
+    const MON_0000_ET_S: i64 = 1_797_224_400;
+    const ET_OFFSET_S: i32 = -18_000;
+    const PRE_OPEN_S: i64 = 4 * 3_600; // 04:00 ET pre-market open
+    const REG_OPEN_S: i64 = 9 * 3_600 + 1_800; // 09:30 ET regular open
+    const REG_CLOSE_S: i64 = 16 * 3_600; // 16:00 ET regular close
+    const POST_CLOSE_S: i64 = 20 * 3_600; // 20:00 ET post-market close
+
+    /// ET weekday `day` (0 = Mon Dec 14 .. 4 = Fri Dec 18, negative = prior week), epoch s.
+    fn et_s(day: i64, tod_s: i64) -> i64 {
+        MON_0000_ET_S + day * DAY_S + tod_s
+    }
+
+    fn et_ms(day: i64, tod_s: i64) -> i64 {
+        et_s(day, tod_s) * 1000
+    }
+
+    /// Deterministic synthetic price: distinct per (day, time of day).
+    fn cmp_price(day: i64, tod_s: i64) -> f64 {
+        100.0 + day as f64 + tod_s as f64 / DAY_S as f64
+    }
+
+    /// UTC epoch-ms windows of ET day `day`, matching Yahoo's 04:00–20:00 ET span.
+    fn et_windows(day: i64) -> SessionWindows {
+        SessionWindows {
+            pre: Some((et_ms(day, PRE_OPEN_S), et_ms(day, REG_OPEN_S))),
+            regular: Some((et_ms(day, REG_OPEN_S), et_ms(day, REG_CLOSE_S))),
+            post: Some((et_ms(day, REG_CLOSE_S), et_ms(day, POST_CLOSE_S))),
+        }
+    }
+
+    /// Synthesize a `range=5d&interval=5m&includePrePost=true` payload for Mon–Fri of the
+    /// week: 5-minute candles 04:00..19:55 ET each weekday, kept while `t_ms <= candle_end_ms`.
+    /// `meta_windows_day` is the ET weekday index whose windows Yahoo puts in
+    /// `meta.currentTradingPeriod` (0..=4, or 7 for next Monday). `previous_close` and
+    /// `chart_previous_close` are emitted separately (real 5d data: 326.57 vs 338.65).
+    fn five_day_payload(
+        candle_end_ms: i64,
+        meta_windows_day: i64,
+        previous_close: f64,
+        chart_previous_close: f64,
+    ) -> Value {
+        let mut ts: Vec<i64> = Vec::new();
+        let mut close: Vec<f64> = Vec::new();
+        for day in 0..=4i64 {
+            let mut tod = PRE_OPEN_S;
+            while tod < POST_CLOSE_S {
+                if et_ms(day, tod) <= candle_end_ms {
+                    ts.push(et_s(day, tod));
+                    close.push(cmp_price(day, tod));
+                }
+                tod += 300;
+            }
+        }
+        let w = et_windows(meta_windows_day);
+        let period = |win: Option<(i64, i64)>| {
+            let (s, e) = win.unwrap();
+            json!({ "start": s / 1000, "end": e / 1000, "gmtoffset": ET_OFFSET_S })
+        };
+        json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "currency": "USD",
+                        "symbol": "FIVE",
+                        "shortName": "Five Day Corp.",
+                        "instrumentType": "EQUITY",
+                        "exchangeName": "NMS",
+                        "gmtoffset": ET_OFFSET_S,
+                        "regularMarketPrice": 328.73,
+                        "previousClose": previous_close,
+                        "chartPreviousClose": chart_previous_close,
+                        "regularMarketTime": et_s(3, REG_CLOSE_S),
+                        "currentTradingPeriod": {
+                            "pre": period(w.pre),
+                            "regular": period(w.regular),
+                            "post": period(w.post)
+                        }
+                    },
+                    "timestamp": ts,
+                    "indicators": { "quote": [{ "close": close }] }
+                }],
+                "error": null
+            }
+        })
     }
 
     #[test]
@@ -1071,7 +1293,8 @@ mod tests {
         // Secondary: after-hours move measured from the regular close.
         approx(q.extended_change_pct().unwrap(), 0.290056);
 
-        // Sparkline: only the regular-session candles, [14:30Z, 21:00Z) -> 78 five-minute bars.
+        // Sparkline: regular-session candles only (anchor = Dec 17 regular session,
+        // [14:30Z, 21:00Z) -> 78 five-minute bars). Pre/post candles are excluded.
         assert_eq!(q.spark.len(), 78);
         assert_eq!(
             q.spark[0],
@@ -1193,105 +1416,131 @@ mod tests {
 
     #[test]
     fn snapshot_during_pre_market_uses_last_pre_candle() {
-        // Windows describe "today"; candles cover today's pre-market and regular session.
-        let base = 1_780_000_000i64; // arbitrary epoch seconds
+        // Thursday 2026-12-17 (ET day 3) 04:50 ET, pre-market: the last completed regular
+        // session is Wednesday's (candles 09:35/09:40), and Thursday's pre-market candles
+        // are 04:30/04:35. Meta windows describe Thursday (today).
+        let w = et_windows(3);
         let payload = json!({
             "chart": {
                 "result": [{
                     "meta": {
                         "symbol": "TEST",
+                        "gmtoffset": ET_OFFSET_S,
                         "regularMarketPrice": 10.6,
                         "chartPreviousClose": 10.0,
-                        "regularMarketTime": base + 1100,
+                        "regularMarketTime": et_s(2, 9 * 3_600 + 40 * 60),
                         "currentTradingPeriod": {
-                            "pre": { "start": base, "end": base + 1000, "gmtoffset": 0 },
-                            "regular": { "start": base + 1000, "end": base + 2000, "gmtoffset": 0 },
-                            "post": { "start": base + 2000, "end": base + 4000, "gmtoffset": 0 }
+                            "pre": { "start": w.pre.unwrap().0 / 1000, "end": w.pre.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S },
+                            "regular": { "start": w.regular.unwrap().0 / 1000, "end": w.regular.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S },
+                            "post": { "start": w.post.unwrap().0 / 1000, "end": w.post.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S }
                         }
                     },
-                    "timestamp": [base + 100, base + 200, base + 1000, base + 1100],
-                    "indicators": { "quote": [{ "close": [10.0, 10.4, 10.2, 10.6] }] }
+                    "timestamp": [
+                        et_s(2, 9 * 3_600 + 35 * 60),
+                        et_s(2, 9 * 3_600 + 40 * 60),
+                        et_s(3, 4 * 3_600 + 30 * 60),
+                        et_s(3, 4 * 3_600 + 35 * 60)
+                    ],
+                    "indicators": { "quote": [{ "close": [10.2, 10.6, 10.1, 10.4] }] }
                 }],
                 "error": null
             }
         });
         let view = parse_chart_view(&payload).unwrap();
-        // now = inside the pre-market window.
-        let q = build_snapshot(&view, "TEST", (base + 250) * 1000).unwrap();
+        let now_ms = et_ms(3, 4 * 3_600 + 50 * 60); // 04:50 ET, inside Thursday's pre window
+        let q = build_snapshot(&view, "TEST", now_ms).unwrap();
 
         assert_eq!(q.session, MarketSession::PreMarket);
+        assert_eq!(q.windows, et_windows(3));
         assert_eq!(q.name, "TEST"); // no shortName/longName -> symbol placeholder
         assert_eq!(q.currency, "USD"); // default when meta omits it
         assert_eq!(q.exchange, "");
         assert_eq!(q.regular_price, 10.6);
         assert_eq!(q.regular_prev_close, 10.0);
         assert_eq!(q.extended_price, Some(10.4)); // last pre-market candle close
-        // Pre-market base is the PRIOR regular close, not today's (not-yet-existing) close.
-        assert_eq!(q.extended_prev_close, Some(10.0));
+        // Pre-market base is the MOST RECENT regular close (Wednesday's 10.6,
+        // i.e. `regular_price`), not the pre-session's own previousClose.
+        assert_eq!(q.extended_prev_close, Some(10.6));
         approx(
             q.extended_change_pct().unwrap(),
-            (10.4 - 10.0) / 10.0 * 100.0,
+            (10.4 - 10.6) / 10.6 * 100.0,
         );
-        assert_eq!(q.spark.len(), 2); // regular-session candles only
+        // Sparkline: the anchor is Wednesday's completed regular session (pre-market has
+        // no regular candles yet) — Thursday's pre-market candles are excluded.
         assert_eq!(
-            q.spark[0],
-            Candle {
-                t_ms: (base + 1000) * 1000,
-                price: 10.2
-            }
+            q.spark,
+            vec![
+                Candle {
+                    t_ms: et_ms(2, 9 * 3_600 + 35 * 60),
+                    price: 10.2
+                },
+                Candle {
+                    t_ms: et_ms(2, 9 * 3_600 + 40 * 60),
+                    price: 10.6
+                }
+            ]
         );
-        assert_eq!(q.last_updated_ms, Some((base + 1100) * 1000));
+        assert_eq!(
+            q.last_updated_ms,
+            Some(et_ms(2, 9 * 3_600 + 40 * 60))
+        );
     }
 
     #[test]
     fn windows_realign_when_trading_period_rolled_to_next_day() {
-        let base = 1_780_000_000i64;
-        let day = 86_400i64;
-        // Meta windows are for day D+1; candles belong to day D.
+        // Meta windows are Friday's (day 4, Yahoo rolled forward to the next session), but
+        // the candles are Thursday's (day 3): pre 04:30/04:35, regular 09:35/09:40, post 16:05/16:10.
+        let w = et_windows(4);
         let payload = json!({
             "chart": {
                 "result": [{
                     "meta": {
                         "symbol": "ROLL",
+                        "gmtoffset": ET_OFFSET_S,
                         "regularMarketPrice": 20.0,
                         "chartPreviousClose": 19.0,
                         "currentTradingPeriod": {
-                            "pre": { "start": base + day, "end": base + day + 1000 },
-                            "regular": { "start": base + day + 1000, "end": base + day + 2000 },
-                            "post": { "start": base + day + 2000, "end": base + day + 4000 }
+                            "pre": { "start": w.pre.unwrap().0 / 1000, "end": w.pre.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S },
+                            "regular": { "start": w.regular.unwrap().0 / 1000, "end": w.regular.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S },
+                            "post": { "start": w.post.unwrap().0 / 1000, "end": w.post.unwrap().1 / 1000, "gmtoffset": ET_OFFSET_S }
                         }
                     },
-                    "timestamp": [base, base + 500, base + 1000, base + 1500, base + 2000, base + 2500],
+                    "timestamp": [
+                        et_s(3, 4 * 3_600 + 30 * 60),
+                        et_s(3, 4 * 3_600 + 35 * 60),
+                        et_s(3, 9 * 3_600 + 35 * 60),
+                        et_s(3, 9 * 3_600 + 40 * 60),
+                        et_s(3, 16 * 3_600 + 5 * 60),
+                        et_s(3, 16 * 3_600 + 10 * 60)
+                    ],
                     "indicators": { "quote": [{ "close": [18.0, 18.5, 20.0, 19.5, 19.8, 19.75] }] }
                 }],
                 "error": null
             }
         });
         let view = parse_chart_view(&payload).unwrap();
-        assert_eq!(view.windows.pre, Some((base * 1000, (base + 1000) * 1000)));
-        assert_eq!(
-            view.windows.regular,
-            Some(((base + 1000) * 1000, (base + 2000) * 1000))
-        );
-        assert_eq!(
-            view.windows.post,
-            Some(((base + 2000) * 1000, (base + 4000) * 1000))
-        );
+        // Windows realigned back to Thursday (the latest candle's day).
+        assert_eq!(view.windows, et_windows(3));
 
         // Inside the realigned post window -> last post candle close becomes extended price.
-        let q = build_snapshot(&view, "ROLL", (base + 2500) * 1000).unwrap();
+        let now_ms = et_ms(3, 16 * 3_600 + 15 * 60); // 16:15 ET Thursday
+        let q = build_snapshot(&view, "ROLL", now_ms).unwrap();
         assert_eq!(q.session, MarketSession::PostMarket);
+        assert_eq!(q.windows, et_windows(3));
+        assert_eq!(q.regular_price, 20.0);
+        assert_eq!(q.regular_prev_close, 19.0);
         assert_eq!(q.extended_price, Some(19.75));
         assert_eq!(q.extended_prev_close, Some(20.0));
+        // Anchor = Thursday's in-progress/completed regular session -> regular candles only.
         assert_eq!(
             q.spark,
             vec![
                 Candle {
-                    t_ms: (base + 1000) * 1000,
+                    t_ms: et_ms(3, 9 * 3_600 + 35 * 60),
                     price: 20.0
                 },
                 Candle {
-                    t_ms: (base + 1500) * 1000,
+                    t_ms: et_ms(3, 9 * 3_600 + 40 * 60),
                     price: 19.5
                 }
             ]
@@ -1343,6 +1592,9 @@ mod tests {
     fn tolerant_parse_wrong_types_fall_back_to_value_reader() {
         // Wrong-typed fields force the typed struct to fail; the Value reader recovers
         // numeric strings, skips junk timestamps/nulls and never panics.
+        // Timestamps: Thu 2026-12-17 15:00:00Z and 15:05:00Z (inside a weekday 09:30–16:00 UTC
+        // regular window with no gmtoffset in meta -> offset 0), so both are in the anchor.
+        let t0 = 1_797_519_600i64;
         let payload = json!({
             "chart": {
                 "result": [{
@@ -1353,7 +1605,7 @@ mod tests {
                         "chartPreviousClose": null,
                         "currentTradingPeriod": "unexpected"
                     },
-                    "timestamp": ["bad", 1_700_000_000, 1_700_000_300, null],
+                    "timestamp": ["bad", t0, t0 + 300, null],
                     "indicators": { "quote": [{ "close": [null, "10.5", 11.0, 12.0] }] }
                 }],
                 "error": null
@@ -1370,22 +1622,23 @@ mod tests {
             view.candles,
             vec![
                 Candle {
-                    t_ms: 1_700_000_000_000,
+                    t_ms: t0 * 1000,
                     price: 10.5
                 },
                 Candle {
-                    t_ms: 1_700_000_300_000,
+                    t_ms: (t0 + 300) * 1000,
                     price: 11.0
                 }
             ]
         );
 
-        let q = build_snapshot(&view, "WEIRD", 1_700_000_200_000).unwrap();
+        // now = 15:03:20Z, inside the Thursday regular window -> anchor = that session.
+        let q = build_snapshot(&view, "WEIRD", (t0 + 200) * 1000).unwrap();
         assert_eq!(q.regular_price, 12.5);
         assert_eq!(q.regular_prev_close, 12.5);
-        assert_eq!(q.spark.len(), 2); // no regular window known -> all candles
+        assert_eq!(q.spark.len(), 2); // both candles fall in the anchor regular session
         assert_eq!(q.session, MarketSession::Closed);
-        assert_eq!(q.last_updated_ms, Some(1_700_000_300_000)); // last candle fallback
+        assert_eq!(q.last_updated_ms, Some((t0 + 300) * 1000)); // last candle fallback
     }
 
     #[test]
@@ -1522,5 +1775,312 @@ mod tests {
         // A blank symbol cannot yield a snapshot and nothing is cached -> Err (total failure).
         let err = client.fetch_snapshots(&["  ".to_string()]).unwrap_err();
         assert!(matches!(err, DataError::NoData(_)), "got {err:?}");
+    }
+
+    /// Real `range=5d&interval=5m&includePrePost=true` capture from query1 (2026-12-18
+    /// 09:38Z = Friday 04:38 ET, pre-market): 731 candles Mon Dec 14 pre-open through the
+    /// live Friday 09:38:08Z tick. meta.previousClose=326.57, chartPreviousClose=338.65.
+    const AAPL_5D_FIXTURE: &str = include_str!("../../tests/fixtures/chart_aapl_5d.json");
+
+    #[test]
+    fn real_five_day_fixture_premarket_anchor_and_spark() {
+        let payload: Value = serde_json::from_str(AAPL_5D_FIXTURE).expect("5d fixture JSON");
+        let view = parse_chart_view(&payload).expect("5d fixture parses");
+        assert_eq!(view.gmtoffset_sec, ET_OFFSET_S);
+        assert_eq!(view.regular_price, Some(328.73));
+        // previousClose (326.57) wins over chartPreviousClose (338.65, close before the 5d range).
+        assert_eq!(view.prev_close, Some(326.57));
+        assert_eq!(view.candles.len(), 731);
+        // Latest candle is Friday's live pre-market tick inside Friday's raw windows -> no shift.
+        assert_eq!(view.windows, et_windows(4));
+
+        // Friday 04:40 ET: the anchor is Thursday's completed regular session.
+        let now_ms = et_ms(4, 4 * 3_600 + 40 * 60);
+        let thu_reg = et_windows(3).regular.unwrap();
+        assert_eq!(anchor_regular_window(now_ms, view.gmtoffset_sec), Some(thu_reg));
+
+        // Spark = Thursday 09:30..16:00 ET regular session only (78 five-minute bars).
+        let q = build_snapshot(&view, "aapl", now_ms).unwrap();
+        assert_eq!(q.symbol, "AAPL");
+        assert_eq!(q.name, "Apple Inc.");
+        assert_eq!(q.session, MarketSession::PreMarket);
+        assert_eq!(q.regular_price, 328.73);
+        assert_eq!(q.regular_prev_close, 326.57);
+        approx(q.regular_change_pct().unwrap(), 0.661420);
+        assert_eq!(q.spark.len(), 78);
+        assert_eq!(q.spark.first().unwrap().t_ms, thu_reg.0);
+        assert_eq!(q.spark.last().unwrap().t_ms, thu_reg.1 - 300_000);
+        assert!(q
+            .spark
+            .iter()
+            .all(|c| c.t_ms >= thu_reg.0 && c.t_ms < thu_reg.1));
+        approx(q.spark.first().unwrap().price, 325.3949890136719);
+        approx(q.spark.last().unwrap().price, 328.70001220703125);
+        // Pre-market price = last Friday pre-market candle (the live 04:38:08 ET tick).
+        approx(q.extended_price.unwrap(), 330.17);
+        // Pre-market base = Thursday's close (the most recent regular close).
+        assert_eq!(q.extended_prev_close, Some(328.73));
+
+        // D1 series: Thursday 09:30 ET open -> latest candle: 78 regular + 48 post + 9 Fri pre.
+        let series = d1_series_candles(&view, now_ms);
+        assert_eq!(series.len(), 78 + 48 + 9);
+        assert_eq!(series.first().unwrap().t_ms, thu_reg.0);
+        assert_eq!(series.last().unwrap().t_ms, 1_797_586_688_000);
+        approx(series.last().unwrap().price, 330.17);
+        assert!(series.iter().all(|c| c.t_ms >= thu_reg.0));
+    }
+
+    // ---- anchor_regular_window + 5d/5m D1 slicing -------------------------
+
+    #[test]
+    fn anchor_regular_window_cases() {
+        let d = |day: i64, h: i64, m: i64| et_ms(day, h * 3_600 + m * 60);
+        let thu = et_windows(3).regular.unwrap(); // Thu 2026-12-17 09:30–16:00 ET
+        let fri = et_windows(4).regular.unwrap(); // Fri 2026-12-18 09:30–16:00 ET
+        let wed = et_windows(2).regular.unwrap();
+        let prev_fri = et_windows(-3).regular.unwrap();
+
+        // Regular session in progress -> today's window.
+        assert_eq!(anchor_regular_window(d(3, 11, 0), ET_OFFSET_S), Some(thu));
+        // Exactly at the open: in progress.
+        assert_eq!(
+            anchor_regular_window(et_ms(3, REG_OPEN_S), ET_OFFSET_S),
+            Some(thu)
+        );
+        // Exactly at the close: completed, same day's window.
+        assert_eq!(
+            anchor_regular_window(et_ms(3, REG_CLOSE_S), ET_OFFSET_S),
+            Some(thu)
+        );
+        // Thursday pre-market 04:30 ET -> Wednesday's completed session.
+        assert_eq!(anchor_regular_window(d(3, 4, 30), ET_OFFSET_S), Some(wed));
+        // Thursday post-market 17:00 ET -> Thursday's session (already completed).
+        assert_eq!(anchor_regular_window(d(3, 17, 0), ET_OFFSET_S), Some(thu));
+        // Friday pre-market 04:30 ET -> Thursday's completed session.
+        assert_eq!(anchor_regular_window(d(4, 4, 30), ET_OFFSET_S), Some(thu));
+        // Friday 11:00 ET mid-session -> Friday's in-progress window.
+        assert_eq!(anchor_regular_window(d(4, 11, 0), ET_OFFSET_S), Some(fri));
+        // Monday 08:00 ET (pre-open) -> previous Friday's completed session.
+        assert_eq!(anchor_regular_window(d(0, 8, 0), ET_OFFSET_S), Some(prev_fri));
+        // Saturday 12:00 ET and Sunday 23:00 ET -> Friday's completed session.
+        assert_eq!(anchor_regular_window(d(5, 12, 0), ET_OFFSET_S), Some(fri));
+        assert_eq!(anchor_regular_window(d(6, 23, 0), ET_OFFSET_S), Some(fri));
+
+        // Positive offset (UTC+9, e.g. Tokyo): Fri 10:00 JST = Fri 01:00 UTC.
+        // Window = Fri 09:30..16:00 JST = Fri 00:30..07:00 UTC.
+        assert_eq!(
+            anchor_regular_window(1_797_555_600_000, 32_400),
+            Some((1_797_553_800_000, 1_797_577_200_000))
+        );
+
+        // Overflow -> None ("nothing sane").
+        assert_eq!(anchor_regular_window(i64::MAX, i32::MAX), None);
+
+        // No anchor -> spark keeps the old fallback (windows.regular bounds).
+        let view = ChartView {
+            gmtoffset_sec: i32::MAX,
+            windows: et_windows(3),
+            candles: vec![Candle {
+                t_ms: et_ms(3, REG_OPEN_S + 300),
+                price: 1.0,
+            }],
+            ..Default::default()
+        };
+        let spark = spark_candles(&view, i64::MAX);
+        assert_eq!(spark.len(), 1);
+        assert_eq!(d1_series_candles(&view, i64::MAX).len(), 1);
+    }
+
+    #[test]
+    fn d1_premarket_friday_anchors_series_to_thursday_open_and_spark_to_thursday_regular() {
+        // (a) Friday 2026-12-18 04:30 ET (09:30 UTC): pre-market just opened after
+        // Thursday's close. The 5d payload spans Mon pre-market .. Friday 04:30 ET; meta
+        // windows are Friday's (current session).
+        let now_ms = et_ms(4, 4 * 3_600 + 1_800);
+        let payload = five_day_payload(now_ms, 4, 326.57, 338.65);
+        let view = parse_chart_view(&payload).unwrap();
+        assert_eq!(view.gmtoffset_sec, ET_OFFSET_S);
+        assert_eq!(view.windows, et_windows(4));
+        assert_eq!(view.candles.first().unwrap().t_ms, et_ms(0, PRE_OPEN_S));
+
+        let thu_reg = et_windows(3).regular.unwrap();
+        let thu_post = et_windows(3).post.unwrap();
+        let fri_pre = et_windows(4).pre.unwrap();
+
+        // D1 series: starts at Thursday's 09:30 ET open; includes Thursday regular + post
+        // and Friday's pre-market candles up to the latest tick.
+        let series = d1_series_candles(&view, now_ms);
+        assert_eq!(series.first().unwrap().t_ms, thu_reg.0);
+        approx(series.first().unwrap().price, cmp_price(3, REG_OPEN_S));
+        assert_eq!(series.last().unwrap().t_ms, now_ms);
+        approx(
+            series.last().unwrap().price,
+            cmp_price(4, 4 * 3_600 + 1_800),
+        );
+        assert!(series.iter().all(|c| c.t_ms >= thu_reg.0));
+        // 78 regular + 48 post candles on Thursday + 7 Friday pre candles (04:00..04:30).
+        assert_eq!(
+            series
+                .iter()
+                .filter(|c| c.t_ms >= thu_post.0 && c.t_ms < thu_post.1)
+                .count(),
+            48
+        );
+        assert_eq!(
+            series
+                .iter()
+                .filter(|c| c.t_ms >= fri_pre.0 && c.t_ms < fri_pre.1)
+                .count(),
+            7
+        );
+        assert_eq!(series.len(), 78 + 48 + 7);
+
+        // Snapshot: spark covers EXACTLY Thursday's regular session (09:30–16:00 ET).
+        let q = build_snapshot(&view, "five", now_ms).unwrap();
+        assert_eq!(q.spark.len(), 78);
+        assert_eq!(q.spark.first().unwrap().t_ms, thu_reg.0);
+        assert_eq!(q.spark.last().unwrap().t_ms, thu_reg.1 - 300_000);
+        assert!(q
+            .spark
+            .iter()
+            .all(|c| c.t_ms >= thu_reg.0 && c.t_ms < thu_reg.1));
+
+        // Quote semantics unchanged: meta prices, previousClose wins over chartPreviousClose,
+        // pre-market price = last Friday pre candle, session = PreMarket.
+        assert_eq!(q.session, MarketSession::PreMarket);
+        assert_eq!(q.windows, et_windows(4));
+        assert_eq!(q.regular_price, 328.73);
+        assert_eq!(q.regular_prev_close, 326.57);
+        approx(q.extended_price.unwrap(), cmp_price(4, 4 * 3_600 + 1_800));
+        // Pre-market base = Thursday's close (the most recent regular close).
+        assert_eq!(q.extended_prev_close, Some(328.73));
+        approx(
+            q.regular_change_pct().unwrap(),
+            (328.73 - 326.57) / 326.57 * 100.0,
+        );
+    }
+
+    #[test]
+    fn d1_mid_session_friday_anchors_to_friday_open() {
+        // (b) Friday 2026-12-18 11:00 ET (16:00 UTC), regular session in progress.
+        let now_ms = et_ms(4, 11 * 3_600);
+        let payload = five_day_payload(now_ms, 4, 326.57, 338.65);
+        let view = parse_chart_view(&payload).unwrap();
+        // Windows stay on Friday even though Thursday has far more candles in the 5-day
+        // payload (the previous max-count alignment would have picked Thursday).
+        assert_eq!(view.windows, et_windows(4));
+
+        let fri_reg = et_windows(4).regular.unwrap();
+        assert_eq!(anchor_regular_window(now_ms, ET_OFFSET_S), Some(fri_reg));
+
+        let series = d1_series_candles(&view, now_ms);
+        assert_eq!(series.first().unwrap().t_ms, fri_reg.0); // Friday 09:30 ET, no pre candles
+        assert_eq!(series.last().unwrap().t_ms, now_ms);
+        assert!(series.iter().all(|c| c.t_ms >= fri_reg.0));
+        assert_eq!(series.len(), 19); // 09:30..11:00 ET inclusive, 5-minute bars
+
+        let q = build_snapshot(&view, "FIVE", now_ms).unwrap();
+        assert_eq!(q.session, MarketSession::Regular);
+        assert_eq!(q.extended_price, None);
+        assert_eq!(q.extended_prev_close, None);
+        // Spark = Friday's regular session so far only (no pre-market, no earlier days).
+        assert_eq!(q.spark.len(), 19);
+        assert_eq!(q.spark.first().unwrap().t_ms, fri_reg.0);
+        assert_eq!(q.spark.last().unwrap().t_ms, now_ms);
+        assert!(q
+            .spark
+            .iter()
+            .all(|c| c.t_ms >= fri_reg.0 && c.t_ms < fri_reg.1));
+    }
+
+    #[test]
+    fn d1_saturday_anchors_to_friday_completed_session() {
+        // (c) Payload as of Friday's post close (last candle 19:55 ET), evaluated Saturday
+        // 12:00 ET. On Saturday Yahoo's meta.currentTradingPeriod already points at
+        // Monday's session (day 7).
+        let candles_until = et_ms(4, POST_CLOSE_S) - 1;
+        let now_ms = et_ms(5, 12 * 3_600);
+        let payload = five_day_payload(candles_until, 7, 326.57, 338.65);
+        let view = parse_chart_view(&payload).unwrap();
+        // Windows realigned from Monday (day 7) back to Friday (day 4): latest candle's day.
+        assert_eq!(view.windows, et_windows(4));
+
+        let fri_reg = et_windows(4).regular.unwrap();
+        assert_eq!(anchor_regular_window(now_ms, ET_OFFSET_S), Some(fri_reg));
+
+        let series = d1_series_candles(&view, now_ms);
+        // Friday regular + Friday post candles: 78 + 48 = 126, 09:30..19:55 ET.
+        assert_eq!(series.len(), 126);
+        assert_eq!(series.first().unwrap().t_ms, fri_reg.0);
+        assert_eq!(series.last().unwrap().t_ms, et_ms(4, POST_CLOSE_S - 300));
+
+        let q = build_snapshot(&view, "FIVE", now_ms).unwrap();
+        assert_eq!(q.session, MarketSession::Closed);
+        assert_eq!(q.windows, et_windows(4));
+        // Spark = Friday's regular session only (last completed session, no post candles).
+        assert_eq!(q.spark.len(), 78);
+        assert_eq!(q.spark.first().unwrap().t_ms, fri_reg.0);
+        assert_eq!(q.spark.last().unwrap().t_ms, fri_reg.1 - 300_000);
+        // Closed keeps the last after-hours quote for the secondary line (existing semantics).
+        approx(q.extended_price.unwrap(), cmp_price(4, POST_CLOSE_S - 300));
+        assert_eq!(q.extended_prev_close, Some(328.73));
+        assert_eq!(q.regular_prev_close, 326.57);
+    }
+
+    #[test]
+    fn no_candles_in_anchor_gives_empty_spark_and_series_falls_back() {
+        // (d) The response only reaches Friday 04:30 ET, but "now" is Friday 11:00 ET, so
+        // the anchor is Friday's regular session and holds no candles.
+        let now_ms = et_ms(4, 11 * 3_600);
+        let payload = five_day_payload(et_ms(4, 4 * 3_600 + 1_800), 4, 326.57, 338.65);
+        let view = parse_chart_view(&payload).unwrap();
+        let fri_reg = et_windows(4).regular.unwrap();
+        assert_eq!(anchor_regular_window(now_ms, ET_OFFSET_S), Some(fri_reg));
+        assert!(view.candles.iter().all(|c| c.t_ms < fri_reg.0));
+
+        let q = build_snapshot(&view, "FIVE", now_ms).unwrap();
+        assert_eq!(q.session, MarketSession::Regular);
+        assert!(q.spark.is_empty()); // anchor present but captures nothing -> empty spark
+        assert_eq!(q.regular_price, 328.73); // quote itself still builds from meta
+
+        // The series slice would be empty -> falls back to every candle in the response.
+        let series = d1_series_candles(&view, now_ms);
+        assert_eq!(series, view.candles);
+        assert_eq!(series.first().unwrap().t_ms, et_ms(0, PRE_OPEN_S));
+        assert_eq!(series.last().unwrap().t_ms, et_ms(4, 4 * 3_600 + 1_800));
+
+        // No candles at all -> empty series, empty spark.
+        let mut empty = payload.clone();
+        empty["chart"]["result"][0]["timestamp"] = json!([]);
+        empty["chart"]["result"][0]["indicators"]["quote"][0]["close"] = json!([]);
+        let view_empty = parse_chart_view(&empty).unwrap();
+        assert!(d1_series_candles(&view_empty, now_ms).is_empty());
+        assert!(build_snapshot(&view_empty, "FIVE", now_ms).unwrap().spark.is_empty());
+    }
+
+    #[test]
+    fn prev_close_prefers_previous_close_over_five_day_chart_previous_close() {
+        // Real range=5d meta: chartPreviousClose is the close BEFORE the whole 5-day range
+        // (338.65) while previousClose is the prior regular close (326.57). The primary
+        // regular change must be measured against previousClose.
+        let now_ms = et_ms(4, 11 * 3_600);
+        let payload = five_day_payload(now_ms, 4, 326.57, 338.65);
+        let view = parse_chart_view(&payload).unwrap();
+        assert_eq!(view.prev_close, Some(326.57));
+        let q = build_snapshot(&view, "FIVE", now_ms).unwrap();
+        assert_eq!(q.regular_prev_close, 326.57);
+        approx(
+            q.regular_change_pct().unwrap(),
+            (328.73 - 326.57) / 326.57 * 100.0,
+        );
+
+        // When previousClose is absent, chartPreviousClose is still the fallback.
+        let mut p = payload.clone();
+        p["chart"]["result"][0]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("previousClose");
+        let view2 = parse_chart_view(&p).unwrap();
+        assert_eq!(view2.prev_close, Some(338.65));
     }
 }

@@ -169,8 +169,13 @@ fn axis_x_labels(series: &types::Series, offset_sec: i32) -> Vec<String> {
             .single();
             match dt {
                 Some(dt) if year_only => dt.format("%Y").to_string(),
-                Some(dt) if matches!(series.range, ChartRange::D1 | ChartRange::W1) => {
+                // 1D ticks are times of day; 1W ticks are weekday names
+                // (Apple shows day labels for the week, not times).
+                Some(dt) if matches!(series.range, ChartRange::D1) => {
                     dt.format("%-I:%M %p").to_string()
+                }
+                Some(dt) if matches!(series.range, ChartRange::W1) => {
+                    dt.format("%a").to_string()
                 }
                 Some(dt) => dt.format("%b %-d").to_string(),
                 None => String::new(),
