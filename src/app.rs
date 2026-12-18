@@ -334,18 +334,9 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
         s.axis_x_labels.iter().map(Into::into).collect::<Vec<_>>(),
     ));
     app.set_detail_axis_x_labels(axis_x);
-    // Stats grid placeholder: labels with dash values until the quote
-    // endpoint (FW2-F) supplies the data.
-    let stats: ModelRc<StatItem> = ModelRc::new(VecModel::from(
-        STATS_LABELS
-            .iter()
-            .map(|l| StatItem {
-                label: (*l).into(),
-                value: session::DASH.into(),
-            })
-            .collect::<Vec<_>>(),
-    ));
-    app.set_detail_stats(stats);
+    // NOTE: detail-stats are per-SYMBOL quote data — they are applied by the
+    // refresh closure / row selection (apply_cached_stats), NOT here; setting
+    // them from series data would clobber real values with placeholders.
 }
 
 /// Stats grid labels, row-major (docs/reference-notes.md §4): the model is
@@ -848,13 +839,21 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         "Market Closed"
                     };
                     // One batched crumb-auth quote call per refresh feeds the
-                    // stats grid (FW2-F). Failures are non-fatal.
-                    if let Ok(stats) =
-                        crate::data::quote::fetch_quote_stats(&search_client, &symbols)
-                    {
-                        let mut map = quote_stats_w.lock().unwrap();
-                        for s in stats {
-                            map.insert(s.symbol.clone(), s);
+                    // stats grid (FW2-F). Failures are non-fatal but logged.
+                    match crate::data::quote::fetch_quote_stats(&search_client, &symbols) {
+                        Ok(stats) => {
+                            eprintln!(
+                                "[quote] ok: {} stats (first: {})",
+                                stats.len(),
+                                stats.first().map(|s| s.symbol.clone()).unwrap_or_default()
+                            );
+                            let mut map = quote_stats_w.lock().unwrap();
+                            for s in stats {
+                                map.insert(s.symbol.clone(), s);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[quote] FAILED: {e:?}");
                         }
                     }
                     let _ = invoke_from_event_loop(move || {

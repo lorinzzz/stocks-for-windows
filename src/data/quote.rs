@@ -246,4 +246,22 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    /// Live-network probe (run explicitly with `cargo test live -- --ignored`).
+    /// Uses the SAME client the app passes in (search::default_client) and the
+    /// FULL default symbol list, mirroring the bridge call exactly.
+    #[test]
+    #[ignore = "live network probe"]
+    fn live_quote_smoke_app_path() {
+        let client = crate::data::search::default_client();
+        let symbols = [
+            "AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC", "MU", "SNDK",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+        let result = fetch_quote_stats(&client, &symbols);
+        eprintln!("live_quote_smoke result: {result:?}");
+        assert!(result.is_ok());
+    }
 }
