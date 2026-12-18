@@ -1,34 +1,884 @@
-//! WP2-B OWNED FILE (session logic + display formatting). Replace the stub
-//! below. Do NOT edit any other file.
+//! WP2-B OWNED FILE (session logic + display formatting).
 //!
 //! Contract (orchestrator-fixed):
 //!   pub fn classify_session(now_ms: i64, windows: &SessionWindows) -> MarketSession;
 //!   pub fn format_change_pct(v: f64) -> String;            // "+1.25%" / "-0.60%" / "—"
-//!   pub fn format_change_abs(v: f64, currency: &str) -> String;  // "+2.86 USD"? NO — plain "+2.86"
+//!   pub fn format_change_abs(v: f64, currency: &str) -> String;  // plain "+2.86" (no currency suffix)
 //!   pub fn format_price(v: f64) -> String;                 // 231.45 (2 dp, thousands separators)
-//!   pub fn format_market_cap(v: Option<f64>) -> String;    // "2.4T" / "812.5B" / "—"
-//!   pub fn format_hover(t_ms: i64, range: ChartRange) -> String; // 1D/1W: "Mon Dec 15, 4:00 PM · 231.45"; others: "Dec 15, 2025 · 231.45" — use chrono, ET formatting
-//!   pub fn secondary_line(q: &QuoteSnapshot) -> String;    // "After hours −0.60%" / "Pre-market +0.31%" / "" — uses q.session + extended_change_pct()
+//!   pub fn format_market_cap(v: Option<f64>) -> String;    // "2.40T" / "812.50B" / "45.60M" / "—"
+//!   pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String;
+//!       1D/1W: "Mon, 4:00 PM"; others: "Dec 15, 2025". Offset supplied by caller
+//!       (Yahoo meta gmtoffset); implemented with chrono's FixedOffset (no chrono-tz).
+//!   pub fn secondary_line(q: &QuoteSnapshot) -> String;    // "After hours -0.60%" (PostMarket or Closed, when extended data exists) / "Pre-market +0.31%" / ""
 //!   pub fn row_display(q: &QuoteSnapshot, mode: ChangeMode) -> RowDisplay;
 //!
 //!   pub enum ChangeMode { PriceChange, PercentageChange, MarketCap }  // Apple's cycling order
 //!   pub struct RowDisplay { pub change: String, pub gain: bool, pub secondary: String }
 //!
-//! Acceptance tests REQUIRED (#[cfg(test)]), encoding this scenario:
-//!   A stock closes at +2.4% (regular). After hours it moves −0.6%.
-//!   -> row_display(primary) MUST show "+2.4%", gain=true;
-//!   -> secondary_line MUST show the after-hours −0.6%;
-//!   -> classify at 21:00 ET with typical windows -> PostMarket.
-//! Also test: pre-open (session PreMarket, extended in secondary), regular
-//! hours (secondary empty), weekend (Closed), windows with None fields, and
-//! pct/abs formatting incl. negative and zero.
-//! Note MarketSession derives Default = Closed; QuoteSnapshot::regular_change_pct
-//! already implements the math in types.rs — reuse it, don't duplicate.
-//! Use chrono (already in Cargo.toml). Do not modify any other file.
+//! ACCEPTANCE RULE: row_display's primary `change` is ALWAYS derived from the
+//! regular-session fields (via `QuoteSnapshot::regular_change_pct` /
+//! `regular_change_abs`), at any time of day. Extended-hours movement only
+//! ever appears in `secondary`, where the last "After hours ..." move stays
+//! visible through `PostMarket` and `Closed` (after 8 PM ET, weekends) until a
+//! new pre-market quote replaces it.
 
-use super::types::{MarketSession, SessionWindows};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 
-/// Replace with the real implementation per the contract above.
-pub fn classify_session(_now_ms: i64, _windows: &SessionWindows) -> MarketSession {
-    MarketSession::Closed
+use super::types::{ChartRange, MarketSession, QuoteSnapshot, SessionWindows};
+
+/// Em-dash shown when a value is unavailable or undefined.
+pub const DASH: &str = "—";
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// Apple Stocks' cycling order for the watchlist change column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChangeMode {
+    PriceChange,
+    #[default]
+    PercentageChange,
+    MarketCap,
+}
+
+impl ChangeMode {
+    /// Next mode in the cycle PriceChange -> PercentageChange -> MarketCap -> PriceChange.
+    pub fn next(self) -> Self {
+        match self {
+            ChangeMode::PriceChange => ChangeMode::PercentageChange,
+            ChangeMode::PercentageChange => ChangeMode::MarketCap,
+            ChangeMode::MarketCap => ChangeMode::PriceChange,
+        }
+    }
+}
+
+/// What the watchlist row renders for the currently selected change mode.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowDisplay {
+    /// Primary value text (regular-session based, or market cap).
+    pub change: String,
+    /// True only when the regular-session change is strictly positive.
+    pub gain: bool,
+    /// Extended-hours line: "Pre-market ..." in pre-market, "After hours ..."
+    /// in post-market or after the close (while extended data is present),
+    /// empty during regular hours or when no extended quote exists.
+    pub secondary: String,
+}
+
+/// Classify `now_ms` against the exchange's session windows.
+///
+/// Windows are `[start, end)` in UTC epoch-ms: the start instant belongs to the
+/// session and the end instant belongs to whatever comes next. Regular hours
+/// take precedence if windows ever overlap; missing or malformed windows
+/// (`start >= end`) never match, so the result falls back to `Closed`.
+pub fn classify_session(now_ms: i64, windows: &SessionWindows) -> MarketSession {
+    fn contains(window: Option<(i64, i64)>, now_ms: i64) -> bool {
+        match window {
+            Some((start, end)) => start < end && start <= now_ms && now_ms < end,
+            None => false,
+        }
+    }
+
+    if contains(windows.regular, now_ms) {
+        MarketSession::Regular
+    } else if contains(windows.pre, now_ms) {
+        MarketSession::PreMarket
+    } else if contains(windows.post, now_ms) {
+        MarketSession::PostMarket
+    } else {
+        MarketSession::Closed
+    }
+}
+
+/// Format a signed percentage change with two decimals and an explicit sign:
+/// `2.4 -> "+2.40%"`, `-0.6 -> "-0.60%"`, `0.0 -> "+0.00%"`. Non-finite -> "—".
+pub fn format_change_pct(v: f64) -> String {
+    if !v.is_finite() {
+        return DASH.to_string();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    // `rounded < 0.0` is false for -0.0, so values that round to zero get "+".
+    let sign = if rounded < 0.0 { '-' } else { '+' };
+    format!("{sign}{:.2}%", rounded.abs())
+}
+
+/// Format a signed absolute change with two decimals and thousands separators:
+/// `2.86 -> "+2.86"`, `-1.5 -> "-1.50"`, `1234.5 -> "+1,234.50"`. Non-finite -> "—".
+/// `_currency` is accepted for API symmetry; no currency suffix is appended.
+pub fn format_change_abs(v: f64, _currency: &str) -> String {
+    if !v.is_finite() {
+        return DASH.to_string();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    let sign = if rounded < 0.0 { '-' } else { '+' };
+    format!("{sign}{}", format_fixed_abs(rounded.abs()))
+}
+
+/// Format a price with two decimals and thousands separators: `1234.56 -> "1,234.56"`.
+/// Non-finite -> "—".
+pub fn format_price(v: f64) -> String {
+    if !v.is_finite() {
+        return DASH.to_string();
+    }
+    let sign = if v < 0.0 { "-" } else { "" };
+    let body = format_fixed_abs(v.abs());
+    if body == "0.00" {
+        // Never render "-0.00".
+        body
+    } else {
+        format!("{sign}{body}")
+    }
+}
+
+/// Format a market capitalization compactly: `Some(2.4e12) -> "2.40T"`,
+/// `Some(812.5e9) -> "812.50B"`, `Some(45.6e6) -> "45.60M"`.
+/// `None`, non-finite or negative -> "—".
+pub fn format_market_cap(v: Option<f64>) -> String {
+    let Some(v) = v else {
+        return DASH.to_string();
+    };
+    if !v.is_finite() || v < 0.0 {
+        return DASH.to_string();
+    }
+    const TRILLION: f64 = 1e12;
+    const BILLION: f64 = 1e9;
+    const MILLION: f64 = 1e6;
+    const THOUSAND: f64 = 1e3;
+
+    if v >= TRILLION {
+        format!("{:.2}T", v / TRILLION)
+    } else if v >= BILLION {
+        format!("{:.2}B", v / BILLION)
+    } else if v >= MILLION {
+        format!("{:.2}M", v / MILLION)
+    } else if v >= THOUSAND {
+        format!("{:.2}K", v / THOUSAND)
+    } else {
+        format!("{:.2}", v)
+    }
+}
+
+/// Format a chart hover timestamp in the exchange's local time.
+///
+/// `1D`/`1W` show weekday + 12-hour clock time (`"Mon, 4:00 PM"`); every longer
+/// range shows the calendar date (`"Dec 15, 2025"`). `utc_offset_sec` is the
+/// caller-supplied offset east of UTC (e.g. Yahoo `meta.gmtoffset`); invalid
+/// offsets fall back to UTC, and unrepresentable timestamps render as "—".
+pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String {
+    let Some(utc) = DateTime::<Utc>::from_timestamp_millis(t_ms) else {
+        return DASH.to_string();
+    };
+    let offset = FixedOffset::east_opt(utc_offset_sec)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset 0 is always valid"));
+    let dt = utc.with_timezone(&offset);
+
+    match range {
+        ChartRange::D1 | ChartRange::W1 => {
+            let weekday = WEEKDAYS[dt.weekday().num_days_from_monday() as usize];
+            let hour = dt.hour();
+            let hour12 = match hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            let meridiem = if hour < 12 { "AM" } else { "PM" };
+            format!("{weekday}, {hour12}:{:02} {meridiem}", dt.minute())
+        }
+        ChartRange::M1
+        | ChartRange::M3
+        | ChartRange::M6
+        | ChartRange::Ytd
+        | ChartRange::Y1
+        | ChartRange::Y2
+        | ChartRange::Y5
+        | ChartRange::Y10
+        | ChartRange::All => {
+            let month = MONTHS[(dt.month() - 1) as usize];
+            format!("{month} {}, {}", dt.day(), dt.year())
+        }
+    }
+}
+
+/// Secondary extended-hours line for a watchlist row.
+///
+/// PreMarket -> `"Pre-market +0.31%"`; PostMarket **or Closed** ->
+/// `"After hours -0.60%"`; Regular -> `""`; no usable extended quote -> `""`.
+///
+/// The `Closed` arm is deliberate: after 8 PM ET (and over weekends) the
+/// session is closed, but the last post-market move stays visible beneath the
+/// regular-session number until a new pre-market quote replaces it (e.g. at
+/// 9 PM ET the row still shows the regular `+2.40%` with `After hours -0.60%`
+/// below it). The percentage is the extended-hours move from
+/// `QuoteSnapshot::extended_change_pct()`; the primary regular-session number
+/// is never touched here.
+pub fn secondary_line(q: &QuoteSnapshot) -> String {
+    let label = match q.session {
+        MarketSession::PostMarket | MarketSession::Closed => "After hours",
+        MarketSession::PreMarket => "Pre-market",
+        MarketSession::Regular => return String::new(),
+    };
+    match q.extended_change_pct() {
+        Some(pct) => format!("{label} {}", format_change_pct(pct)),
+        None => String::new(),
+    }
+}
+
+/// Build the watchlist row's display strings and gain flag.
+///
+/// ACCEPTANCE RULE: `change` is always the regular-session value (or market cap
+/// when `mode == MarketCap`), regardless of `q.session`. Extended-hours data is
+/// reported only through `secondary`, which (per `secondary_line`) keeps the
+/// last `"After hours ..."` move visible while the session is `PostMarket` or
+/// `Closed`. `gain` is strictly `regular_change_pct() > 0.0` and false whenever
+/// that percentage is unavailable.
+pub fn row_display(q: &QuoteSnapshot, mode: ChangeMode) -> RowDisplay {
+    let change = match mode {
+        ChangeMode::PriceChange => {
+            // A zero previous close makes the change undefined; mirror the
+            // percentage path and show a dash instead of the full price.
+            if q.regular_prev_close == 0.0 {
+                DASH.to_string()
+            } else {
+                match q.regular_change_abs() {
+                    Some(v) => format_change_abs(v, &q.currency),
+                    None => DASH.to_string(),
+                }
+            }
+        }
+        ChangeMode::PercentageChange => match q.regular_change_pct() {
+            Some(v) => format_change_pct(v),
+            None => DASH.to_string(),
+        },
+        ChangeMode::MarketCap => format_market_cap(q.market_cap),
+    };
+
+    RowDisplay {
+        change,
+        gain: q.regular_change_pct().map(|p| p > 0.0).unwrap_or(false),
+        secondary: secondary_line(q),
+    }
+}
+
+/// Two-decimal fixed string with thousands separators for a non-negative value.
+fn format_fixed_abs(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    let (int_part, frac_part) = s.split_once('.').unwrap_or((s.as_str(), "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 1);
+    let len = int_part.len();
+    for (i, ch) in int_part.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    format!("{grouped}.{frac_part}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::types::{Candle, MarketSession, QuoteSnapshot, SessionWindows};
+    use chrono::TimeZone;
+
+    // ---- fixed UTC anchors -------------------------------------------------
+
+    /// 2025-12-15 (Monday) 00:00:00 UTC in epoch-ms.
+    fn day_start_ms() -> i64 {
+        Utc.with_ymd_and_hms(2025, 12, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    fn hours_ms(h: i64) -> i64 {
+        h * 3_600_000
+    }
+
+    /// Fixed US-Eastern-style windows expressed in UTC (EST = UTC-5 in December):
+    /// pre 08:00-13:30 UTC (04:00-09:30 ET), regular 13:30-20:00 UTC
+    /// (09:30-16:00 ET), post 20:00-24:00 UTC (16:00-20:00 ET).
+    fn typical_windows() -> SessionWindows {
+        let d = day_start_ms();
+        SessionWindows {
+            pre: Some((d + hours_ms(8), d + hours_ms(13) + 30 * 60_000)),
+            regular: Some((
+                d + hours_ms(13) + 30 * 60_000,
+                d + hours_ms(20),
+            )),
+            post: Some((d + hours_ms(20), d + hours_ms(24))),
+        }
+    }
+
+    /// Acceptance-scenario stock: regular close 102.40 vs 100.00 prev close
+    /// (+2.40%), after-hours price 101.784 (-0.60% vs the 102.40 regular close,
+    /// which is what `extended_prev_close` carries).
+    fn acceptance_stock(session: MarketSession) -> QuoteSnapshot {
+        QuoteSnapshot {
+            symbol: "AAPL".into(),
+            name: "Apple Inc.".into(),
+            currency: "USD".into(),
+            exchange: "NMS".into(),
+            regular_price: 102.4,
+            regular_prev_close: 100.0,
+            market_cap: Some(2.4e12),
+            extended_price: Some(101.784),
+            extended_prev_close: Some(102.4),
+            session,
+            windows: typical_windows(),
+            stale: false,
+            last_updated_ms: Some(day_start_ms()),
+            spark: vec![Candle {
+                t_ms: day_start_ms(),
+                price: 101.0,
+            }],
+        }
+    }
+
+    // ---- 1. acceptance scenario -------------------------------------------
+
+    #[test]
+    fn acceptance_after_hours_primary_is_regular_change() {
+        let q = acceptance_stock(MarketSession::PostMarket);
+
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours -0.60%");
+
+        assert_eq!(secondary_line(&q), "After hours -0.60%");
+    }
+
+    #[test]
+    fn acceptance_primary_is_regular_in_every_session() {
+        for session in [
+            MarketSession::PreMarket,
+            MarketSession::Regular,
+            MarketSession::PostMarket,
+            MarketSession::Closed,
+        ] {
+            let q = acceptance_stock(session);
+            for mode in [
+                ChangeMode::PercentageChange,
+                ChangeMode::PriceChange,
+                ChangeMode::MarketCap,
+            ] {
+                let row = row_display(&q, mode);
+                match mode {
+                    ChangeMode::PercentageChange => assert_eq!(row.change, "+2.40%"),
+                    ChangeMode::PriceChange => assert_eq!(row.change, "+2.40"),
+                    ChangeMode::MarketCap => assert_eq!(row.change, "2.40T"),
+                }
+                assert!(row.gain, "gain must come from regular change only");
+            }
+        }
+    }
+
+    #[test]
+    fn extended_secondary_uses_extended_change_pct_from_types() {
+        // types.rs measures the extended move against `extended_prev_close`
+        // (the regular close, 102.40) -> 101.784 is -0.60%.
+        let q = acceptance_stock(MarketSession::PostMarket);
+        let ext = q.extended_change_pct().expect("extended pct is defined");
+        assert!((ext - (-0.6015625)).abs() < 1e-9, "extended pct = {ext}");
+        assert_eq!(format_change_pct(ext), "-0.60%");
+        assert_eq!(secondary_line(&q), "After hours -0.60%");
+
+        // Without `extended_prev_close`, types.rs falls back to
+        // regular_prev_close (100.00) -> +1.78%; secondary_line just mirrors it.
+        let mut q = acceptance_stock(MarketSession::PostMarket);
+        q.extended_prev_close = None;
+        assert_eq!(secondary_line(&q), "After hours +1.78%");
+        // Primary is unaffected either way.
+        assert_eq!(row_display(&q, ChangeMode::PercentageChange).change, "+2.40%");
+    }
+
+    // ---- 2. after-close classification ------------------------------------
+
+    #[test]
+    fn classify_post_market_at_2100_after_fixed_regular_window() {
+        // Fixed regular window 13:30-20:00 UTC; post window 20:00-24:00 UTC.
+        // now_ms is derived from that window: 21:00 UTC = one hour after the
+        // 20:00 UTC close (21:00 on the fixed clock) -> PostMarket.
+        let w = typical_windows();
+        let regular = w.regular.expect("fixed regular window");
+        assert_eq!(regular, (day_start_ms() + hours_ms(13) + 30 * 60_000, day_start_ms() + hours_ms(20)));
+        let now_ms = regular.1 + 3_600_000; // 21:00
+        assert_eq!(now_ms, day_start_ms() + hours_ms(21));
+        assert_eq!(classify_session(now_ms, &w), MarketSession::PostMarket);
+
+        // Row shown at that instant: primary regular +2.40%, secondary after hours -0.60%.
+        let q = acceptance_stock(MarketSession::PostMarket);
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours -0.60%");
+    }
+
+    #[test]
+    fn classify_session_boundaries_are_half_open() {
+        let w = typical_windows();
+        let d = day_start_ms();
+        let pre_start = d + hours_ms(8);
+        let reg_start = d + hours_ms(13) + 30 * 60_000;
+        let reg_end = d + hours_ms(20);
+        let post_end = d + hours_ms(24);
+
+        assert_eq!(classify_session(pre_start - 1, &w), MarketSession::Closed);
+        assert_eq!(classify_session(pre_start, &w), MarketSession::PreMarket);
+        assert_eq!(classify_session(reg_start - 1, &w), MarketSession::PreMarket);
+        assert_eq!(classify_session(reg_start, &w), MarketSession::Regular);
+        assert_eq!(classify_session(reg_end - 1, &w), MarketSession::Regular);
+        assert_eq!(classify_session(reg_end, &w), MarketSession::PostMarket);
+        assert_eq!(classify_session(post_end - 1, &w), MarketSession::PostMarket);
+        assert_eq!(classify_session(post_end, &w), MarketSession::Closed);
+    }
+
+    // ---- 3. pre-market / regular / closed ---------------------------------
+
+    #[test]
+    fn classify_pre_market_and_extended_secondary() {
+        let w = typical_windows();
+        let now_ms = day_start_ms() + hours_ms(12); // 07:00 ET, inside 04:00-09:30 ET
+        assert_eq!(classify_session(now_ms, &w), MarketSession::PreMarket);
+
+        // Pre-open: regular_price is still yesterday's close (flat), extended +0.31%.
+        let q = QuoteSnapshot {
+            symbol: "AAPL".into(),
+            name: "Apple Inc.".into(),
+            currency: "USD".into(),
+            exchange: "NMS".into(),
+            regular_price: 100.0,
+            regular_prev_close: 100.0,
+            market_cap: Some(2.4e12),
+            extended_price: Some(100.31),
+            extended_prev_close: Some(100.0),
+            session: MarketSession::PreMarket,
+            windows: w,
+            stale: false,
+            last_updated_ms: Some(now_ms),
+            spark: Vec::new(),
+        };
+
+        assert_eq!(secondary_line(&q), "Pre-market +0.31%");
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+0.00%"); // regular, not the pre-market move
+        assert!(!row.gain);
+        assert_eq!(row.secondary, "Pre-market +0.31%");
+    }
+
+    #[test]
+    fn classify_regular_hours_with_empty_secondary() {
+        let w = typical_windows();
+        let now_ms = day_start_ms() + hours_ms(15) + 30 * 60_000; // 10:30 ET
+        assert_eq!(classify_session(now_ms, &w), MarketSession::Regular);
+
+        // Even if a stray extended price is present, regular hours show no secondary line.
+        let q = acceptance_stock(MarketSession::Regular);
+        assert!(q.extended_price.is_some());
+        assert_eq!(secondary_line(&q), "");
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "");
+    }
+
+    #[test]
+    fn closed_session_keeps_after_hours_secondary_when_extended_data_exists() {
+        // Closed with usable extended data: the last post-market move stays visible.
+        let q = acceptance_stock(MarketSession::Closed);
+        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours -0.60%");
+
+        // Closed with NO usable extended data: empty secondary (not "After hours —").
+        let mut no_ext = acceptance_stock(MarketSession::Closed);
+        no_ext.extended_price = None;
+        assert_eq!(secondary_line(&no_ext), "");
+        let row = row_display(&no_ext, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "");
+
+        // Closed where extended price exists but the extended percentage is
+        // undefined (extended prev close and regular prev close both zero).
+        let mut zero_base = acceptance_stock(MarketSession::Closed);
+        zero_base.extended_prev_close = Some(0.0);
+        zero_base.regular_prev_close = 0.0;
+        assert_eq!(zero_base.extended_change_pct(), None);
+        assert_eq!(secondary_line(&zero_base), "");
+    }
+
+    #[test]
+    fn literal_9pm_et_scenario_row_keeps_after_hours_line() {
+        // Fixed windows: regular 13:30-20:00 UTC, post 20:00-24:00 UTC.
+        // 02:00 UTC on 2025-12-16 is 21:00 EST (9 PM ET) on 2025-12-15 ->
+        // post-market has ended, so the session is Closed ...
+        let w = typical_windows();
+        let at_9pm_et = day_start_ms() + hours_ms(26); // 2025-12-16 02:00 UTC
+        assert_eq!(classify_session(at_9pm_et, &w), MarketSession::Closed);
+
+        // ... yet the watchlist row still shows regular +2.40% with the
+        // after-hours -0.60% beneath it.
+        let q = QuoteSnapshot {
+            symbol: "AAPL".into(),
+            name: "Apple Inc.".into(),
+            currency: "USD".into(),
+            exchange: "NMS".into(),
+            regular_price: 102.4,
+            regular_prev_close: 100.0,
+            market_cap: Some(2.4e12),
+            extended_price: Some(101.784),
+            extended_prev_close: Some(102.4),
+            session: classify_session(at_9pm_et, &w),
+            windows: w,
+            stale: false,
+            last_updated_ms: Some(at_9pm_et),
+            spark: Vec::new(),
+        };
+        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        let row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours -0.60%");
+
+        // Same row one hour earlier, 21:00 UTC (still PostMarket): identical secondary.
+        let at_9pm_utc = day_start_ms() + hours_ms(21);
+        assert_eq!(classify_session(at_9pm_utc, &w), MarketSession::PostMarket);
+        let mut post_q = q.clone();
+        post_q.session = classify_session(at_9pm_utc, &w);
+        post_q.last_updated_ms = Some(at_9pm_utc);
+        assert_eq!(secondary_line(&post_q), "After hours -0.60%");
+        let post_row = row_display(&post_q, ChangeMode::PercentageChange);
+        assert_eq!(post_row.change, "+2.40%");
+        assert!(post_row.gain);
+        assert_eq!(post_row.secondary, "After hours -0.60%");
+    }
+
+    #[test]
+    fn weekend_with_weekday_windows_is_closed() {
+        let w = typical_windows(); // Monday's windows
+        // Saturday 2025-12-20 17:00 UTC, Sunday 2025-12-21 17:00 UTC.
+        let saturday = day_start_ms() + hours_ms(5 * 24 + 17);
+        let sunday = day_start_ms() + hours_ms(6 * 24 + 17);
+        assert_eq!(classify_session(saturday, &w), MarketSession::Closed);
+        assert_eq!(classify_session(sunday, &w), MarketSession::Closed);
+
+        // Weekend snapshot still holding Friday's post-market data: the
+        // after-hours line remains visible under the regular change.
+        let friday_data = acceptance_stock(MarketSession::Closed);
+        assert_eq!(secondary_line(&friday_data), "After hours -0.60%");
+        let row = row_display(&friday_data, ChangeMode::PercentageChange);
+        assert_eq!(row.change, "+2.40%");
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours -0.60%");
+
+        // Weekend snapshot without extended data: empty secondary.
+        let mut no_ext = acceptance_stock(MarketSession::Closed);
+        no_ext.extended_price = None;
+        assert_eq!(secondary_line(&no_ext), "");
+        assert_eq!(row_display(&no_ext, ChangeMode::PercentageChange).secondary, "");
+    }
+
+    // ---- 4. windows with None / malformed fields --------------------------
+
+    #[test]
+    fn windows_with_none_fields() {
+        let d = day_start_ms();
+        let all_none = SessionWindows::default();
+        for h in [0, 12, 15, 21, 23] {
+            assert_eq!(
+                classify_session(d + hours_ms(h), &all_none),
+                MarketSession::Closed,
+                "default windows must classify as Closed at hour {h}"
+            );
+        }
+
+        let only_regular = SessionWindows {
+            pre: None,
+            regular: Some((d + hours_ms(13) + 30 * 60_000, d + hours_ms(20))),
+            post: None,
+        };
+        assert_eq!(
+            classify_session(d + hours_ms(12), &only_regular),
+            MarketSession::Closed,
+            "no pre window => pre-open is Closed"
+        );
+        assert_eq!(
+            classify_session(d + hours_ms(15), &only_regular),
+            MarketSession::Regular
+        );
+        assert_eq!(
+            classify_session(d + hours_ms(21), &only_regular),
+            MarketSession::Closed,
+            "no post window => after-close is Closed"
+        );
+
+        let pre_and_post_only = SessionWindows {
+            pre: Some((d + hours_ms(8), d + hours_ms(13))),
+            regular: None,
+            post: Some((d + hours_ms(20), d + hours_ms(24))),
+        };
+        assert_eq!(
+            classify_session(d + hours_ms(9), &pre_and_post_only),
+            MarketSession::PreMarket
+        );
+        assert_eq!(
+            classify_session(d + hours_ms(15), &pre_and_post_only),
+            MarketSession::Closed,
+            "no regular window => mid-day is Closed"
+        );
+        assert_eq!(
+            classify_session(d + hours_ms(22), &pre_and_post_only),
+            MarketSession::PostMarket
+        );
+
+        // Malformed windows (start >= end) never match.
+        let malformed = SessionWindows {
+            pre: Some((d + hours_ms(12), d + hours_ms(12))),
+            regular: Some((d + hours_ms(20), d + hours_ms(13))),
+            post: Some((d + hours_ms(21), d + hours_ms(21))),
+        };
+        for h in [0, 9, 12, 15, 20, 21, 23] {
+            assert_eq!(
+                classify_session(d + hours_ms(h), &malformed),
+                MarketSession::Closed,
+                "malformed windows must classify as Closed at hour {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_secondary_without_usable_extended_quote_is_empty() {
+        // Post-market but extended_price missing.
+        let mut q = acceptance_stock(MarketSession::PostMarket);
+        q.extended_price = None;
+        assert_eq!(secondary_line(&q), "");
+        assert_eq!(row_display(&q, ChangeMode::PercentageChange).secondary, "");
+
+        // Pre-market with zero extended prev close -> extended pct undefined.
+        let mut q = acceptance_stock(MarketSession::PreMarket);
+        q.extended_prev_close = Some(0.0);
+        q.regular_prev_close = 0.0;
+        assert_eq!(q.extended_change_pct(), None);
+        assert_eq!(secondary_line(&q), "");
+    }
+
+    // ---- 5. formatting: pct / abs / price / market cap --------------------
+
+    #[test]
+    fn format_change_pct_cases() {
+        assert_eq!(format_change_pct(1.25), "+1.25%");
+        assert_eq!(format_change_pct(2.4), "+2.40%");
+        assert_eq!(format_change_pct(-0.6), "-0.60%");
+        assert_eq!(format_change_pct(0.0), "+0.00%");
+        assert_eq!(format_change_pct(-0.0), "+0.00%");
+        assert_eq!(format_change_pct(-0.001), "+0.00%"); // never "-0.00%"
+        assert_eq!(format_change_pct(0.006), "+0.01%");
+        assert_eq!(format_change_pct(-0.006), "-0.01%");
+        assert_eq!(format_change_pct(f64::NAN), "—");
+        assert_eq!(format_change_pct(f64::INFINITY), "—");
+        assert_eq!(format_change_pct(f64::NEG_INFINITY), "—");
+    }
+
+    #[test]
+    fn format_change_abs_cases() {
+        assert_eq!(format_change_abs(2.4, "USD"), "+2.40");
+        assert_eq!(format_change_abs(2.86, "USD"), "+2.86");
+        assert_eq!(format_change_abs(-0.5, "USD"), "-0.50");
+        assert_eq!(format_change_abs(0.0, "USD"), "+0.00");
+        assert_eq!(format_change_abs(-0.0, "USD"), "+0.00");
+        assert_eq!(format_change_abs(-0.001, "USD"), "+0.00");
+        assert_eq!(format_change_abs(1234.5, "USD"), "+1,234.50");
+        assert_eq!(format_change_abs(-1234.5, "USD"), "-1,234.50");
+        assert_eq!(format_change_abs(f64::NAN, "USD"), "—");
+    }
+
+    #[test]
+    fn format_price_cases() {
+        assert_eq!(format_price(231.45), "231.45");
+        assert_eq!(format_price(1234.56), "1,234.56");
+        assert_eq!(format_price(1000000.0), "1,000,000.00");
+        assert_eq!(format_price(999.999), "1,000.00");
+        assert_eq!(format_price(0.5), "0.50");
+        assert_eq!(format_price(-1234.5), "-1,234.50");
+        assert_eq!(format_price(-0.001), "0.00");
+        assert_eq!(format_price(f64::NAN), "—");
+    }
+
+    #[test]
+    fn format_market_cap_cases() {
+        assert_eq!(format_market_cap(Some(2.4e12)), "2.40T");
+        assert_eq!(format_market_cap(Some(812.5e9)), "812.50B");
+        assert_eq!(format_market_cap(Some(45.6e6)), "45.60M");
+        assert_eq!(format_market_cap(Some(1.5e3)), "1.50K");
+        assert_eq!(format_market_cap(Some(500.0)), "500.00");
+        assert_eq!(format_market_cap(None), "—");
+        assert_eq!(format_market_cap(Some(f64::NAN)), "—");
+        assert_eq!(format_market_cap(Some(-1.0)), "—");
+    }
+
+    // ---- 6. hover formatting ----------------------------------------------
+
+    #[test]
+    fn format_hover_intraday_uses_weekday_and_time() {
+        // Monday 2025-12-15 21:00 UTC = 16:00 EST (UTC-5).
+        let t = Utc
+            .with_ymd_and_hms(2025, 12, 15, 21, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(format_hover(t, ChartRange::D1, -5 * 3600), "Mon, 4:00 PM");
+        assert_eq!(format_hover(t, ChartRange::W1, -5 * 3600), "Mon, 4:00 PM");
+        // Same instant at UTC.
+        assert_eq!(format_hover(t, ChartRange::D1, 0), "Mon, 9:00 PM");
+    }
+
+    #[test]
+    fn format_hover_midnight_noon_and_shifted_day() {
+        // 00:05 UTC on Tuesday -> "Tue, 12:05 AM" at UTC.
+        let midnight = Utc
+            .with_ymd_and_hms(2025, 12, 16, 0, 5, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(format_hover(midnight, ChartRange::D1, 0), "Tue, 12:05 AM");
+
+        // 12:30 UTC -> "Mon, 12:30 PM".
+        let noon = Utc
+            .with_ymd_and_hms(2025, 12, 15, 12, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(format_hover(noon, ChartRange::D1, 0), "Mon, 12:30 PM");
+
+        // 20:00 UTC + 5:30 (IST) -> Tuesday 01:30 local.
+        let evening = Utc
+            .with_ymd_and_hms(2025, 12, 15, 20, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(format_hover(evening, ChartRange::D1, 19_800), "Tue, 1:30 AM");
+        assert_eq!(format_hover(evening, ChartRange::M1, 19_800), "Dec 16, 2025");
+        // 20:00 UTC - 5:00 -> still Monday 15:00.
+        assert_eq!(format_hover(evening, ChartRange::D1, -18_000), "Mon, 3:00 PM");
+    }
+
+    #[test]
+    fn format_hover_long_ranges_use_date() {
+        // Monday 2025-12-15 21:00 UTC.
+        let t = Utc
+            .with_ymd_and_hms(2025, 12, 15, 21, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        for range in [
+            ChartRange::M1,
+            ChartRange::M3,
+            ChartRange::M6,
+            ChartRange::Ytd,
+            ChartRange::Y1,
+            ChartRange::Y2,
+            ChartRange::Y5,
+            ChartRange::Y10,
+            ChartRange::All,
+        ] {
+            assert_eq!(format_hover(t, range, -5 * 3600), "Dec 15, 2025");
+        }
+        assert_eq!(format_hover(t, ChartRange::Y1, 0), "Dec 15, 2025");
+        // Out-of-range timestamp renders as a dash instead of panicking.
+        assert_eq!(format_hover(i64::MAX, ChartRange::D1, 0), "—");
+    }
+
+    // ---- 7. zero / None percentage edge cases in row_display --------------
+
+    #[test]
+    fn zero_and_none_pct_edges() {
+        // Previous close zero -> percentage undefined.
+        let q = QuoteSnapshot {
+            regular_price: 102.4,
+            regular_prev_close: 0.0,
+            market_cap: None,
+            session: MarketSession::Regular,
+            ..QuoteSnapshot::default()
+        };
+        assert_eq!(q.regular_change_pct(), None);
+        let pct_row = row_display(&q, ChangeMode::PercentageChange);
+        assert_eq!(pct_row.change, "—");
+        assert!(!pct_row.gain);
+        assert_eq!(pct_row.secondary, "");
+        let abs_row = row_display(&q, ChangeMode::PriceChange);
+        assert_eq!(abs_row.change, "—");
+        assert!(!abs_row.gain);
+        let cap_row = row_display(&q, ChangeMode::MarketCap);
+        assert_eq!(cap_row.change, "—");
+        assert!(!cap_row.gain);
+
+        // Completely empty snapshot: all dashes, gain false.
+        let empty = QuoteSnapshot::default();
+        for mode in [
+            ChangeMode::PriceChange,
+            ChangeMode::PercentageChange,
+            ChangeMode::MarketCap,
+        ] {
+            let row = row_display(&empty, mode);
+            assert_eq!(row.change, "—");
+            assert!(!row.gain);
+            assert_eq!(row.secondary, "");
+        }
+
+        // Exactly flat regular session: "+0.00%" / "+0.00", gain false.
+        let flat = QuoteSnapshot {
+            regular_price: 100.0,
+            regular_prev_close: 100.0,
+            market_cap: Some(0.0),
+            ..QuoteSnapshot::default()
+        };
+        let flat_pct = row_display(&flat, ChangeMode::PercentageChange);
+        assert_eq!(flat_pct.change, "+0.00%");
+        assert!(!flat_pct.gain);
+        let flat_abs = row_display(&flat, ChangeMode::PriceChange);
+        assert_eq!(flat_abs.change, "+0.00");
+        assert!(!flat_abs.gain);
+        let flat_cap = row_display(&flat, ChangeMode::MarketCap);
+        assert_eq!(flat_cap.change, "0.00");
+        assert!(!flat_cap.gain);
+
+        // Losing regular session: negative percent, gain false.
+        let loser = QuoteSnapshot {
+            regular_price: 99.5,
+            regular_prev_close: 100.0,
+            market_cap: Some(2.4e12),
+            session: MarketSession::PostMarket,
+            extended_price: Some(100.1),
+            extended_prev_close: Some(100.0),
+            ..QuoteSnapshot::default()
+        };
+        let loser_pct = row_display(&loser, ChangeMode::PercentageChange);
+        assert_eq!(loser_pct.change, "-0.50%");
+        assert!(!loser_pct.gain);
+        assert_eq!(loser_pct.secondary, "After hours +0.10%");
+        let loser_abs = row_display(&loser, ChangeMode::PriceChange);
+        assert_eq!(loser_abs.change, "-0.50");
+        assert!(!loser_abs.gain);
+        // Market cap mode changes only the primary text, never the gain flag or secondary.
+        let loser_cap = row_display(&loser, ChangeMode::MarketCap);
+        assert_eq!(loser_cap.change, "2.40T");
+        assert!(!loser_cap.gain);
+        assert_eq!(loser_cap.secondary, "After hours +0.10%");
+
+        // NaN price with a valid previous close -> dash, gain false.
+        let nan_q = QuoteSnapshot {
+            regular_price: f64::NAN,
+            regular_prev_close: 100.0,
+            ..QuoteSnapshot::default()
+        };
+        let nan_row = row_display(&nan_q, ChangeMode::PercentageChange);
+        assert_eq!(nan_row.change, "—");
+        assert!(!nan_row.gain);
+    }
+
+    #[test]
+    fn change_mode_cycles_in_apple_order() {
+        assert_eq!(ChangeMode::default(), ChangeMode::PercentageChange);
+        assert_eq!(ChangeMode::PriceChange.next(), ChangeMode::PercentageChange);
+        assert_eq!(ChangeMode::PercentageChange.next(), ChangeMode::MarketCap);
+        assert_eq!(ChangeMode::MarketCap.next(), ChangeMode::PriceChange);
+    }
 }

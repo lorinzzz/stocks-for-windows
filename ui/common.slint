@@ -11,6 +11,11 @@ export struct RowData {
     // Precomputed SVG-style path commands for the sparkline polyline
     // (Slint Path.commands is a string; Rust builds it at integration).
     spark-commands: string,
+    // Search-result extras (empty for plain watchlist rows).
+    // NOTE: Yahoo's search endpoint returns exchange but NOT currency;
+    // Rust fills exchange and leaves currency empty until known.
+    exchange: string,
+    currency: string,
 }
 
 // One point of the detail-chart series.

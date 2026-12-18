@@ -1,17 +1,73 @@
-// WP3-B OWNED FILE (detail pane). Replace the TODO body; keep the exported
-// name and signatures (main.slint wires to them). Do not edit other files.
+// WP3-B OWNED FILE (detail pane). Keep the exported name and signatures
+// (main.slint wires to them). Do not edit other files.
 //
-// Build per docs/design-spec.md §1-§6: detail header (symbol, name,
-// exchange-currency, large price ~28px, change colored by gain, secondary
-// extended-hours line); range selector 1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL
-// (labels fixed, from ChartRange::label order; selected = accent, click =>
-// range-selected(index)); line chart from `series` colored by gain,
-// baseline dotted separator, y-axis labels in text-secondary, hover
-// crosshair snapping to nearest point. Chart area ≈45% of pane height,
-// news placeholder cards fill the rest per spec.
+// Built per docs/design-spec.md §1-§6:
+//   detail header (symbol/name/exchange-currency, ~28px price, change colored
+//   by `gain`, secondary extended-hours line) · range selector (1D 1W 1M 3M 6M
+//   YTD 1Y 2Y 5Y 10Y ALL, selected = accent text + selection-fill pill) · line
+//   chart from `series-commands` colored by `gain`, dotted baseline, hover
+//   crosshair snapping to the nearest point with a readout above the chart ·
+//   static placeholder news cards filling the rest.
+//
+// Notes for integration (WP4):
+//   * `series-commands` is drawn in a Path with `fit: ImageFit.fill`, i.e. the
+//     command coordinates are stretched to the plot box. Emit them in any
+//     consistent space (normalized 0..1 / 0..100 or local px); the polyline
+//     always fills the plot. Empty string => nothing drawn, layout unaffected.
+//   * `hover-labels` (per-point, parallel to `series`, preformatted in Rust
+//     per the range rules) is shown as the whole readout text when present;
+//     if it is empty / shorter than `series`, the readout falls back to the
+//     price from `series[i].price.to-fixed(2)` plus a "--" date placeholder.
+//   * `axis-labels` (up to 5, bottom→top) renders along the right edge of the
+//     plot, evenly spaced; an empty model renders nothing.
+//   * `secondary-gain` colors the extended-hours line (spec §6).
+//   * Float formatting uses `.to-fixed(2)` (Slint 1.19) for the fallback
+//     readout price; `hover-labels` avoids its locale-decimal caveat.
 
 import { Theme } from "theme.slint";
 import { PointData } from "common.slint";
+
+// Static skeleton news card (spec §2 "Placeholder news card", §7: v1 has no
+// real news content). Neutral elevated surface, headline + source · time.
+component NewsCard inherits Rectangle {
+    in property <string> headline;
+    in property <string> meta;
+    in property <string> text-font;
+
+    background: Theme.elevated-card;
+    border-radius: 8px;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 0px;
+
+        // stretched spacers center the two text lines in a card that the
+        // layout may make taller than its content
+        Rectangle { vertical-stretch: 1; }
+
+        Text {
+            text: root.headline;
+            font-size: 13px;
+            font-weight: 600;
+            font-family: root.text-font;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+
+        // explicit gap (layout `spacing` would also pad the stretched spacers)
+        Rectangle { height: 3px; }
+
+        Text {
+            text: root.meta;
+            font-size: 11px;
+            font-family: root.text-font;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+
+        Rectangle { vertical-stretch: 1; }
+    }
+}
 
 export component DetailPane inherits Rectangle {
     in property <string> symbol;
@@ -21,6 +77,9 @@ export component DetailPane inherits Rectangle {
     in property <string> change;
     in property <bool> gain;
     in property <string> secondary;
+    in property <bool> secondary-gain;
+    in property <[string]> hover-labels;
+    in property <[string]> axis-labels;
     in property <int> range-index;
     in property <[PointData]> series;
     // Precomputed path commands for the price polyline (Slint Path.commands
@@ -28,6 +87,401 @@ export component DetailPane inherits Rectangle {
     in property <string> series-commands;
     callback range-selected(int);
 
+    // --- private helpers -----------------------------------------------------
+
+    // Fixed label order from ChartRange::label (spec §5: selection is global,
+    // this pane only renders it and reports clicks).
+    private property <[string]> range-labels: [
+        "1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "2Y", "5Y", "10Y", "ALL"
+    ];
+
+    // Spec §4: Segoe UI Variable Display for large numbers, Text for labels.
+    // A missing family falls back to the platform default font.
+    private property <string> font-display: "Segoe UI Variable Display";
+    private property <string> font-text: "Segoe UI Variable Text";
+
+    private property <int> point-count: root.series.length;
+    private property <length> plot-width: plot.width;
+
+    // Nearest-point snapping from the pointer x. `series` may be empty or the
+    // plot may not be laid out yet: both cases mean "no hover UI".
+    private property <bool> chart-hovered:
+        plot-ta.has-hover && root.point-count > 0 && root.plot-width > 0px;
+
+    private property <int> hover-index: !root.chart-hovered ? -1
+        : ((plot-ta.mouse-x / root.plot-width) * (root.point-count - 1))
+            .round()
+            .clamp(0, root.point-count - 1);
+
+    // Crosshair x snapped to the hovered point (evenly spaced x, matching the
+    // polyline that Rust generates).
+    private property <length> cross-x: root.hover-index < 0 ? 0px
+        : (root.hover-index * root.plot-width) / max(root.point-count - 1, 1);
+
+    private property <bool> hover-valid:
+        root.hover-index >= 0 && root.hover-index < root.point-count;
+
+    // `PointData.price` is an f64; to-fixed(2) keeps two decimals (1.19).
+    private property <string> hover-price: root.hover-valid
+        ? root.series[root.hover-index].price.to-fixed(2)
+        : "";
+
+    // Per-point preformatted readout (date/time + price per range rules) from
+    // Rust. Empty when the model is absent or shorter than the series.
+    private property <string> hover-label:
+        root.hover-valid && root.hover-labels.length > root.hover-index
+            ? root.hover-labels[root.hover-index]
+            : "";
+
+    // Readout pill width: fixed for the price fallback, estimated from the
+    // label's grapheme count for the preformatted text (clamped so long
+    // labels elide instead of growing unbounded).
+    private property <length> readout-width: root.hover-label.is-empty
+        ? 104px
+        : ((root.hover-label.character-count * 6px) + 24px).clamp(104px, 320px);
+
+    // Up to 5 axis labels, ordered bottom→top in `axis-labels`.
+    private property <int> axis-count: min(root.axis-labels.length, 5);
+    private property <length> axis-label-width: 68px;
+    private property <length> axis-label-height: 16px;
+
     background: Theme.window-bg;
-    // TODO(WP3-B): full detail pane per spec.
+
+    VerticalLayout {
+        // =====================================================================
+        // 1. Detail header (spec target ~92px; 110px fits the three lines at
+        //    the spec's 20/28/12px sizes without clipping on Windows font
+        //    metrics — requested as a note in the report)
+        // =====================================================================
+        Rectangle {
+            height: 110px;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 10px;
+                padding-bottom: 8px;
+                spacing: 2px;
+
+                // symbol · name · exchange/currency
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: root.symbol;
+                        font-size: 20px;
+                        font-weight: 600;
+                        font-family: root.font-display;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.name;
+                        font-size: 15px;
+                        font-family: root.font-text;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: root.exchange-currency;
+                        font-size: 12px;
+                        font-family: root.font-text;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // big price + change
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: root.price;
+                        font-size: 28px;
+                        font-weight: 600;
+                        font-family: root.font-display;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.change;
+                        font-size: 15px;
+                        font-family: root.font-text;
+                        color: root.gain ? Theme.gain : Theme.loss;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                // secondary (extended-hours) line, empty during regular hours;
+                // colored by its own gain flag (spec §6)
+                if !root.secondary.is-empty : Text {
+                    text: root.secondary;
+                    font-size: 12px;
+                    font-family: root.font-text;
+                    color: root.secondary-gain ? Theme.gain : Theme.loss;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.separator; }
+
+        // =====================================================================
+        // 2. Range selector (~36px)
+        // =====================================================================
+        Rectangle {
+            height: 36px;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 2px;
+
+                for label[idx] in root.range-labels : Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 26px;
+                    border-radius: 6px;
+                    background: root.range-index == idx
+                        ? Theme.selection-fill
+                        : (range-ta.has-hover ? Theme.elevated-card : transparent);
+                    animate background { duration: 120ms; }
+
+                    Text {
+                        text: label;
+                        font-size: 12px;
+                        font-weight: root.range-index == idx ? 600 : 400;
+                        font-family: root.font-text;
+                        color: root.range-index == idx
+                            ? Theme.accent
+                            : (range-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        animate color { duration: 120ms; }
+                    }
+
+                    range-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.range-selected(idx); }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.separator; }
+
+        // =====================================================================
+        // 3. Chart (~45% of the pane, spec §1)
+        // =====================================================================
+        chart-region := Rectangle {
+            vertical-stretch: 45;
+            min-height: 220px;
+            clip: true;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                // --- hover readout strip, above the plot -------------------
+                Rectangle {
+                    height: 26px;
+
+                    if root.hover-valid : Rectangle {
+                        x: (root.cross-x - root.readout-width / 2)
+                            .clamp(0px, root.width - root.readout-width);
+                        y: 2px;
+                        width: root.readout-width;
+                        height: 22px;
+                        border-radius: 6px;
+                        background: Theme.elevated-card;
+                        border-width: 1px;
+                        border-color: Theme.separator;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            // Preformatted per-point readout from Rust
+                            // (`hover-labels`): the whole pill text.
+                            if !root.hover-label.is-empty : Text {
+                                text: root.hover-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                font-family: root.font-text;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            // Fallback when `hover-labels` is empty/shorter
+                            // than the series: price + placeholder date slot.
+                            if root.hover-label.is-empty : Text {
+                                text: root.hover-price;
+                                font-size: 12px;
+                                font-weight: 600;
+                                font-family: root.font-display;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            if root.hover-label.is-empty : Text {
+                                text: "--";
+                                font-size: 11px;
+                                font-family: root.font-text;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // --- plot area ---------------------------------------------
+                plot := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    // price polyline (empty commands => nothing rendered)
+                    Path {
+                        width: 100%;
+                        height: 100%;
+                        commands: root.series-commands;
+                        fill: transparent;
+                        stroke: root.gain ? Theme.gain : Theme.loss;
+                        stroke-width: 2px;
+                        stroke-line-cap: LineCap.round;
+                        stroke-line-join: LineJoin.round;
+                        fit: ImageFit.fill;
+                    }
+
+                    // dotted baseline at the bottom edge of the plot
+                    Rectangle {
+                        y: plot.height - 1px;
+                        height: 1px;
+
+                        for i in 160 : Rectangle {
+                            x: (i * 8) * 1px;
+                            y: 0px;
+                            width: 3px;
+                            height: 1px;
+                            background: Theme.separator;
+                        }
+                    }
+
+                    // y-axis price labels along the right edge, right-aligned
+                    // with 6px padding, no background. `axis-labels` is ordered
+                    // bottom→top; centers are evenly spaced at
+                    // (idx + 0.5) / n from the bottom (n = up to 5 labels).
+                    // Empty model => loop renders nothing.
+                    for axis-label[idx] in root.axis-labels : Text {
+                        visible: idx < root.axis-count;
+                        text: axis-label;
+                        x: plot.width - root.axis-label-width - 6px;
+                        y: (plot.height * (1 - (idx + 0.5) / root.axis-count)
+                            - root.axis-label-height / 2)
+                            .clamp(0px, max(plot.height - root.axis-label-height, 0px));
+                        width: root.axis-label-width;
+                        height: root.axis-label-height;
+                        font-size: 11px;
+                        font-family: root.font-text;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    // vertical crosshair, snapped to the nearest point
+                    if root.hover-valid : Rectangle {
+                        x: root.cross-x;
+                        y: 0px;
+                        width: 1px;
+                        height: 100%;
+                        background: Theme.text-secondary.with-alpha(0.5);
+                    }
+
+                    // empty state (spec §6: neutral placeholder)
+                    if root.symbol.is-empty : Text {
+                        text: "Select a symbol to view its chart";
+                        font-size: 13px;
+                        font-family: root.font-text;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    // pointer tracking: nearest point index is derived from
+                    // mouse-x in a binding, so no imperative state is needed.
+                    plot-ta := TouchArea {
+                        mouse-cursor: crosshair;
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.separator; }
+
+        // =====================================================================
+        // 4. News feed placeholder (fills the remaining height, spec §7)
+        // =====================================================================
+        Rectangle {
+            vertical-stretch: 55;
+
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                NewsCard {
+                    vertical-stretch: 1;
+                    min-height: 56px;
+                    max-height: 96px;
+                    text-font: root.font-text;
+                    headline: "Markets steady ahead of earnings week";
+                    meta: "Reuters · 2h ago";
+                }
+
+                NewsCard {
+                    vertical-stretch: 1;
+                    min-height: 56px;
+                    max-height: 96px;
+                    text-font: root.font-text;
+                    headline: "Tech sector momentum continues into quarter end";
+                    meta: "Bloomberg · 4h ago";
+                }
+
+                NewsCard {
+                    vertical-stretch: 1;
+                    min-height: 56px;
+                    max-height: 96px;
+                    text-font: root.font-text;
+                    headline: "Investors weigh rate outlook as inflation data cools";
+                    meta: "Associated Press · 6h ago";
+                }
+
+                NewsCard {
+                    vertical-stretch: 1;
+                    min-height: 56px;
+                    max-height: 96px;
+                    text-font: root.font-text;
+                    headline: "Energy shares lead a broad market advance";
+                    meta: "MarketWatch · 8h ago";
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
 }

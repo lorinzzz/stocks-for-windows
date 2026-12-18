@@ -127,8 +127,11 @@ pub struct QuoteSnapshot {
     pub regular_prev_close: f64,
     pub market_cap: Option<f64>,
     pub extended_price: Option<f64>,
-    /// Usually the same as `regular_prev_close` (moves are measured from the
-    /// regular close, not the extended open).
+    /// Base for the extended-hours move: the most recent REGULAR close.
+    /// During post-market that is TODAY's regular close (`regular_price`,
+    /// e.g. 102.4 in the acceptance scenario); during pre-market it is the
+    /// prior close (`regular_prev_close`). The data layer (WP2-A) must set
+    /// this accordingly — None means "fall back to regular_prev_close".
     pub extended_prev_close: Option<f64>,
     pub session: MarketSession,
     pub windows: SessionWindows,

@@ -28,6 +28,9 @@ export component MainWindow inherits Window {
     in-out property <string> detail-change;
     in-out property <bool> detail-gain: true;
     in-out property <string> detail-secondary;
+    in-out property <bool> detail-secondary-gain: true;   // colors detail-secondary per spec §6
+    in-out property <[string]> detail-hover-labels;       // per-point full readout text, parallel to detail-series
+    in-out property <[string]> detail-axis-labels;       // 5 y-axis labels, bottom→top
     in-out property <int> selected-range;       // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <[RowData]> rows;
@@ -62,6 +65,9 @@ export component MainWindow inherits Window {
             change: root.detail-change;
             gain: root.detail-gain;
             secondary: root.detail-secondary;
+            secondary-gain: root.detail-secondary-gain;
+            hover-labels: root.detail-hover-labels;
+            axis-labels: root.detail-axis-labels;
             range-index: root.selected-range;
             series: root.detail-series;
             series-commands: root.detail-series-commands;

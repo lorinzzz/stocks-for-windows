@@ -8,9 +8,165 @@
 // hover reveals remove action; pinned "Business News" entry at the bottom;
 // Up/Down keyboard navigation; sparkline drawn from `spark` per row,
 // colored gain/loss. Placeholder rows in the stub compile but render nothing.
+//
+// Implementation notes (WP3-A):
+// - Rows are 56px tall fixed-height, so each row positions its texts / path
+//   absolutely inside the row Rectangle. The row width follows parent.width,
+//   and right-hand elements are anchored to `parent.width`, so the row still
+//   adapts if the sidebar is ever resized or a scrollbar appears.
+// - Sparkline: Path.commands is bound directly to row-data.spark-commands
+//   (host fills the SVG-style commands). Pure .slint can't reduce the
+//   `spark` float array (no array min/max, no loops in functions), so an
+//   empty spark-commands string simply draws nothing.
+// - Remove action lives in a 34px right gutter so it never covers the price
+//   column. Hit-testing uses the single row TouchArea's mouse-x (no nested
+//   TouchArea above the row hover => no has-hover flicker).
+// - Keyboard: FocusScope wrapping the panel, focused on init and on row
+//   click; Up/Down call row-selected(clamped) and ensure-row-visible().
+// - "Business News" is purely visual (hover tint, no callback in main.slint).
 
 import { Theme } from "theme.slint";
 import { RowData } from "common.slint";
+import { ListView } from "std-widgets.slint";
+
+// One watchlist row (56 px). Pure presentation; selection and removal are
+// delegated to the Sidebar so the ListView stays virtualized.
+component WatchRow inherits Rectangle {
+    in property <RowData> row-data;
+    in property <bool> is-selected;
+    callback select();
+    callback remove();
+
+    // A Rectangle fills its parent, so the ListView's row layout gives the
+    // row the full viewport width; inner elements anchor to root.width.
+    height: 56px;
+
+    // True when the pointer is inside the remove-button hit box in the right
+    // gutter (the 16px circle at x = width-26, y = 20, with a 4px halo).
+    private property <bool> remove-hot:
+        ta.has-hover
+            && ta.mouse-x >= root.width - 30px && ta.mouse-x <= root.width - 8px
+            && ta.mouse-y >= 18px && ta.mouse-y <= 38px;
+
+    background: root.is-selected ? Theme.selection-fill
+        : ta.has-hover ? Theme.elevated-card
+        : transparent;
+    animate background { duration: 120ms; }
+
+    // Accent left edge of the selected row.
+    if root.is-selected : Rectangle {
+        x: 0;
+        y: 0;
+        width: 3px;
+        height: parent.height;
+        background: Theme.accent;
+    }
+
+    // Left column: symbol over company name.
+    Text {
+        x: 14px;
+        y: 10px;
+        width: 86px;
+        height: 20px;
+        text: root.row-data.symbol;
+        color: Theme.text-primary;
+        font-size: 15px;
+        font-weight: 600;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 14px;
+        y: 31px;
+        width: 86px;
+        height: 16px;
+        text: root.row-data.name;
+        color: Theme.text-secondary;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+
+    // Sparkline between the name column and the price column.
+    Path {
+        x: 108px;
+        y: 18px;
+        width: 38px;
+        height: 20px;
+        stroke: root.row-data.gain ? Theme.gain : Theme.loss;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: root.row-data.spark-commands;
+    }
+
+    // Right column: price over change, right-aligned in the content area
+    // (ends 34px from the right edge, leaving the remove gutter clear).
+    Text {
+        x: parent.width - 106px;
+        y: 10px;
+        width: 72px;
+        height: 20px;
+        text: root.row-data.price;
+        color: Theme.text-primary;
+        font-size: 15px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: parent.width - 106px;
+        y: 31px;
+        width: 72px;
+        height: 16px;
+        text: root.row-data.change;
+        color: root.row-data.gain ? Theme.gain : Theme.loss;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Hover-revealed remove action in the right gutter.
+    if ta.has-hover : Rectangle {
+        x: parent.width - 26px;
+        y: 20px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.remove-hot ? Theme.separator : transparent;
+        Rectangle {
+            x: 4px;
+            y: 7.3px;
+            width: 8px;
+            height: 1.4px;
+            background: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
+            transform-rotation: 45deg;
+        }
+        Rectangle {
+            x: 4px;
+            y: 7.3px;
+            width: 8px;
+            height: 1.4px;
+            background: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
+            transform-rotation: -45deg;
+        }
+    }
+
+    // Row-wide hit area: the remove hit box deletes, anywhere else selects.
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.remove-hot) {
+                root.remove();
+            } else {
+                root.select();
+            }
+        }
+    }
+}
 
 export component Sidebar inherits Rectangle {
     in property <string> watchlist-name;
@@ -20,6 +176,179 @@ export component Sidebar inherits Rectangle {
     callback remove-requested(int);
     callback search-clicked();
 
+    width: 260px;
     background: Theme.panel-bg;
-    // TODO(WP3-A): full sidebar per spec.
+
+    // Next index requested by keyboard navigation (clamped to the model).
+    private property <int> nav-target: 0;
+
+    // Give the sidebar focus on startup so Up/Down work before any click.
+    init => { key-scope.focus(); }
+
+    key-scope := FocusScope {
+        key-pressed(ev) => {
+            if (ev.text == Key.DownArrow) {
+                if root.rows.length > 0 {
+                    root.nav-target = max(min(root.selected-index + 1, root.rows.length - 1), 0);
+                    root.row-selected(root.nav-target);
+                    list.ensure-row-visible(root.nav-target, ScrollBehavior.smooth);
+                }
+                return accept;
+            }
+            if (ev.text == Key.UpArrow) {
+                if root.rows.length > 0 {
+                    root.nav-target = max(min(root.selected-index - 1, root.rows.length - 1), 0);
+                    root.row-selected(root.nav-target);
+                    list.ensure-row-visible(root.nav-target, ScrollBehavior.smooth);
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            // Watchlist header: name + chevron (visual only in v1).
+            HorizontalLayout {
+                height: 40px;
+                padding-left: 14px;
+                padding-right: 12px;
+                spacing: 5px;
+                alignment: start;
+
+                Text {
+                    height: 40px;
+                    text: root.watchlist-name;
+                    color: Theme.text-primary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Text {
+                    height: 40px;
+                    text: "v";
+                    color: Theme.text-secondary;
+                    font-size: 9px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Search field trigger (32px tall field inside a 44px band).
+            Rectangle {
+                height: 44px;
+
+                Rectangle {
+                    x: 12px;
+                    y: 3px;
+                    width: parent.width - 24px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: Theme.elevated-card;
+                    border-width: search-ta.has-hover ? 1px : 0px;
+                    border-color: Theme.accent;
+
+                    // Magnifier: ring + handle.
+                    Rectangle {
+                        x: 10px;
+                        y: 12.5px;
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        border-width: 1.3px;
+                        border-color: Theme.text-secondary;
+                        background: transparent;
+                    }
+                    Rectangle {
+                        x: 14.4px;
+                        y: 18.4px;
+                        width: 4.6px;
+                        height: 1.3px;
+                        background: Theme.text-secondary;
+                        transform-rotation: 45deg;
+                    }
+
+                    Text {
+                        x: 27px;
+                        y: 0;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        text: "Search for a symbol";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    search-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.search-clicked(); }
+                    }
+                }
+            }
+
+            // Virtualized watchlist (rows are 56px each).
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                list := ListView {
+                    for row[i] in root.rows : WatchRow {
+                        row-data: row;
+                        is-selected: i == root.selected-index;
+                        select => {
+                            root.row-selected(i);
+                            key-scope.focus();
+                        }
+                        remove => { root.remove-requested(i); }
+                    }
+                }
+
+                // Empty watchlist state (spec §6).
+                if root.rows.length == 0 : Text {
+                    width: parent.width - 48px;
+                    text: "No symbols in this watchlist. Use search to add one.";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Pinned Business News entry (purely visual in v1: hoverable,
+            // fires nothing — main.slint has no callback for it yet).
+            Rectangle {
+                height: 1px;
+                background: Theme.separator;
+            }
+            Rectangle {
+                height: 40px;
+                background: bn-ta.has-hover ? Theme.elevated-card : transparent;
+                animate background { duration: 120ms; }
+
+                Text {
+                    x: 14px;
+                    y: 0;
+                    height: parent.height;
+                    text: "Business News";
+                    color: Theme.text-primary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                bn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+    }
+
+    // Panel edge divider against the detail pane.
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0;
+        width: 1px;
+        height: parent.height;
+        background: Theme.separator;
+    }
 }

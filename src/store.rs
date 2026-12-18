@@ -1,5 +1,4 @@
-//! WP2-C OWNED FILE (watchlist persistence). Replace the stub below. Do NOT
-//! edit any other file.
+//! WP2-C OWNED FILE (watchlist persistence). Do NOT edit any other file.
 //!
 //! Contract (orchestrator-fixed):
 //!   pub struct Watchlist { pub name: String, pub symbols: Vec<String> }
@@ -20,11 +19,635 @@
 //! - "My Symbols" (index 0) is undeletable and auto-contains every symbol
 //!   (per the design spec) — add_symbol to ANY list also adds to My Symbols.
 //! - serde_json (in Cargo.toml) for serialization; dirs for the config path.
-//! - #[cfg(test)] tests using a temp-dir override (e.g. an env var or a
-//!   constructor taking a path).
-//! Do not modify any other file.
+//! - #[cfg(test)] tests using a temp-dir override (WatchlistStore::with_path).
+//!
+//! Semantics implemented here (design-spec §"Add / remove / reorder"):
+//! - `add_symbol(i, s)` adds `s` to list `i` AND to "My Symbols" (dedup, order
+//!   preserved). Returns true only when something actually changed.
+//! - `remove_symbol(0, s)` removes `s` everywhere ("My Symbols" is the union);
+//!   `remove_symbol(i, s)` with i > 0 removes only from that list.
+//! - `move_symbol` reorders within one list; it never re-sorts the union, so a
+//!   custom list keeps its own manual order.
+//! - "My Symbols" cannot be deleted or renamed (index 0 is fixed).
 
-/// Replace with the real implementation per the contract above.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Name of the undeletable default list (always index 0).
+pub const DEFAULT_LIST_NAME: &str = "My Symbols";
+
+/// Seed symbols for a fresh install, in display order.
+pub const DEFAULT_SYMBOLS: [&str; 6] = ["AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC"];
+
+/// One watchlist: a display name plus symbols in manual (drag) order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watchlist {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+impl Watchlist {
+    pub fn new(name: impl Into<String>) -> Self {
+        Watchlist {
+            name: name.into(),
+            symbols: Vec::new(),
+        }
+    }
+
+    pub fn contains(&self, symbol: &str) -> bool {
+        self.symbols.iter().any(|s| s == symbol)
+    }
+
+    /// The "My Symbols" list as created on a fresh install.
+    pub fn default_my_symbols() -> Self {
+        Watchlist {
+            name: DEFAULT_LIST_NAME.to_string(),
+            symbols: DEFAULT_SYMBOLS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+/// On-disk shape. `version` is reserved for future migrations; unknown fields
+/// are ignored on load so an older build can still read a newer file.
+#[derive(Debug, Serialize)]
+struct PersistedFile<'a> {
+    version: u32,
+    current: usize,
+    lists: &'a [Watchlist],
+}
+
+const FILE_VERSION: u32 = 1;
+
+/// All watchlists plus the selected index. Index 0 is always "My Symbols".
+#[derive(Debug, Clone)]
 pub struct WatchlistStore {
-    _private: (),
+    path: PathBuf,
+    lists: Vec<Watchlist>,
+    current: usize,
+}
+
+impl WatchlistStore {
+    /// Production path: `dirs::config_dir()/stocks/watchlists.json`.
+    pub fn path() -> PathBuf {
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("stocks").join("watchlists.json")
+    }
+
+    /// Production loader. Never fails: a missing/corrupt file yields defaults.
+    pub fn load() -> Self {
+        Self::with_path(Self::path())
+    }
+
+    /// Test-friendly loader against an explicit file path.
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let (lists, current) = match read_persisted(&path) {
+            Some(loaded) => loaded,
+            None => (vec![Watchlist::default_my_symbols()], 0),
+        };
+
+        let mut store = WatchlistStore {
+            path,
+            lists,
+            current,
+        };
+        store.normalize();
+        store
+    }
+
+    /// File this store saves to.
+    pub fn path_ref(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn lists(&self) -> &[Watchlist] {
+        &self.lists
+    }
+
+    /// The selected list (index `current_index`, defaults to "My Symbols").
+    pub fn current(&self) -> &Watchlist {
+        self.lists
+            .get(self.current)
+            .unwrap_or_else(|| &self.lists[0])
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
+    /// Select a list by index (sidebar / Ctrl+Shift+Left-Right).
+    pub fn set_current(&mut self, index: usize) -> bool {
+        if index < self.lists.len() {
+            self.current = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add `symbol` to `list_index`; also to "My Symbols" unless that is the
+    /// target list. Returns true when at least one list gained the symbol.
+    pub fn add_symbol(&mut self, list_index: usize, symbol: &str) -> bool {
+        if list_index >= self.lists.len() {
+            return false;
+        }
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        if !self.lists[list_index].contains(symbol) {
+            self.lists[list_index].symbols.push(symbol.to_string());
+            changed = true;
+        }
+        if list_index != 0 && !self.lists[0].contains(symbol) {
+            self.lists[0].symbols.push(symbol.to_string());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Remove `symbol` from `list_index`. Index 0 ("My Symbols") is the union
+    /// of all symbols, so removing there removes the symbol everywhere.
+    pub fn remove_symbol(&mut self, list_index: usize, symbol: &str) -> bool {
+        if list_index >= self.lists.len() {
+            return false;
+        }
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return false;
+        }
+
+        if list_index == 0 {
+            let mut changed = false;
+            for list in &mut self.lists {
+                let before = list.symbols.len();
+                list.symbols.retain(|s| s != symbol);
+                changed |= list.symbols.len() != before;
+            }
+            changed
+        } else {
+            let list = &mut self.lists[list_index];
+            let before = list.symbols.len();
+            list.symbols.retain(|s| s != symbol);
+            list.symbols.len() != before
+        }
+    }
+
+    /// Move the symbol at `from` to position `to` within one list.
+    pub fn move_symbol(&mut self, list_index: usize, from: usize, to: usize) -> bool {
+        let Some(list) = self.lists.get_mut(list_index) else {
+            return false;
+        };
+        if from == to || from >= list.symbols.len() || to >= list.symbols.len() {
+            return false;
+        }
+
+        let symbol = list.symbols.remove(from);
+        list.symbols.insert(to, symbol);
+        true
+    }
+
+    /// Create a new (empty) list. Names are unique, case-insensitively.
+    pub fn new_list(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.lists.iter().any(|l| l.name.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+
+        self.lists.push(Watchlist::new(name));
+        true
+    }
+
+    /// Delete a custom list. "My Symbols" (index 0) is undeletable.
+    pub fn remove_list(&mut self, index: usize) -> bool {
+        if index == 0 || index >= self.lists.len() {
+            return false;
+        }
+
+        self.lists.remove(index);
+        if self.current == index {
+            self.current = 0;
+        } else if self.current > index {
+            self.current -= 1;
+        }
+        true
+    }
+
+    /// Rename a custom list. "My Symbols" keeps its fixed name.
+    pub fn rename_list(&mut self, index: usize, name: &str) -> bool {
+        if index == 0 || index >= self.lists.len() {
+            return false;
+        }
+        let name = name.trim();
+        if name.is_empty()
+            || self
+                .lists
+                .iter()
+                .enumerate()
+                .any(|(i, l)| i != index && l.name.eq_ignore_ascii_case(name))
+        {
+            return false;
+        }
+
+        self.lists[index].name = name.to_string();
+        true
+    }
+
+    /// Every symbol across all lists, deduplicated (the "My Symbols" union).
+    pub fn all_symbols(&self) -> Vec<String> {
+        self.lists[0].symbols.clone()
+    }
+
+    /// Persist atomically: write a temp file in the same directory, then rename
+    /// it over the target so a crash never leaves a half-written watchlist.
+    pub fn save(&self) -> io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+
+        let persisted = PersistedFile {
+            version: FILE_VERSION,
+            current: self.current.min(self.lists.len().saturating_sub(1)),
+            lists: &self.lists,
+        };
+        let json = serde_json::to_vec_pretty(&persisted).map_err(io::Error::from)?;
+
+        let tmp_path = temp_path_for(&self.path);
+        let write_result = (|| -> io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        match fs::rename(&tmp_path, &self.path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Restore the invariants after loading from disk:
+    /// non-empty, index 0 is "My Symbols", no duplicates, union complete.
+    fn normalize(&mut self) {
+        if self.lists.is_empty() {
+            self.lists.push(Watchlist::default_my_symbols());
+        }
+        if self.lists[0].name != DEFAULT_LIST_NAME {
+            self.lists.insert(0, Watchlist::new(DEFAULT_LIST_NAME));
+        }
+
+        for list in &mut self.lists {
+            dedupe(&mut list.symbols);
+        }
+
+        // "My Symbols" auto-contains every symbol, in first-seen order.
+        let mut union = self.lists[0].symbols.clone();
+        for list in self.lists.iter().skip(1) {
+            for symbol in &list.symbols {
+                if !union.contains(symbol) {
+                    union.push(symbol.clone());
+                }
+            }
+        }
+        self.lists[0].symbols = union;
+
+        if self.current >= self.lists.len() {
+            self.current = 0;
+        }
+    }
+}
+
+impl Default for WatchlistStore {
+    fn default() -> Self {
+        Self::load()
+    }
+}
+
+fn dedupe(symbols: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::with_capacity(symbols.len());
+    for symbol in symbols.drain(..) {
+        let trimmed = symbol.trim();
+        if trimmed.is_empty() || out.iter().any(|s| s == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    *symbols = out;
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "watchlists.json".to_string());
+    let tmp_name = format!("{name}.{}.tmp", std::process::id());
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Read `(lists, current)` from disk. `None` for a missing, unreadable, or
+/// malformed file — the caller then falls back to defaults.
+fn read_persisted(path: &Path) -> Option<(Vec<Watchlist>, usize)> {
+    let text = fs::read_to_string(path).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text).ok()?;
+
+    match value {
+        // Bare array of lists: tolerated for hand-edited files.
+        Value::Array(_) => {
+            let lists: Vec<Watchlist> = serde_json::from_value(value).ok()?;
+            Some((lists, 0))
+        }
+        Value::Object(mut map) => {
+            let lists_value = map.remove("lists")?;
+            let lists: Vec<Watchlist> = serde_json::from_value(lists_value).ok()?;
+            let current = map
+                .get("current")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(usize::MAX as u64) as usize;
+            Some((lists, current))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// Unique scratch directory, removed on drop.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "stocks-store-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            );
+            let path = std::env::temp_dir().join(unique);
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir { path }
+        }
+
+        fn watchlist_file(&self) -> PathBuf {
+            self.path.join("stocks").join("watchlists.json")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn seeded(tag: &str) -> (TempDir, WatchlistStore) {
+        let dir = TempDir::new(tag);
+        let store = WatchlistStore::with_path(dir.watchlist_file());
+        (dir, store)
+    }
+
+    fn names(store: &WatchlistStore) -> Vec<String> {
+        store.lists().iter().map(|l| l.name.clone()).collect()
+    }
+
+    #[test]
+    fn default_state_when_file_is_missing() {
+        let (dir, store) = seeded("default");
+
+        assert!(!dir.watchlist_file().exists(), "no file yet");
+        assert_eq!(store.lists().len(), 1);
+        assert_eq!(store.lists()[0].name, DEFAULT_LIST_NAME);
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC"]
+        );
+        assert_eq!(store.current().name, DEFAULT_LIST_NAME);
+        assert_eq!(store.current_index(), 0);
+        assert_eq!(store.path_ref(), dir.watchlist_file());
+    }
+
+    #[test]
+    fn add_symbol_also_lands_in_my_symbols() {
+        let (_dir, mut store) = seeded("add");
+        assert!(store.new_list("Tech"));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "Tech"]);
+
+        assert!(store.add_symbol(1, "AMD"), "new symbol changes state");
+        assert_eq!(store.lists()[1].symbols, vec!["AMD"]);
+        assert!(
+            store.lists()[0].contains("AMD"),
+            "My Symbols auto-contains every symbol"
+        );
+        // Order preserved: appended after the seed symbols.
+        assert_eq!(store.lists()[0].symbols.last().unwrap(), "AMD");
+
+        assert!(!store.add_symbol(1, "AMD"), "duplicate is a no-op");
+        assert_eq!(store.lists()[1].symbols, vec!["AMD"]);
+        assert_eq!(
+            store.lists()[0].symbols.iter().filter(|s| *s == "AMD").count(),
+            1,
+            "no duplicate in My Symbols"
+        );
+
+        // Adding to My Symbols directly stays there only.
+        assert!(store.add_symbol(0, "GOOG"));
+        assert_eq!(store.lists()[0].symbols.last().unwrap(), "GOOG");
+        assert!(!store.lists()[1].contains("GOOG"));
+
+        // Whitespace and empty input are rejected; bad index is rejected.
+        assert!(!store.add_symbol(1, "   "));
+        assert!(!store.add_symbol(9, "NFLX"));
+        assert!(!store.lists()[0].contains("NFLX"));
+        assert!(store.add_symbol(1, "  SHOP  "), "input is trimmed");
+        assert!(store.lists()[1].contains("SHOP"));
+        assert!(!store.lists()[0].contains("  SHOP  "));
+    }
+
+    #[test]
+    fn remove_semantics_custom_list_vs_my_symbols() {
+        let (_dir, mut store) = seeded("remove");
+        assert!(store.new_list("Tech"));
+        assert!(store.add_symbol(1, "AMD"));
+        assert!(store.add_symbol(1, "NVDA")); // already seeded in My Symbols
+
+        // Removing from a custom list keeps the symbol in My Symbols.
+        assert!(store.remove_symbol(1, "AMD"));
+        assert!(!store.lists()[1].contains("AMD"));
+        assert!(
+            store.lists()[0].contains("AMD"),
+            "custom-list removal is local"
+        );
+        assert!(!store.remove_symbol(1, "AMD"), "already gone");
+
+        // Removing from My Symbols removes it everywhere.
+        assert!(store.lists()[1].contains("NVDA"));
+        assert!(store.remove_symbol(0, "NVDA"));
+        assert!(!store.lists()[0].contains("NVDA"));
+        assert!(!store.lists()[1].contains("NVDA"));
+
+        assert!(!store.remove_symbol(9, "AAPL"), "bad index");
+        assert!(store.lists()[0].contains("AAPL"));
+    }
+
+    #[test]
+    fn move_symbol_reorders_within_a_list() {
+        let (_dir, mut store) = seeded("move");
+
+        // Move NVDA (index 2) to the front of My Symbols.
+        assert!(store.move_symbol(0, 2, 0));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["NVDA", "AAPL", "MSFT", "TSLA", "^GSPC", "^IXIC"]
+        );
+
+        // Move it back to the end.
+        assert!(store.move_symbol(0, 0, 5));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["AAPL", "MSFT", "TSLA", "^GSPC", "^IXIC", "NVDA"]
+        );
+
+        assert!(!store.move_symbol(0, 0, 0), "no-op move");
+        assert!(!store.move_symbol(0, 99, 0), "from out of range");
+        assert!(!store.move_symbol(0, 0, 99), "to out of range");
+        assert!(!store.move_symbol(4, 0, 1), "bad list index");
+        assert_eq!(store.lists()[0].symbols.len(), 6);
+
+        // Reordering a custom list does not reorder the union.
+        assert!(store.new_list("Tech"));
+        assert!(store.add_symbol(1, "AMD"));
+        assert!(store.add_symbol(1, "ORCL"));
+        let union_before = store.lists()[0].symbols.clone();
+        assert!(store.move_symbol(1, 1, 0));
+        assert_eq!(store.lists()[1].symbols, vec!["ORCL", "AMD"]);
+        assert_eq!(store.lists()[0].symbols, union_before);
+    }
+
+    #[test]
+    fn save_then_load_round_trip() {
+        let (dir, mut store) = seeded("roundtrip");
+
+        assert!(store.new_list("Tech"));
+        assert!(store.add_symbol(1, "AMD"));
+        assert!(store.add_symbol(1, "ORCL"));
+        assert!(store.new_list("Indices"));
+        assert!(store.add_symbol(2, "^DJI"));
+        // Move ^DJI to the front of "Indices" (currently a no-op) then add one
+        // more so reordering is exercised through the round-trip too.
+        assert!(store.add_symbol(2, "^RUT"));
+        assert!(store.move_symbol(2, 1, 0));
+        assert_eq!(store.lists()[2].symbols, vec!["^RUT", "^DJI"]);
+        assert!(store.set_current(1));
+
+        store.save().expect("save must succeed");
+        assert!(dir.watchlist_file().exists(), "file written");
+
+        // No temp file left behind.
+        let leftovers: Vec<String> = fs::read_dir(dir.watchlist_file().parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+        let reloaded = WatchlistStore::with_path(dir.watchlist_file());
+        assert_eq!(reloaded.lists(), store.lists());
+        assert_eq!(reloaded.current_index(), 1);
+        assert_eq!(reloaded.current().name, "Tech");
+
+        // Saved JSON is human-readable and versioned.
+        let raw = fs::read_to_string(dir.watchlist_file()).unwrap();
+        assert!(raw.contains("\"version\": 1"), "raw: {raw}");
+        assert!(raw.contains("My Symbols"));
+        assert!(raw.contains("\"current\": 1"));
+    }
+
+    #[test]
+    fn my_symbols_is_undeletable_and_cannot_be_renamed() {
+        let (_dir, mut store) = seeded("protected");
+        assert!(store.new_list("Tech"));
+
+        assert!(!store.remove_list(0), "My Symbols cannot be deleted");
+        assert_eq!(store.lists().len(), 2);
+        assert_eq!(store.lists()[0].name, DEFAULT_LIST_NAME);
+
+        assert!(!store.rename_list(0, "Renamed"), "My Symbols keeps its name");
+        assert_eq!(store.lists()[0].name, DEFAULT_LIST_NAME);
+
+        // Custom lists can be renamed and deleted.
+        assert!(store.rename_list(1, "Technology"));
+        assert_eq!(store.lists()[1].name, "Technology");
+        assert!(!store.rename_list(1, DEFAULT_LIST_NAME), "reserved name");
+        assert!(!store.new_list("technology"), "duplicate name (case-insensitive)");
+        assert!(!store.new_list("  "), "empty name");
+
+        assert!(store.remove_list(1));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME]);
+        assert_eq!(store.current_index(), 0, "selection falls back to My Symbols");
+        assert!(!store.remove_list(1), "index now out of range");
+    }
+
+    #[test]
+    fn loading_a_file_without_my_symbols_repairs_the_union() {
+        let dir = TempDir::new("repair");
+        let file = dir.watchlist_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"version":1,"current":0,"lists":[
+                 {"name":"Tech","symbols":["AMD","AMD","ORCL"]},
+                 {"name":"Energy","symbols":["XOM"]}
+               ]}"#,
+        )
+        .unwrap();
+
+        let store = WatchlistStore::with_path(&file);
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "Tech", "Energy"]);
+        assert_eq!(store.lists()[1].symbols, vec!["AMD", "ORCL"], "deduped");
+        assert_eq!(store.lists()[0].symbols, vec!["AMD", "ORCL", "XOM"]);
+        assert_eq!(store.current_index(), 0);
+    }
+
+    #[test]
+    fn corrupt_file_falls_back_to_defaults() {
+        let dir = TempDir::new("corrupt");
+        let file = dir.watchlist_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{not json at all").unwrap();
+
+        let store = WatchlistStore::with_path(&file);
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME]);
+        assert_eq!(store.lists()[0].symbols.len(), DEFAULT_SYMBOLS.len());
+    }
 }

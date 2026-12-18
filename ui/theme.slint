@@ -20,12 +20,124 @@ export global Theme {
     // accent at 18% over panel-bg (spec §3 SelectionFill)
     out property <color> selection-fill: #1F354D;
 
-    // TODO(WP3-C): Segoe UI Variable font stack helpers (Display/Text) if
-    // Slint exposes them, per spec §4.
+    // Spec §4 typography helpers.
+    // Slint 1.19 `font-family` is a single family-name string: no CSS fallback
+    // list, no optical-size selection and no font-feature-settings (so `tnum`
+    // / Display-vs-Text optical instances are not selectable from .slint).
+    // Windows 11 registers SegUIVar.ttf under the single family
+    // "Segoe UI Variable"; requesting "... Display"/"... Text" would silently
+    // fall back to static "Segoe UI". Swap the two strings here if a font
+    // stack ever exposes the optical families separately.
+    out property <string> font-display: "Segoe UI Variable";
+    out property <string> font-text: "Segoe UI Variable";
+}
+
+// One row in the search-results list: symbol + name, with an add (+) button.
+// Hover uses Theme.selection-fill per the search spec.
+component SearchResultRow inherits Rectangle {
+    in property <RowData> entry;
+    in property <bool> is-last;
+    callback add();
+
+    // Spec §2 metadata: exchange, joined with currency when both are known.
+    // Yahoo search supplies exchange only, so currency is usually empty.
+    private property <string> metadata:
+        root.entry.exchange != "" && root.entry.currency != "" ? "\{root.entry.exchange} · \{root.entry.currency}"
+        : root.entry.exchange != "" ? root.entry.exchange
+        : root.entry.currency;
+
+    height: 56px;
+    background: row-touch.has-hover ? Theme.selection-fill : transparent;
+    animate background { duration: 150ms; }
+
+    // Whole-row hover tracking; sits below the content so the + button wins clicks.
+    row-touch := TouchArea { }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+
+            Text {
+                text: root.entry.symbol;
+                color: Theme.text-primary;
+                font-family: Theme.font-text;
+                font-size: 15px;
+                font-weight: FontWeight.semi-bold;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.entry.name;
+                color: Theme.text-secondary;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            // Exchange · currency, only when at least one is present.
+            // Plain watchlist rows (both empty) keep the original two-line look.
+            if root.metadata != "" : Text {
+                text: root.metadata;
+                color: Theme.text-secondary;
+                font-family: Theme.font-text;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        // + (add to watchlist) button
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: add-touch.pressed ? #D90A84FF
+                : add-touch.has-hover ? Theme.accent
+                : #1AFFFFFF;
+            animate background { duration: 150ms; }
+
+            Text {
+                width: 100%;
+                height: 100%;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: "+";
+                color: add-touch.has-hover ? #FFFFFF : Theme.accent;
+                font-family: Theme.font-text;
+                font-size: 18px;
+                font-weight: FontWeight.medium;
+            }
+
+            add-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.add(); }
+            }
+        }
+    }
+
+    // Inset hairline between rows (not on the last row).
+    Rectangle {
+        visible: !root.is-last;
+        x: 16px;
+        y: parent.height - 1px;
+        width: parent.width - 28px;
+        height: 1px;
+        background: Theme.separator;
+    }
 }
 
 // Floating search overlay per spec §2 (search field): results list with
-// symbol + name + exchange, + button, Esc/✕ closes.
+// symbol + name + exchange/currency, + button, Esc/✕ closes.
+//
+// Notes on the contract:
+// - `query` is kept as the existing `in` property; it seeds the field when the
+//   overlay is created. Live typing lives in the private `text` property and
+//   is reported out through `query-changed`.
 export component SearchOverlay inherits Rectangle {
     in property <[RowData]> results;
     in property <string> query;
@@ -33,7 +145,176 @@ export component SearchOverlay inherits Rectangle {
     callback add-requested(string);
     callback close();
 
-    background: #B4000000; // TODO(WP3-C): dimmed backdrop + elevated panel per spec
-    // TODO(WP3-C): centered elevated panel, text field bound to query-changed,
-    // result rows with add buttons calling add-requested(symbol), Esc => close().
+    // Live text of the search field (seeded from `query` on creation).
+    private property <string> text;
+    // No query -> no list; an empty result set collapses the list area too.
+    private property <bool> has-results: root.text != "" && root.results.length > 0;
+
+    // Slint hex colors are #AARRGGBB: 0x66 alpha = ~40% black dim over the app.
+    background: #66000000;
+
+    init => {
+        root.text = root.query;
+        // Clean way to focus the field when the overlay appears: TextInput.focus().
+        // The overlay is instantiated conditionally by main.slint, so this runs
+        // every time it opens.
+        input.focus();
+    }
+
+    FocusScope {
+        // Tab / programmatic focus returning to the scope lands on the input.
+        forward-focus: input;
+
+        // Esc dismisses. capture-key-pressed runs before the focused TextInput
+        // sees the key, and works because the input is nested inside this scope.
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Click on the dimmed backdrop dismisses the overlay.
+        backdrop := TouchArea {
+            clicked => { root.close(); }
+        }
+
+        // Centered elevated panel (centered by default outside a layout).
+        panel := Rectangle {
+            width: 420px;
+            height: panel-layout.preferred-height;
+            background: Theme.elevated-card;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #1AFFFFFF;
+            clip: true;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 12px;
+            drop-shadow-color: #99000000;
+
+            // Swallow clicks on the panel surface so they don't reach the
+            // dismissing backdrop; keep the caret in the field.
+            TouchArea {
+                clicked => { input.focus(); }
+            }
+
+            panel-layout := VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+
+                // --- search field row ---
+                Rectangle {
+                    height: 52px;
+                    background: transparent;
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 10px;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+
+                        input-wrap := Rectangle {
+                            horizontal-stretch: 1;
+                            height: 100%;
+
+                            // Placeholder sits behind the transparent TextInput
+                            // (Slint 1.19 TextInput has no placeholder-text).
+                            if input.text == "" : Text {
+                                x: 0;
+                                y: 0;
+                                width: 100%;
+                                height: 100%;
+                                vertical-alignment: center;
+                                text: "Search for a symbol";
+                                color: Theme.text-secondary;
+                                font-family: Theme.font-text;
+                                font-size: 15px;
+                            }
+
+                            input := TextInput {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.text;
+                                vertical-alignment: center;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-text;
+                                font-size: 15px;
+                                selection-background-color: Theme.accent;
+                                selection-foreground-color: #FFFFFF;
+
+                                edited => { root.query-changed(root.text); }
+                            }
+                        }
+
+                        // Clear (✕) button: empties the field and dismisses.
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: clear-touch.pressed ? #33FFFFFF
+                                : clear-touch.has-hover ? #1FFFFFFF
+                                : transparent;
+                            animate background { duration: 150ms; }
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                text: "×";
+                                color: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                font-family: Theme.font-text;
+                                font-size: 20px;
+                                font-weight: FontWeight.medium;
+                            }
+
+                            clear-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.text = "";
+                                    root.query-changed("");
+                                    root.close();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- hairline under the field; accent while the field has focus ---
+                Rectangle {
+                    height: 1px;
+                    background: input.has-focus ? Theme.accent : Theme.separator;
+                    animate background { duration: 150ms; }
+                }
+
+                // --- results list (only when the query is non-empty) ---
+                if root.has-results : Rectangle {
+                    height: min(rows.preferred-height, 304px);
+                    clip: true;
+                    background: transparent;
+
+                    Flickable {
+                        content-width: self.width;
+                        content-height: rows.preferred-height;
+
+                        rows := VerticalLayout {
+                            padding: 0px;
+                            spacing: 0px;
+
+                            for entry[i] in root.results : SearchResultRow {
+                                entry: entry;
+                                is-last: i == root.results.length - 1;
+                                add => {
+                                    root.add-requested(entry.symbol);
+                                    // Keep typing/Esc working after a click on +.
+                                    input.focus();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
