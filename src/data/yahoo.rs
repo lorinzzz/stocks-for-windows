@@ -529,6 +529,8 @@ struct ChartView {
     name: String,
     currency: String,
     exchange: String,
+    /// Exchange UTC offset (meta.gmtoffset), seconds.
+    gmtoffset_sec: i32,
     regular_price: Option<f64>,
     /// chartPreviousClose, falling back to previousClose.
     prev_close: Option<f64>,
@@ -694,6 +696,19 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         .and_then(|m| m.regular_market_time)
         .or_else(|| v_i64(meta_v.and_then(|m| v_get(m, "regularMarketTime"))));
 
+    // Exchange UTC offset (seconds) — for local-time hover labels only.
+    let gmtoffset_sec = v_i64(meta_v.and_then(|m| v_get(m, "gmtoffset")))
+        .or_else(|| {
+            v_i64(
+                meta_v
+                    .and_then(|m| v_get(m, "currentTradingPeriod"))
+                    .and_then(|tp| v_get(tp, "regular"))
+                    .and_then(|r| v_get(r, "gmtoffset")),
+            )
+        })
+        .unwrap_or(0)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
     // Session windows from meta.currentTradingPeriod.
     let typed_periods = tmeta.and_then(|m| m.current_trading_period.as_ref());
     let periods_v = meta_v.and_then(|m| v_get(m, "currentTradingPeriod"));
@@ -752,6 +767,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         name,
         currency,
         exchange,
+        gmtoffset_sec,
         regular_price,
         prev_close,
         pre_market_price,
@@ -854,6 +870,7 @@ fn build_snapshot(
         extended_prev_close,
         session,
         windows: view.windows,
+        gmtoffset_sec: view.gmtoffset_sec,
         stale: false,
         last_updated_ms,
         spark,

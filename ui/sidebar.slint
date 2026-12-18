@@ -87,12 +87,19 @@ component WatchRow inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // Sparkline between the name column and the price column.
+    // Sparkline between the name column and the price column. The host
+    // generates commands in a 100x100 box, so pin the viewbox and stretch:
+    // Slint's default `contain` fit would squeeze a square path into 20px.
     Path {
         x: 108px;
         y: 18px;
         width: 38px;
         height: 20px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fit: fill;
         stroke: root.row-data.gain ? Theme.gain : Theme.loss;
         stroke-width: 1.5px;
         stroke-line-cap: round;
@@ -137,21 +144,17 @@ component WatchRow inherits Rectangle {
         height: 16px;
         border-radius: 8px;
         background: root.remove-hot ? Theme.separator : transparent;
-        Rectangle {
-            x: 4px;
-            y: 7.3px;
-            width: 8px;
-            height: 1.4px;
-            background: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
-            transform-rotation: 45deg;
-        }
-        Rectangle {
-            x: 4px;
-            y: 7.3px;
-            width: 8px;
-            height: 1.4px;
-            background: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
-            transform-rotation: -45deg;
+        Path {
+            x: 0;
+            y: 0;
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: "M 4.5 4.5 L 11.5 11.5 M 4.5 11.5 L 11.5 4.5";
+            stroke: root.remove-hot ? Theme.text-primary : Theme.text-secondary;
+            stroke-width: 1.3px;
+            stroke-line-cap: round;
         }
     }
 

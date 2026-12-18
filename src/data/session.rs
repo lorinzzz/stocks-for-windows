@@ -325,6 +325,7 @@ mod tests {
             extended_prev_close: Some(102.4),
             session,
             windows: typical_windows(),
+            gmtoffset_sec: -18000,
             stale: false,
             last_updated_ms: Some(day_start_ms()),
             spark: vec![Candle {
@@ -454,6 +455,7 @@ mod tests {
             extended_prev_close: Some(100.0),
             session: MarketSession::PreMarket,
             windows: w,
+            gmtoffset_sec: -18000,
             stale: false,
             last_updated_ms: Some(now_ms),
             spark: Vec::new(),
@@ -533,6 +535,7 @@ mod tests {
             extended_prev_close: Some(102.4),
             session: classify_session(at_9pm_et, &w),
             windows: w,
+            gmtoffset_sec: -18000,
             stale: false,
             last_updated_ms: Some(at_9pm_et),
             spark: Vec::new(),

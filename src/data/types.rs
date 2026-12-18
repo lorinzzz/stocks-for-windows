@@ -135,6 +135,10 @@ pub struct QuoteSnapshot {
     pub extended_prev_close: Option<f64>,
     pub session: MarketSession,
     pub windows: SessionWindows,
+    /// Exchange UTC offset in seconds (Yahoo meta.gmtoffset) — used to format
+    /// hover readouts in the exchange's local time.
+    #[serde(default)]
+    pub gmtoffset_sec: i32,
     /// Set true when data came from cache rather than a fresh fetch.
     pub stale: bool,
     pub last_updated_ms: Option<i64>,

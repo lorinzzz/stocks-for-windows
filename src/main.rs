@@ -1,9 +1,9 @@
 slint::include_modules!();
 
+mod app;
 mod data;
 mod store;
 
 fn main() {
-    let app = MainWindow::new().unwrap();
-    app.run().unwrap();
+    app::run().unwrap();
 }
