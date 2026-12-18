@@ -139,16 +139,18 @@ export component MainWindow inherits Window {
         close => { root.manage-open = false; }
     }
 
-    if root.new-list-open : NewListDialog {
-        submitted(name) => { root.new-list-open = false; root.new-list-submitted(name); }
-        cancelled => { root.new-list-open = false; }
-    }
-
     if root.add-symbol-open : AddSymbolDialog {
         symbol: root.add-symbol-target;
         checks: root.add-symbol-checks;
         membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
         new-list-clicked => { root.new-list-open = true; }
         close => { root.add-symbol-open = false; }
+    }
+
+    // Instantiated AFTER AddSymbolDialog so "New Watchlist" opened from it
+    // renders on top (FW2-E integration note).
+    if root.new-list-open : NewListDialog {
+        submitted(name) => { root.new-list-open = false; root.new-list-submitted(name); }
+        cancelled => { root.new-list-open = false; }
     }
 }

@@ -659,6 +659,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from(list_checks(&store)));
             app.set_watchlist_checks(checks);
+            // Pre-populate the Manage dialog's list so "Manage Watchlists"
+            // opens with fresh names (FW2-E integration note).
+            let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+                manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
+            ));
+            app.set_manageable_list_names(names);
+            app.set_managed_selected_index(0);
+            app.set_managed_rename_target(String::new().into());
             app.set_watchlist_menu_open(true);
         });
     }
