@@ -1,0 +1,6 @@
+/target
+*.pdb
+.DS_Store
+.opencode/*
+!.opencode/skills/
+!.opencode/skills/**
