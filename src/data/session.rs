@@ -219,8 +219,11 @@ pub fn secondary_line(q: &QuoteSnapshot) -> String {
         MarketSession::Regular => return String::new(),
     };
     match q.extended_change_pct() {
-        Some(pct) => format!("{label} {}", format_change_pct(pct)),
-        None => String::new(),
+        // A flat extended move (rounds to ±0.00%) conveys nothing — e.g.
+        // indices, whose post-window candles just repeat the official
+        // close. Suppress it so index rows never grow an after-hours line.
+        Some(pct) if pct.abs() >= 0.005 => format!("{label} {}", format_change_pct(pct)),
+        Some(_) | None => String::new(),
     }
 }
 

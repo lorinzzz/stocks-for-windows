@@ -109,6 +109,7 @@ struct SeriesPrepared {
     points: Vec<(i32, f32)>,
     hover_labels: Vec<String>,
     axis_labels: Vec<String>,
+    axis_x_labels: Vec<String>,
 }
 
 fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
@@ -138,7 +139,44 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
             .collect(),
         hover_labels,
         axis_labels: axis_labels(&prices),
+        axis_x_labels: axis_x_labels(series, offset_sec),
     }
+}
+
+/// Up to 5 x-axis tick labels, left->right, evenly spaced over the candles.
+fn axis_x_labels(series: &types::Series, offset_sec: i32) -> Vec<String> {
+    let n = series.candles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let year_only = matches!(
+        series.range,
+        ChartRange::Y5 | ChartRange::Y10 | ChartRange::All
+    );
+    (0..5)
+        .map(|i| {
+            let idx = if n == 1 {
+                0
+            } else {
+                ((n - 1) as f64 * i as f64 / 4.0).round() as usize
+            };
+            let c = &series.candles[idx.min(n - 1)];
+            let dt = chrono::TimeZone::timestamp_millis_opt(
+                &chrono::FixedOffset::east_opt(offset_sec.clamp(-86_400, 86_400))
+                    .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap()),
+                c.t_ms,
+            )
+            .single();
+            match dt {
+                Some(dt) if year_only => dt.format("%Y").to_string(),
+                Some(dt) if matches!(series.range, ChartRange::D1 | ChartRange::W1) => {
+                    dt.format("%-I:%M %p").to_string()
+                }
+                Some(dt) => dt.format("%b %-d").to_string(),
+                None => String::new(),
+            }
+        })
+        .collect()
 }
 
 /// SVG-ish path commands in a 100x100 box with INVERTED y (0 = top/max),
@@ -257,6 +295,10 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
     let axis: ModelRc<SharedString> =
         ModelRc::new(VecModel::from(s.axis_labels.iter().map(Into::into).collect::<Vec<_>>()));
     app.set_detail_axis_labels(axis);
+    let axis_x: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+        s.axis_x_labels.iter().map(Into::into).collect::<Vec<_>>(),
+    ));
+    app.set_detail_axis_x_labels(axis_x);
 }
 
 // ---------------------------------------------------------------------------

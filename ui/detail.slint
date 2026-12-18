@@ -2,12 +2,15 @@
 // (main.slint wires to them). Do not edit other files.
 //
 // Built per docs/design-spec.md §1-§6:
-//   detail header (symbol/name/exchange-currency, ~28px price, change colored
-//   by `gain`, secondary extended-hours line) · range selector (1D 1W 1M 3M 6M
-//   YTD 1Y 2Y 5Y 10Y ALL, selected = accent text + selection-fill pill) · line
-//   chart from `series-commands` colored by `gain`, dotted baseline, hover
-//   crosshair snapping to the nearest point with a readout above the chart ·
-//   static placeholder news cards filling the rest.
+//   detail header (symbol/name, exchange-currency line under the name, ~28px
+//   price, change colored by `gain`, secondary extended-hours line colored by
+//   `secondary-gain`) · range selector (1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL,
+//   selected = accent text + selection-fill pill) · line chart from
+//   `series-commands` colored by `gain`, inset with 16px horizontal padding
+//   and a right gutter for the y-axis labels, dotted baseline, x-axis tick
+//   strip below the plot, hover crosshair snapping to the nearest point in
+//   the inset plot with a readout above the chart · static placeholder news
+//   cards filling the rest.
 //
 // Notes for integration (WP4):
 //   * `series-commands` is drawn in a Path with `fit: ImageFit.fill`, i.e. the
@@ -18,8 +21,13 @@
 //     per the range rules) is shown as the whole readout text when present;
 //     if it is empty / shorter than `series`, the readout falls back to the
 //     price from `series[i].price.to-fixed(2)` plus a "--" date placeholder.
-//   * `axis-labels` (up to 5, bottom→top) renders along the right edge of the
-//     plot, evenly spaced; an empty model renders nothing.
+//   * `axis-labels` (up to 5, bottom→top) renders in the right-hand gutter
+//     beside the plot (never over the line), evenly spaced; an empty model
+//     renders nothing.
+//   * `axis-x-labels` (up to 5, left→right, preformatted) renders in the
+//     strip below the plot: first tick left-aligned to the plot's left edge,
+//     last right-aligned to the plot's right edge, middle ticks centered on
+//     their even fractions. Empty model renders nothing.
 //   * `secondary-gain` colors the extended-hours line (spec §6).
 //   * Float formatting uses `.to-fixed(2)` (Slint 1.19) for the fallback
 //     readout price; `hover-labels` avoids its locale-decimal caveat.
@@ -69,6 +77,37 @@ component NewsCard inherits Rectangle {
     }
 }
 
+// One x-axis tick label. The first tick is left-aligned to the plot's left
+// edge, the last right-aligned to the plot's right edge, and any middle ones
+// are centered on their even fraction of the plot width.
+component XTick inherits Text {
+    in property <string> label-text;
+    in property <string> text-font;
+    in property <int> tick-index;
+    in property <int> tick-count;
+    in property <length> span;
+
+    private property <length> box-width:
+        ((root.label-text.character-count * 6px) + 8px).clamp(24px, 96px);
+
+    text: root.label-text;
+    x: root.tick-index <= 0
+        ? 0px
+        : (root.tick-index >= root.tick-count - 1
+            ? root.span - root.box-width
+            : (root.span * root.tick-index / max(root.tick-count - 1, 1))
+                - root.box-width / 2);
+    width: root.box-width;
+    horizontal-alignment: root.tick-index <= 0
+        ? left
+        : (root.tick-index >= root.tick-count - 1 ? right : center);
+    vertical-alignment: center;
+    font-size: 11px;
+    font-family: root.text-font;
+    color: Theme.text-secondary;
+    overflow: elide;
+}
+
 export component DetailPane inherits Rectangle {
     in property <string> symbol;
     in property <string> name;
@@ -85,6 +124,9 @@ export component DetailPane inherits Rectangle {
     // Precomputed path commands for the price polyline (Slint Path.commands
     // is a string; Rust builds it at integration). May be empty in previews.
     in property <string> series-commands;
+    // Up to 5 x-axis tick labels, left->right, evenly spaced (Rust formats
+    // per range: time-of-day for 1D/1W, dates for longer ranges).
+    in property <[string]> axis-x-labels;
     callback range-selected(int);
 
     // --- private helpers -----------------------------------------------------
@@ -142,19 +184,31 @@ export component DetailPane inherits Rectangle {
 
     // Up to 5 axis labels, ordered bottom→top in `axis-labels`.
     private property <int> axis-count: min(root.axis-labels.length, 5);
-    private property <length> axis-label-width: 68px;
+    private property <length> axis-label-width: 62px;
     private property <length> axis-label-height: 16px;
+    // Right gutter reserved for the y-axis labels, inside the chart region's
+    // 16px horizontal padding. Labels sit 6px from the plot edge and 6px in
+    // from the padded content edge.
+    private property <length> axis-gutter-width: 74px;
+    private property <length> axis-label-inset: 6px;
+    // Height of the hover readout strip above the plot.
+    private property <length> readout-strip-height: 26px;
+    // Height of the x-axis tick strip below the plot.
+    private property <length> x-strip-height: 18px;
+
+    // Up to 5 x-axis ticks, ordered left→right in `axis-x-labels`.
+    private property <int> axis-x-count: min(root.axis-x-labels.length, 5);
 
     background: Theme.window-bg;
 
     VerticalLayout {
         // =====================================================================
-        // 1. Detail header (spec target ~92px; 110px fits the three lines at
+        // 1. Detail header (spec target ~92px; 128px fits the four lines at
         //    the spec's 20/28/12px sizes without clipping on Windows font
-        //    metrics — requested as a note in the report)
+        //    metrics + the exchange·currency line under the name, per audit)
         // =====================================================================
         Rectangle {
-            height: 110px;
+            height: 128px;
 
             VerticalLayout {
                 padding-left: 20px;
@@ -163,9 +217,9 @@ export component DetailPane inherits Rectangle {
                 padding-bottom: 8px;
                 spacing: 2px;
 
-                // symbol · name · exchange/currency
+                // symbol · name
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 10px;
 
                     Text {
                         text: root.symbol;
@@ -185,14 +239,15 @@ export component DetailPane inherits Rectangle {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
+                }
 
-                    Text {
-                        text: root.exchange-currency;
-                        font-size: 12px;
-                        font-family: root.font-text;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
+                // exchange · currency directly under the company name (left)
+                if !root.exchange-currency.is-empty : Text {
+                    text: root.exchange-currency;
+                    font-size: 12px;
+                    font-family: root.font-text;
+                    color: Theme.text-secondary;
+                    overflow: elide;
                 }
 
                 // big price + change
@@ -288,141 +343,192 @@ export component DetailPane inherits Rectangle {
             min-height: 220px;
             clip: true;
 
+            // Chart region gets the same 16px left/right padding as the
+            // header, range selector and news cards. Inside it the plot is
+            // inset from the right by a 74px gutter reserved for the y-axis
+            // labels, so the polyline never overlaps labels or reaches the
+            // window edge. All hover math is local to `plot`.
             VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
                 spacing: 0px;
 
-                // --- hover readout strip, above the plot -------------------
-                Rectangle {
-                    height: 26px;
+                HorizontalLayout {
+                    spacing: 0px;
 
-                    if root.hover-valid : Rectangle {
-                        x: (root.cross-x - root.readout-width / 2)
-                            .clamp(0px, root.width - root.readout-width);
-                        y: 2px;
-                        width: root.readout-width;
-                        height: 22px;
-                        border-radius: 6px;
-                        background: Theme.elevated-card;
-                        border-width: 1px;
-                        border-color: Theme.separator;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 0px;
 
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 6px;
-                            alignment: center;
+                        // --- hover readout strip, above the plot -----------
+                        Rectangle {
+                            height: root.readout-strip-height;
 
-                            // Preformatted per-point readout from Rust
-                            // (`hover-labels`): the whole pill text.
-                            if !root.hover-label.is-empty : Text {
-                                text: root.hover-label;
-                                font-size: 12px;
-                                font-weight: 600;
-                                font-family: root.font-text;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                                overflow: elide;
+                            if root.hover-valid : Rectangle {
+                                x: (root.cross-x - root.readout-width / 2)
+                                    .clamp(0px, max(plot.width - root.readout-width, 0px));
+                                y: 2px;
+                                width: root.readout-width;
+                                height: 22px;
+                                border-radius: 6px;
+                                background: Theme.elevated-card;
+                                border-width: 1px;
+                                border-color: Theme.separator;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    // Preformatted per-point readout from Rust
+                                    // (`hover-labels`): the whole pill text.
+                                    if !root.hover-label.is-empty : Text {
+                                        text: root.hover-label;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        font-family: root.font-text;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    // Fallback when `hover-labels` is empty/shorter
+                                    // than the series: price + placeholder date slot.
+                                    if root.hover-label.is-empty : Text {
+                                        text: root.hover-price;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        font-family: root.font-display;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if root.hover-label.is-empty : Text {
+                                        text: "--";
+                                        font-size: 11px;
+                                        font-family: root.font-text;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // --- plot area (inset; hover math local to it) ------
+                        // Path, baseline, crosshair and the TouchArea all live
+                        // inside this inset box, so `plot.width` is the same
+                        // coordinate space the pointer is measured in: the
+                        // snapped crosshair always lands on the line.
+                        plot := Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            // price polyline (empty commands => nothing rendered)
+                            Path {
+                                width: 100%;
+                                height: 100%;
+                                commands: root.series-commands;
+                                fill: transparent;
+                                stroke: root.gain ? Theme.gain : Theme.loss;
+                                stroke-width: 2px;
+                                stroke-line-cap: LineCap.round;
+                                stroke-line-join: LineJoin.round;
+                                fit: ImageFit.fill;
                             }
 
-                            // Fallback when `hover-labels` is empty/shorter
-                            // than the series: price + placeholder date slot.
-                            if root.hover-label.is-empty : Text {
-                                text: root.hover-price;
-                                font-size: 12px;
-                                font-weight: 600;
-                                font-family: root.font-display;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
+                            // dotted baseline at the bottom edge of the plot
+                            // (stays above the x-axis tick strip)
+                            Rectangle {
+                                y: plot.height - 1px;
+                                height: 1px;
+
+                                for i in 160 : Rectangle {
+                                    x: (i * 8) * 1px;
+                                    y: 0px;
+                                    width: 3px;
+                                    height: 1px;
+                                    background: Theme.separator;
+                                }
                             }
 
-                            if root.hover-label.is-empty : Text {
-                                text: "--";
-                                font-size: 11px;
+                            // vertical crosshair, snapped to the nearest point
+                            if root.hover-valid : Rectangle {
+                                x: root.cross-x;
+                                y: 0px;
+                                width: 1px;
+                                height: 100%;
+                                background: Theme.text-secondary.with-alpha(0.5);
+                            }
+
+                            // empty state (spec §6: neutral placeholder)
+                            if root.symbol.is-empty : Text {
+                                text: "Select a symbol to view its chart";
+                                font-size: 13px;
                                 font-family: root.font-text;
                                 color: Theme.text-secondary;
+                                horizontal-alignment: center;
                                 vertical-alignment: center;
+                            }
+
+                            // pointer tracking: nearest point index is derived
+                            // from mouse-x in a binding, so no imperative state
+                            // is needed. Mouse coordinates are local to the
+                            // inset plot (0..plot.width).
+                            plot-ta := TouchArea {
+                                mouse-cursor: crosshair;
+                            }
+                        }
+
+                        // --- x-axis tick strip below the plot ---------------
+                        // Spans exactly the plot width. First tick left-aligned
+                        // to the plot's left edge, last right-aligned to the
+                        // plot's right edge, middle ticks centered on their
+                        // even fraction. Empty model => nothing rendered.
+                        Rectangle {
+                            height: root.x-strip-height;
+
+                            for x-label[idx] in root.axis-x-labels : XTick {
+                                visible: idx < root.axis-x-count;
+                                label-text: x-label;
+                                text-font: root.font-text;
+                                tick-index: idx;
+                                tick-count: root.axis-x-count;
+                                span: plot.width;
+                                height: root.x-strip-height;
                             }
                         }
                     }
-                }
 
-                // --- plot area ---------------------------------------------
-                plot := Rectangle {
-                    vertical-stretch: 1;
-                    clip: true;
+                    // --- right gutter: y-axis price labels ------------------
+                    // `axis-labels` is ordered bottom→top; centers are evenly
+                    // spaced at (idx + 0.5) / n from the bottom of the plot
+                    // (n = up to 5 labels). Labels are right-aligned inside the
+                    // gutter, 6px clear of the plot edge and 6px clear of the
+                    // padded content edge. Empty model => nothing rendered.
+                    y-gutter := Rectangle {
+                        width: root.axis-gutter-width;
 
-                    // price polyline (empty commands => nothing rendered)
-                    Path {
-                        width: 100%;
-                        height: 100%;
-                        commands: root.series-commands;
-                        fill: transparent;
-                        stroke: root.gain ? Theme.gain : Theme.loss;
-                        stroke-width: 2px;
-                        stroke-line-cap: LineCap.round;
-                        stroke-line-join: LineJoin.round;
-                        fit: ImageFit.fill;
-                    }
-
-                    // dotted baseline at the bottom edge of the plot
-                    Rectangle {
-                        y: plot.height - 1px;
-                        height: 1px;
-
-                        for i in 160 : Rectangle {
-                            x: (i * 8) * 1px;
-                            y: 0px;
-                            width: 3px;
-                            height: 1px;
-                            background: Theme.separator;
+                        for axis-label[idx] in root.axis-labels : Text {
+                            visible: idx < root.axis-count;
+                            text: axis-label;
+                            x: root.axis-label-inset;
+                            width: root.axis-label-width;
+                            y: (root.readout-strip-height
+                                + plot.height * (1 - (idx + 0.5) / root.axis-count)
+                                - root.axis-label-height / 2)
+                                .clamp(root.readout-strip-height,
+                                    max(root.readout-strip-height + plot.height
+                                        - root.axis-label-height,
+                                        root.readout-strip-height));
+                            height: root.axis-label-height;
+                            font-size: 11px;
+                            font-family: root.font-text;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
-                    }
-
-                    // y-axis price labels along the right edge, right-aligned
-                    // with 6px padding, no background. `axis-labels` is ordered
-                    // bottom→top; centers are evenly spaced at
-                    // (idx + 0.5) / n from the bottom (n = up to 5 labels).
-                    // Empty model => loop renders nothing.
-                    for axis-label[idx] in root.axis-labels : Text {
-                        visible: idx < root.axis-count;
-                        text: axis-label;
-                        x: plot.width - root.axis-label-width - 6px;
-                        y: (plot.height * (1 - (idx + 0.5) / root.axis-count)
-                            - root.axis-label-height / 2)
-                            .clamp(0px, max(plot.height - root.axis-label-height, 0px));
-                        width: root.axis-label-width;
-                        height: root.axis-label-height;
-                        font-size: 11px;
-                        font-family: root.font-text;
-                        color: Theme.text-secondary;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    // vertical crosshair, snapped to the nearest point
-                    if root.hover-valid : Rectangle {
-                        x: root.cross-x;
-                        y: 0px;
-                        width: 1px;
-                        height: 100%;
-                        background: Theme.text-secondary.with-alpha(0.5);
-                    }
-
-                    // empty state (spec §6: neutral placeholder)
-                    if root.symbol.is-empty : Text {
-                        text: "Select a symbol to view its chart";
-                        font-size: 13px;
-                        font-family: root.font-text;
-                        color: Theme.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    // pointer tracking: nearest point index is derived from
-                    // mouse-x in a binding, so no imperative state is needed.
-                    plot-ta := TouchArea {
-                        mouse-cursor: crosshair;
                     }
                 }
             }

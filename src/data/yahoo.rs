@@ -459,6 +459,8 @@ struct RawMeta {
     post_market_price: Option<f64>,
     #[serde(rename = "regularMarketTime")]
     regular_market_time: Option<i64>,
+    #[serde(rename = "instrumentType")]
+    instrument_type: Option<String>,
     #[serde(rename = "currentTradingPeriod")]
     current_trading_period: Option<RawTradingPeriods>,
 }
@@ -531,6 +533,9 @@ struct ChartView {
     exchange: String,
     /// Exchange UTC offset (meta.gmtoffset), seconds.
     gmtoffset_sec: i32,
+    /// true when meta.instrumentType == "INDEX" — indices have no extended
+    /// hours; skip post/pre extraction so rows never show an AH line.
+    is_index: bool,
     regular_price: Option<f64>,
     /// chartPreviousClose, falling back to previousClose.
     prev_close: Option<f64>,
@@ -708,6 +713,9 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         })
         .unwrap_or(0)
         .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let is_index = pick_str(tmeta.and_then(|m| m.instrument_type.as_ref()), "instrumentType")
+        .map(|t| t.eq_ignore_ascii_case("INDEX"))
+        .unwrap_or(false);
 
     // Session windows from meta.currentTradingPeriod.
     let typed_periods = tmeta.and_then(|m| m.current_trading_period.as_ref());
@@ -768,6 +776,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         currency,
         exchange,
         gmtoffset_sec,
+        is_index,
         regular_price,
         prev_close,
         pre_market_price,
@@ -829,12 +838,18 @@ fn build_snapshot(
     let pre_price = last_close_in(&view.candles, view.windows.pre)
         .or(view.pre_market_price)
         .filter(|p| p.is_finite() && *p > 0.0);
-    let (extended_price, extended_prev_close) = match session {
-        MarketSession::PostMarket | MarketSession::Closed => {
-            (post_price, post_price.map(|_| regular_price))
+    let (extended_price, extended_prev_close) = if view.is_index {
+        // Indices have no extended-hours trading; any post-window candles
+        // just repeat the official close.
+        (None, None)
+    } else {
+        match session {
+            MarketSession::PostMarket | MarketSession::Closed => {
+                (post_price, post_price.map(|_| regular_price))
+            }
+            MarketSession::PreMarket => (pre_price, pre_price.map(|_| regular_prev_close)),
+            MarketSession::Regular => (None, None),
         }
-        MarketSession::PreMarket => (pre_price, pre_price.map(|_| regular_prev_close)),
-        MarketSession::Regular => (None, None),
     };
 
     let spark: Vec<Candle> = match view.windows.regular {
