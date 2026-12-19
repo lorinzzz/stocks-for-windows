@@ -1,5 +1,6 @@
 //! Optional detail-pane statistics from Yahoo's v7 quote endpoint.
 
+use chrono::NaiveDate;
 use reqwest::blocking::Client;
 use reqwest::header::{COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
@@ -195,6 +196,29 @@ fn parse_quote(result: &Value) -> Option<QuoteStats> {
     })
 }
 
+/// How close an earnings date must be before it is shown above the chart.
+/// Apple's guide only says the date appears "shortly before" the report;
+/// two weeks is a bounded approximation (it never shows months in advance).
+pub const EARNINGS_LOOKAHEAD_DAYS: i64 = 14;
+
+/// Build the banner text only when the earnings date is coming up:
+/// today through [`EARNINGS_LOOKAHEAD_DAYS`] from `today`. Past dates and
+/// dates further out return `None`, so the banner stays hidden.
+pub fn upcoming_earnings_banner(date: Option<&str>, today: NaiveDate) -> Option<String> {
+    let text = date?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let reported = NaiveDate::parse_from_str(text, "%b %d, %Y")
+        .or_else(|_| NaiveDate::parse_from_str(text, "%B %d, %Y"))
+        .or_else(|_| NaiveDate::parse_from_str(text, "%Y-%m-%d"))
+        .ok()?;
+    let days_away = reported.signed_duration_since(today).num_days();
+    (0..=EARNINGS_LOOKAHEAD_DAYS)
+        .contains(&days_away)
+        .then(|| format!("Earnings Report {text}"))
+}
+
 /// Next earnings date as display text.
 ///
 /// Priority: `earningsDate.fmt` (Yahoo's preformatted string), then
@@ -332,6 +356,36 @@ mod tests {
         assert_eq!(partial.volume, None);
         assert_eq!(partial.market_cap, None);
         assert_eq!(partial.beta, None);
+    }
+
+    #[test]
+    fn earnings_banner_only_when_coming_up() {
+        use super::{upcoming_earnings_banner, EARNINGS_LOOKAHEAD_DAYS};
+        let today = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+
+        // 40 days out (AAPL's "Jan 28, 2027" seen in December) stays hidden.
+        assert_eq!(upcoming_earnings_banner(Some("Jan 28, 2027"), today), None);
+        // Exactly at the window edge is still "coming up".
+        let edge = today + chrono::Duration::days(EARNINGS_LOOKAHEAD_DAYS);
+        assert!(upcoming_earnings_banner(Some("Jan 2, 2027"), today).is_some());
+        assert!(upcoming_earnings_banner(Some(&edge.format("%b %d, %Y").to_string()), today).is_some());
+        // One day past the window, and dates already past, are hidden.
+        let too_far = today + chrono::Duration::days(EARNINGS_LOOKAHEAD_DAYS + 1);
+        assert_eq!(
+            upcoming_earnings_banner(Some(&too_far.format("%b %d, %Y").to_string()), today),
+            None
+        );
+        assert_eq!(upcoming_earnings_banner(Some("Dec 18, 2026"), today), None);
+        // Same-day report and ISO-formatted dates are accepted.
+        assert_eq!(
+            upcoming_earnings_banner(Some("Dec 19, 2026"), today).as_deref(),
+            Some("Earnings Report Dec 19, 2026")
+        );
+        assert!(upcoming_earnings_banner(Some("2026-12-25"), today).is_some());
+        // Missing / blank / unparseable text is hidden.
+        assert_eq!(upcoming_earnings_banner(None, today), None);
+        assert_eq!(upcoming_earnings_banner(Some("  "), today), None);
+        assert_eq!(upcoming_earnings_banner(Some("not a date"), today), None);
     }
 
     #[test]

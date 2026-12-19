@@ -425,19 +425,15 @@ fn apply_cached_stats(
         let map = stats.lock().unwrap();
         let earnings = map
             .get(symbol)
-            .and_then(|q| q.earnings_date.clone())
-            .unwrap_or_default();
+            .and_then(|q| q.earnings_date.as_deref())
+            .map(str::to_owned);
         (stats_model(map.get(symbol)), earnings)
     };
     app.set_detail_stats(model);
-    app.set_detail_earnings(
-        if earnings.is_empty() {
-            String::new()
-        } else {
-            format!("Earnings Report {earnings}")
-        }
-        .into(),
-    );
+    let today = chrono::Utc::now().date_naive();
+    let banner = crate::data::quote::upcoming_earnings_banner(earnings.as_deref(), today)
+        .unwrap_or_default();
+    app.set_detail_earnings(banner.into());
 }
 
 // ---------------------------------------------------------------------------
