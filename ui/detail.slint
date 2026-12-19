@@ -352,11 +352,7 @@ export component DetailPane inherits Rectangle {
                         font-weight: root.range-index == i ? 700 : 400;
                         color: Theme.text-primary;
                         vertical-alignment: center;
-                        // Anchor the outer labels so the row reads edge-to-edge
-                        // inside the padded content width instead of leaving
-                        // half a pill of dead space after ALL.
-                        horizontal-alignment: i == 0 ? left
-                            : i == root.range-labels.length - 1 ? right : center;
+                        horizontal-alignment: center;
                     }
                     range-ta := TouchArea {
                         mouse-cursor: pointer;

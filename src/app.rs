@@ -785,10 +785,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_change_mode_clicked(move || {
             let app = weak.unwrap();
-            let mut mode = change_mode.lock().unwrap();
-            *mode = mode.next();
-            let mode = *mode;
-            drop(mode);
+            {
+                let mut mode = change_mode.lock().unwrap();
+                *mode = mode.next();
+            }
             rebuild(&app, &store, &snapshots, &change_mode);
         });
     }
@@ -960,7 +960,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             match req {
                 Request::Refresh(symbols) => {
                     let fetched = client.fetch_snapshots(&symbols);
-                    let (snaps, _failed) = fetched.unwrap_or_default();
+                    let (mut snaps, _failed) = fetched.unwrap_or_default();
                     let any_regular = snaps
                         .iter()
                         .any(|s| s.session == MarketSession::Regular);
@@ -996,6 +996,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         let mut map = quote_stats_w.lock().unwrap();
                         for s in stats {
                             map.insert(s.symbol.clone(), s);
+                        }
+                    }
+                    {
+                        let stats = quote_stats_w.lock().unwrap();
+                        for snap in &mut snaps {
+                            snap.market_cap = stats.get(&snap.symbol).and_then(|q| q.market_cap);
                         }
                     }
                     let _ = invoke_from_event_loop(move || {
