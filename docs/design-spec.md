@@ -201,7 +201,8 @@ closed-market primary-% rule.
 > menu, live per-symbol news (Yahoo RSS), the share/copy-link button, and a
 > distributable package with an app icon are IMPLEMENTED (commit 065ca6b).
 > Still open: Save-to-News/story share, File-menu tab commands, and Favorite
-> Watchlists.
+> Watchlists. Chart Y bounds now include 8% headroom above/below the observed
+> range (`Y_AXIS_PADDING`), shared by the path and the axis labels.
 
 - **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
   in the layout but render nothing; a later work package owns it.
