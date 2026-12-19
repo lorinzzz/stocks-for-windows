@@ -194,6 +194,58 @@ export component WatchlistMenu inherits Rectangle {
     }
 }
 
+// Compact watchlist-row context menu, anchored at the pointer.
+//
+// `x`/`y` are the root's BUILTIN geometry properties: Slint reserves them on
+// every element, so a component cannot re-declare them. The contract is still
+// exactly "set x/y to the pointer position, window-relative": the root fills
+// the window, the panel anchors at that offset, and the dismissing backdrop
+// compensates back to the window origin.
+export component RowContextMenu inherits Rectangle {
+    in property <bool> open;
+    in property <string> symbol;
+    callback add-to-watchlist(string);
+    callback remove-from-watchlist(string);
+    callback dismissed();
+
+    visible: root.open;
+
+    // Full-window backdrop: root fills its parent (the window content), so
+    // 100% here is the whole window and -root.x/-root.y undoes the anchor
+    // offset. Clicking anywhere outside the panel dismisses.
+    backdrop := TouchArea {
+        x: -root.x;
+        y: -root.y;
+        width: 100%;
+        height: 100%;
+        clicked => { root.dismissed(); }
+    }
+
+    panel := Surface {
+        width: 190px;
+        height: menu.preferred-height;
+        // Anchor at the pointer, clamped inside the window. The clamp is in
+        // window coordinates; subtracting root.x/root.y maps it back into the
+        // root's (offset) coordinate space.
+        x: root.x.clamp(8px, max(8px, root.width - self.width - 8px)) - root.x;
+        y: root.y.clamp(8px, max(8px, root.height - self.height - 8px)) - root.y;
+        background: Theme.elevated-card;
+        border-color: Theme.separator;
+        border-radius: 8px;
+        menu := VerticalLayout {
+            padding: 5px;
+            MenuRow {
+                label: "Add to Watchlist…";
+                clicked => { root.add-to-watchlist(root.symbol); }
+            }
+            MenuRow {
+                label: "Remove from Watchlist";
+                clicked => { root.remove-from-watchlist(root.symbol); }
+            }
+        }
+    }
+}
+
 component NameInput inherits TextInput {
     font-family: Theme.font-text;
     font-size: 13px;

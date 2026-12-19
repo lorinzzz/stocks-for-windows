@@ -1,4 +1,6 @@
 import { Theme } from "theme.slint";
+import { EarningsBanner } from "earnings-banner.slint";
+import { CustomRangeOverlay } from "custom-range-overlay.slint";
 import { PointData, StatItem } from "common.slint";
 
 // Purely visual header affordances (share / more). The real actions are v2.
@@ -161,6 +163,11 @@ export component DetailPane inherits Rectangle {
     in property <bool> gain;
     in property <string> secondary;
     in property <bool> secondary-gain;
+    // Earnings banner above the chart (empty string hides it).
+    in property <string> earnings-text;
+    // Custom-range drag: bridge supplies the formatted readout text.
+    in property <string> custom-range-text;
+    callback custom-range-dragged(int, int);
     in property <[string]> axis-labels;
     in property <int> range-index;
     in property <[PointData]> series;
@@ -185,6 +192,17 @@ export component DetailPane inherits Rectangle {
     private property <length> gutter: 74px;
     private property <int> x-count: min(5, root.axis-x-labels.length);
     private property <int> y-count: min(5, root.axis-labels.length);
+
+    // Custom-range drag state, kept in the UI; the bridge formats the readout.
+    private property <bool> dragging: false;
+    private property <int> drag-start-index: -1;
+    private property <int> drag-end-index: -1;
+    private property <int> range-start-index: -1;
+    private property <int> range-end-index: -1;
+    private property <bool> show-custom-range: false;
+    pure function index-x(i: int) -> length {
+        return 1px + (plot.width - 2px) * max(0, i) / max(1, root.series.length - 1);
+    }
 
     // The bridge emits evenly spaced ticks, with the price ticks ordered low to high.
     pure function tick-x(i: int) -> length {
@@ -330,6 +348,15 @@ export component DetailPane inherits Rectangle {
         }
         Rectangle { height: 1px; background: Theme.separator; }
 
+        // Earnings-date notification, directly above the chart/ranges.
+        if !root.earnings-text.is-empty : VerticalLayout {
+            height: 40px;
+            padding-left: root.inset;
+            padding-right: root.inset;
+            padding-top: 6px;
+            EarningsBanner { text: root.earnings-text; }
+        }
+
         // Share the same strip so the plot never moves when hover begins.
         Rectangle {
             height: 52px;
@@ -356,7 +383,10 @@ export component DetailPane inherits Rectangle {
                     }
                     range-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.range-selected(i); }
+                        clicked => {
+                            root.show-custom-range = false;
+                            root.range-selected(i);
+                        }
                     }
                 }
             }
@@ -459,7 +489,39 @@ export component DetailPane inherits Rectangle {
                     border-width: 1px;
                     border-color: Theme.window-bg;
                 }
-                plot-ta := TouchArea { mouse-cursor: crosshair; }
+                // Custom-range selection: drag across the plot. The overlay is
+                // input-transparent, so this TouchArea keeps every pointer event.
+                if root.show-custom-range && root.series.length > 0 : CustomRangeOverlay {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    active: root.show-custom-range;
+                    start-x: root.index-x(root.range-start-index);
+                    end-x: root.index-x(root.range-end-index);
+                    range-text: root.custom-range-text;
+                }
+
+                plot-ta := TouchArea {
+                    mouse-cursor: crosshair;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.drag-start-index = root.hover-index;
+                            root.drag-end-index = root.hover-index;
+                            root.dragging = true;
+                        } else if (ev.kind == PointerEventKind.move && root.dragging) {
+                            root.drag-end-index = root.hover-index;
+                        } else if (ev.kind == PointerEventKind.up && root.dragging) {
+                            root.dragging = false;
+                            root.range-start-index = min(root.drag-start-index, root.drag-end-index);
+                            root.range-end-index = max(root.drag-start-index, root.drag-end-index);
+                            root.show-custom-range = root.range-end-index > root.range-start-index;
+                            if (root.show-custom-range) {
+                                root.custom-range-dragged(root.range-start-index, root.range-end-index);
+                            }
+                        }
+                    }
+                }
             }
 
             for i in root.y-count : Text {

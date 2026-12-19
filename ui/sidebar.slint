@@ -22,12 +22,43 @@ component CloseButton inherits TouchArea {
     }
 }
 
+// Hover-revealed row menu (⋯) disc. Nested TouchArea like CloseButton: the
+// topmost TouchArea takes the mouse grab, so this click never reaches the
+// row-touch and can't also fire select().
+component MoreButton inherits TouchArea {
+    width: 18px;
+    height: 18px;
+    mouse-cursor: pointer;
+    accessible-role: button;
+    accessible-label: "Row actions";
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 9px;
+        background: Theme.elevated-card;
+        border-width: 1px;
+        border-color: Theme.separator;
+        HorizontalLayout {
+            alignment: center;
+            cross-axis-alignment: center;
+            spacing: 3px;
+            for i in 3 : Rectangle {
+                width: 2px;
+                height: 2px;
+                border-radius: 1px;
+                background: root.has-hover ? Theme.text-primary : Theme.text-secondary;
+            }
+        }
+    }
+}
+
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
     in property <bool> is-selected;
     callback select();
     callback remove();
     callback change-mode();
+    callback context-menu();
 
     height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
@@ -131,6 +162,13 @@ component WatchRow inherits Rectangle {
     row-touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.select(); }
+        // Right-click opens the compact row context menu (Slint 1.19
+        // TouchArea.pointer-event; clicked above stays left-button only).
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu();
+            }
+        }
 
         badge := Rectangle {
             x: root.right-edge - self.width;
@@ -157,6 +195,11 @@ component WatchRow inherits Rectangle {
                 clicked => { root.change-mode(); }
             }
         }
+        if row-touch.has-hover : MoreButton {
+            x: root.right-edge - 18px;
+            accessible-label: "Actions for " + root.row-data.symbol;
+            clicked => { root.context-menu(); }
+        }
         if row-touch.has-hover : CloseButton {
             x: root.right-edge + 1px;
             accessible-label: "Remove " + root.row-data.symbol;
@@ -180,6 +223,8 @@ export component Sidebar inherits Rectangle {
     callback search-add-requested(string);
     callback change-mode-clicked();
     callback watchlist-menu-clicked();
+    // Right-click or the hover ⋯ on a watchlist row (row index).
+    callback row-context-menu(int);
     // WP7 tab shortcuts (routed from the global key capture below)
     callback new-tab-requested();
     callback close-tab-requested();
@@ -461,6 +506,7 @@ export component Sidebar inherits Rectangle {
                         }
                         remove => { root.remove-requested(i); }
                         change-mode => { root.change-mode-clicked(); }
+                        context-menu => { root.row-context-menu(i); }
                     }
                 }
                 if !root.search-open && root.rows.length == 0 : Text {

@@ -265,6 +265,54 @@ pub fn row_display(q: &QuoteSnapshot, mode: ChangeMode) -> RowDisplay {
     }
 }
 
+/// What the custom-range drag readout renders: both endpoint prices, the
+/// signed percentage move between them, and the gain flag used for coloring.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CustomRangeDisplay {
+    /// Formatted price at the drag origin, or "—" when unavailable.
+    pub start_price: String,
+    /// Formatted price at the drag end, or "—" when unavailable.
+    pub end_price: String,
+    /// Signed percent move start → end (e.g. "+2.75%"), or "—".
+    pub change: String,
+    /// True only when the percent move is finite and strictly positive.
+    pub gain: bool,
+}
+
+/// Build the custom-range readout for a drag between two chart points.
+///
+/// Prices go through [`format_price`]. `change` is
+/// `format_change_pct((end / start - 1) * 100)` — the ratio is converted to
+/// percent units because `format_change_pct` formats percent units (the same
+/// unit as `QuoteSnapshot::regular_change_pct`). The percent move is
+/// undefined (change "—", gain false) when either endpoint is missing or
+/// non-finite, or when `start <= 0` (zero division; a negative start would
+/// flip the sign of the move), mirroring the percentage guard used by
+/// `row_display`.
+pub fn custom_range_display(
+    start_price: Option<f64>,
+    end_price: Option<f64>,
+) -> CustomRangeDisplay {
+    let start_text = start_price.map(format_price).unwrap_or_else(|| DASH.to_string());
+    let end_text = end_price.map(format_price).unwrap_or_else(|| DASH.to_string());
+
+    let pct = match (start_price, end_price) {
+        (Some(start), Some(end)) if start.is_finite() && end.is_finite() && start > 0.0 => {
+            let pct = (end / start - 1.0) * 100.0;
+            // Overflow to ±inf (e.g. 1e-300 -> 1e300) is not a usable move.
+            pct.is_finite().then_some(pct)
+        }
+        _ => None,
+    };
+
+    CustomRangeDisplay {
+        start_price: start_text,
+        end_price: end_text,
+        change: pct.map(format_change_pct).unwrap_or_else(|| DASH.to_string()),
+        gain: pct.map(|p| p > 0.0).unwrap_or(false),
+    }
+}
+
 /// Two-decimal fixed string with thousands separators for a non-negative value.
 fn format_fixed_abs(v: f64) -> String {
     let s = format!("{:.2}", v);
@@ -889,5 +937,94 @@ mod tests {
         assert_eq!(ChangeMode::PriceChange.next(), ChangeMode::PercentageChange);
         assert_eq!(ChangeMode::PercentageChange.next(), ChangeMode::MarketCap);
         assert_eq!(ChangeMode::MarketCap.next(), ChangeMode::PriceChange);
+    }
+
+    // ---- 8. custom range readout ------------------------------------------
+
+    #[test]
+    fn custom_range_display_gain() {
+        let d = custom_range_display(Some(141.22), Some(145.10));
+        assert_eq!(d.start_price, "141.22");
+        assert_eq!(d.end_price, "145.10");
+        assert_eq!(d.change, "+2.75%"); // 145.10 / 141.22 - 1 = +2.7475%
+        assert!(d.gain);
+    }
+
+    #[test]
+    fn custom_range_display_loss() {
+        let d = custom_range_display(Some(145.10), Some(141.22));
+        assert_eq!(d.start_price, "145.10");
+        assert_eq!(d.end_price, "141.22");
+        assert_eq!(d.change, "-2.67%"); // 141.22 / 145.10 - 1 = -2.6736%
+        assert!(!d.gain);
+    }
+
+    #[test]
+    fn custom_range_display_flat() {
+        let d = custom_range_display(Some(100.0), Some(100.0));
+        assert_eq!(d.change, "+0.00%");
+        assert!(!d.gain, "flat is not a gain");
+    }
+
+    #[test]
+    fn custom_range_display_missing_endpoints() {
+        // Missing start: price dash, no percent (cannot divide by nothing).
+        let no_start = custom_range_display(None, Some(145.10));
+        assert_eq!(no_start.start_price, "—");
+        assert_eq!(no_start.end_price, "145.10");
+        assert_eq!(no_start.change, "—");
+        assert!(!no_start.gain);
+
+        // Missing end: same treatment for the end price.
+        let no_end = custom_range_display(Some(141.22), None);
+        assert_eq!(no_end.start_price, "141.22");
+        assert_eq!(no_end.end_price, "—");
+        assert_eq!(no_end.change, "—");
+        assert!(!no_end.gain);
+
+        // Both missing.
+        let none = custom_range_display(None, None);
+        assert_eq!(none.start_price, "—");
+        assert_eq!(none.end_price, "—");
+        assert_eq!(none.change, "—");
+        assert!(!none.gain);
+    }
+
+    #[test]
+    fn custom_range_display_zero_or_negative_start_guards_percent() {
+        // Zero start: division undefined, prices still render.
+        let zero = custom_range_display(Some(0.0), Some(145.10));
+        assert_eq!(zero.start_price, "0.00");
+        assert_eq!(zero.end_price, "145.10");
+        assert_eq!(zero.change, "—");
+        assert!(!zero.gain);
+
+        // Negative start: the ratio would flip the sign of the move.
+        let negative = custom_range_display(Some(-10.0), Some(5.0));
+        assert_eq!(negative.start_price, "-10.00");
+        assert_eq!(negative.change, "—");
+        assert!(!negative.gain);
+    }
+
+    #[test]
+    fn custom_range_display_non_finite_endpoints() {
+        let nan_start = custom_range_display(Some(f64::NAN), Some(145.0));
+        assert_eq!(nan_start.start_price, "—");
+        assert_eq!(nan_start.change, "—");
+        assert!(!nan_start.gain);
+
+        let inf_end = custom_range_display(Some(100.0), Some(f64::INFINITY));
+        assert_eq!(inf_end.end_price, "—");
+        assert_eq!(inf_end.change, "—");
+        assert!(!inf_end.gain);
+    }
+
+    #[test]
+    fn custom_range_display_formats_large_prices_with_separators() {
+        let d = custom_range_display(Some(1234.56), Some(1300.0));
+        assert_eq!(d.start_price, "1,234.56");
+        assert_eq!(d.end_price, "1,300.00");
+        assert_eq!(d.change, "+5.30%"); // 1300 / 1234.56 - 1 = +5.2997%
+        assert!(d.gain);
     }
 }

@@ -16,7 +16,8 @@ const QUOTE_FIELDS: &str = concat!(
     "open,regularMarketOpen,regularMarketDayHigh,regularMarketDayLow,regularMarketVolume,",
     "trailingPE,marketCap,averageDailyVolume3Month,fiftyTwoWeekHigh,fiftyTwoWeekLow,",
     "trailingAnnualDividendYield,beta,trailingEps,epsTrailingTwelveMonths,",
-    "regularMarketPrice,regularMarketChange,currency"
+    "regularMarketPrice,regularMarketChange,currency,",
+    "earningsDate,earningsTimestamp,earningsTimestampStart,earningsTimestampEnd"
 );
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +41,10 @@ pub struct QuoteStats {
     pub price: Option<f64>,
     pub change_abs: Option<f64>,
     pub currency: Option<String>,
+    /// Next earnings report date, already human-readable ("Oct 30, 2026").
+    /// Prefers Yahoo's formatted `earningsDate`, else converts the first
+    /// available earnings epoch timestamp (seconds, UTC) to a date.
+    pub earnings_date: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -186,7 +191,87 @@ fn parse_quote(result: &Value) -> Option<QuoteStats> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        earnings_date: earnings_date(result),
     })
+}
+
+/// Next earnings date as display text.
+///
+/// Priority: `earningsDate.fmt` (Yahoo's preformatted string), then
+/// `earningsDate.raw` when it is itself a string, then the first available
+/// epoch-seconds timestamp among `earningsTimestampStart`,
+/// `earningsTimestamp`, `earningsTimestampEnd`.
+fn earnings_date(result: &Value) -> Option<String> {
+    if let Some(entry) = result.get("earningsDate").and_then(first_entry) {
+        if let Some(text) = entry
+            .get("fmt")
+            .unwrap_or(entry)
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+        if let Some(text) = entry
+            .get("raw")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+    }
+    ["earningsTimestampStart", "earningsTimestamp", "earningsTimestampEnd"]
+        .iter()
+        .find_map(|key| {
+            let value = result.get(*key)?;
+            let value = value.get("raw").unwrap_or(value);
+            let seconds = value
+                .as_i64()
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .map(|number| number as i64)
+                })
+                .or_else(|| value.as_str()?.trim().parse::<i64>().ok())?;
+            civil_date_from_epoch_seconds(seconds)
+        })
+}
+
+/// Yahoo sometimes wraps `earningsDate` in a single-element array.
+fn first_entry(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Array(items) => items.first(),
+        other => Some(other),
+    }
+}
+
+/// Convert Unix epoch seconds (UTC) to "Mon DD, YYYY".
+///
+/// Self-contained civil-from-days conversion (Howard Hinnant's algorithm),
+/// so no date crate is needed here. Negative or non-representable timestamps
+/// yield `None`.
+fn civil_date_from_epoch_seconds(seconds: i64) -> Option<String> {
+    if seconds < 0 {
+        return None;
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = seconds.div_euclid(86_400);
+    // civil_from_days: shift the epoch to 0000-03-01 so leap days land at the end.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // day of era [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of year [0, 365]
+    let mp = (5 * doy + 2) / 153; // month index, March-based [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    let month = usize::try_from(month - 1).ok()?;
+    Some(format!("{} {day:02}, {year}", MONTHS[month]))
 }
 
 #[cfg(test)]
@@ -247,6 +332,90 @@ mod tests {
         assert_eq!(partial.volume, None);
         assert_eq!(partial.market_cap, None);
         assert_eq!(partial.beta, None);
+    }
+
+    #[test]
+    fn earnings_date_prefers_formatted_field() {
+        // 2026-10-30 00:00 UTC
+        let payload = json!({"quoteResponse": {"result": [{
+            "symbol": "AAPL",
+            "earningsDate": {"raw": 1_793_318_400i64, "fmt": " Oct 30, 2026 "},
+            "earningsTimestampStart": 1_793_318_400i64
+        }], "error": null}});
+        let stats = parse_quote_stats(&payload).unwrap();
+        assert_eq!(stats[0].earnings_date.as_deref(), Some("Oct 30, 2026"));
+
+        // Yahoo sometimes wraps the date in a single-element array; the raw
+        // string is used when fmt is absent.
+        let wrapped = json!({"symbol": "AAPL",
+            "earningsDate": [{"raw": "2026-10-30", "fmt": null}]});
+        assert_eq!(
+            parse_quote(&wrapped).unwrap().earnings_date.as_deref(),
+            Some("2026-10-30")
+        );
+    }
+
+    #[test]
+    fn earnings_date_falls_back_to_epoch_timestamps() {
+        // 2026-10-30 00:00 UTC, numeric start wins over the other stamps.
+        let start = json!({"symbol": "MSFT",
+            "earningsTimestampStart": 1_793_318_400i64,
+            "earningsTimestamp": 1_735_689_600i64});
+        assert_eq!(
+            parse_quote(&start).unwrap().earnings_date.as_deref(),
+            Some("Oct 30, 2026")
+        );
+
+        // 2025-01-01 00:00 UTC: falls back to earningsTimestamp.
+        let timestamp = json!({"symbol": "MSFT", "earningsTimestamp": 1_735_689_600i64});
+        assert_eq!(
+            parse_quote(&timestamp).unwrap().earnings_date.as_deref(),
+            Some("Jan 01, 2025")
+        );
+
+        // 2000-03-01 00:00 UTC: falls back to earningsTimestampEnd, as a string.
+        let end = json!({"symbol": "MSFT", "earningsTimestampEnd": "951868800"});
+        assert_eq!(
+            parse_quote(&end).unwrap().earnings_date.as_deref(),
+            Some("Mar 01, 2000")
+        );
+
+        // Leap day is handled by the civil-from-days conversion.
+        assert_eq!(
+            civil_date_from_epoch_seconds(1_709_251_199),
+            Some("Feb 29, 2024".to_owned())
+        );
+        assert_eq!(
+            civil_date_from_epoch_seconds(0),
+            Some("Jan 01, 1970".to_owned())
+        );
+    }
+
+    #[test]
+    fn earnings_date_missing_is_none() {
+        let quote = parse_quote(&json!({"symbol": "NVDA"})).unwrap();
+        assert_eq!(quote.earnings_date, None);
+
+        let empty = json!({"symbol": "NVDA", "earningsDate": {}, "earningsTimestampStart": null});
+        assert_eq!(parse_quote(&empty).unwrap().earnings_date, None);
+
+        let blank = json!({"symbol": "NVDA", "earningsDate": {"fmt": "  "}});
+        assert_eq!(parse_quote(&blank).unwrap().earnings_date, None);
+    }
+
+    #[test]
+    fn earnings_date_rejects_invalid_timestamps() {
+        let negative = json!({"symbol": "TSLA", "earningsTimestampStart": -1});
+        assert_eq!(parse_quote(&negative).unwrap().earnings_date, None);
+
+        let garbage = json!({"symbol": "TSLA",
+            "earningsTimestampStart": "not-a-date",
+            "earningsTimestamp": "NaN",
+            "earningsTimestampEnd": {}});
+        assert_eq!(parse_quote(&garbage).unwrap().earnings_date, None);
+
+        let boolean = json!({"symbol": "TSLA", "earningsTimestampStart": true});
+        assert_eq!(parse_quote(&boolean).unwrap().earnings_date, None);
     }
 
     #[test]

@@ -421,11 +421,23 @@ fn apply_cached_stats(
     symbol: &str,
     stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
 ) {
-    let model = {
+    let (model, earnings) = {
         let map = stats.lock().unwrap();
-        stats_model(map.get(symbol))
+        let earnings = map
+            .get(symbol)
+            .and_then(|q| q.earnings_date.clone())
+            .unwrap_or_default();
+        (stats_model(map.get(symbol)), earnings)
     };
     app.set_detail_stats(model);
+    app.set_detail_earnings(
+        if earnings.is_empty() {
+            String::new()
+        } else {
+            format!("Earnings Report {earnings}")
+        }
+        .into(),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +617,23 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
 
     {
+        let weak = app.as_weak();
+        app.on_custom_range_dragged(move |start, end| {
+            let app = weak.unwrap();
+            let series = app.get_detail_series();
+            let price_at = |i: i32| -> Option<f64> {
+                (i >= 0).then(|| series.row_data(i as usize).map(|p| p.price as f64)).flatten()
+            };
+            let display = session::custom_range_display(price_at(start), price_at(end));
+            let text = format!(
+                "{}  →  {}   {}",
+                display.start_price, display.end_price, display.change
+            );
+            app.set_detail_custom_range_text(text.into());
+        });
+    }
+
+    {
         let tx = tx.clone();
         app.on_search_query_changed(move |q| {
             tx.send(Request::Search(q.to_string())).ok();
@@ -623,6 +652,48 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 let mut st = store.lock().unwrap();
                 let idx = st.current_index();
                 st.add_symbol(idx, &sym);
+                let _ = st.save();
+                st.current().symbols.clone()
+            };
+            tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
+    {
+        let store = store.clone();
+        let weak = app.as_weak();
+        app.on_add_symbol_requested(move |symbol| {
+            let app = weak.unwrap();
+            let sym = symbol.trim().to_string();
+            if sym.is_empty() {
+                return;
+            }
+            app.set_add_symbol_target(sym.into());
+            // Full list space (index 0 = My Symbols), matching membership-toggled.
+            let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from({
+                let st = store.lock().unwrap();
+                st.lists()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| ListCheck {
+                        name: l.name.clone().into(),
+                        checked: i == st.current_index(),
+                    })
+                    .collect::<Vec<_>>()
+            }));
+            app.set_add_symbol_checks(checks);
+            app.set_add_symbol_open(true);
+        });
+    }
+
+    {
+        let store = store.clone();
+        let tx = tx.clone();
+        app.on_remove_symbol_requested(move |symbol| {
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                let list = st.current_index();
+                st.remove_symbol(list, &symbol);
                 let _ = st.save();
                 st.current().symbols.clone()
             };

@@ -14,7 +14,7 @@ import { Sidebar } from "sidebar.slint";
 import { DetailPane } from "detail.slint";
 import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData } from "common.slint";
-import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog } from "menus.slint";
+import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu } from "menus.slint";
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -33,6 +33,8 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-gain: true;
     in-out property <string> detail-secondary;
     in-out property <bool> detail-secondary-gain: true;   // colors detail-secondary per spec §6
+    in-out property <string> detail-earnings;              // "Earnings Report <date>" (empty hides banner)
+    in-out property <string> detail-custom-range-text;     // custom-range drag readout
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <[RowData]> rows;
@@ -59,6 +61,10 @@ export component MainWindow inherits Window {
     in-out property <bool> add-symbol-open: false;
     in-out property <string> add-symbol-target;
     in-out property <[ListCheck]> add-symbol-checks;
+    // Row context menu (hover ⋯ / right-click on a watchlist row).
+    in-out property <bool> row-menu-open: false;
+    in-out property <string> row-menu-symbol;
+    in-out property <int> row-menu-index: -1;
     // WP7: ticker-symbol tabs (per-tab selected symbol; the strip renders
     // above the sidebar/detail split).
     in-out property <[TabData]> tabs;
@@ -68,6 +74,7 @@ export component MainWindow inherits Window {
     callback row-selected(int);
     callback remove-requested(int);
     callback range-selected(int);
+    callback custom-range-dragged(int, int);   // series indices from a chart drag
     callback search-query-changed(string);
     callback search-add-requested(string);
     callback search-close();
@@ -80,6 +87,8 @@ export component MainWindow inherits Window {
     callback list-deleted(int);
     callback list-moved(int, int);           // reorder in Manage dialog
     callback membership-toggled(int, string, bool); // (list idx, symbol, on)
+    callback add-symbol-requested(string);          // row menu -> membership dialog
+    callback remove-symbol-requested(string);       // row menu -> remove from current list
     // WP7 tab callbacks
     callback tab-selected(int);
     callback tab-closed(int);
@@ -110,6 +119,11 @@ export component MainWindow inherits Window {
             search-add-requested(sym) => { root.search-add-requested(sym); }
             change-mode-clicked => { root.change-mode-clicked(); }
             watchlist-menu-clicked => { root.watchlist-menu-clicked(); }
+            row-context-menu(i) => {
+                root.row-menu-index = i;
+                root.row-menu-symbol = i >= 0 && i < root.rows.length ? root.rows[i].symbol : "";
+                root.row-menu-open = !root.row-menu-symbol.is-empty;
+            }
             new-tab-requested => { root.new-tab-opened(); }
             close-tab-requested => { root.tab-closed(root.active-tab); }
         }
@@ -123,6 +137,9 @@ export component MainWindow inherits Window {
             gain: root.detail-gain;
             secondary: root.detail-secondary;
             secondary-gain: root.detail-secondary-gain;
+            earnings-text: root.detail-earnings;
+            custom-range-text: root.detail-custom-range-text;
+            custom-range-dragged(a, b) => { root.custom-range-dragged(a, b); }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;
@@ -166,6 +183,22 @@ export component MainWindow inherits Window {
         membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
         new-list-clicked => { root.new-list-open = true; }
         close => { root.add-symbol-open = false; }
+    }
+
+    if root.row-menu-open : RowContextMenu {
+        x: 232px;
+        y: (150px + root.row-menu-index * 90px)
+            .clamp(40px, max(40px, root.height - 110px));
+        symbol: root.row-menu-symbol;
+        dismissed => { root.row-menu-open = false; }
+        add-to-watchlist(sym) => {
+            root.row-menu-open = false;
+            root.add-symbol-requested(sym);
+        }
+        remove-from-watchlist(sym) => {
+            root.row-menu-open = false;
+            root.remove-symbol-requested(sym);
+        }
     }
 
     // Instantiated AFTER AddSymbolDialog so "New Watchlist" opened from it

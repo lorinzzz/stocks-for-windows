@@ -1,0 +1,75 @@
+// Custom-range drag overlay for the detail chart (v2 feature).
+//
+// Purely visual and input-transparent: there is deliberately NO TouchArea in
+// this component, so the chart's existing TouchArea keeps receiving the drag.
+// The orchestrator places this element over the chart plot and drives the
+// properties while the pointer is dragged; start-x/end-x are expressed in this
+// overlay's own width, i.e. the same coordinate space as the plot TouchArea's
+// mouse-x.
+import { Theme } from "theme.slint";
+
+export component CustomRangeOverlay inherits Rectangle {
+    in property <bool> active;
+    in property <length> start-x;     // relative to the overlay's own width
+    in property <length> end-x;
+    in property <string> range-text;  // e.g. "$141.22  →  $145.10   +2.75%"
+
+    visible: root.active;
+    background: transparent;
+
+    // Normalized span so a drag in either direction renders identically.
+    private property <length> left-x: min(root.start-x, root.end-x);
+    private property <length> right-x: max(root.start-x, root.end-x);
+    private property <length> span-width: root.right-x - root.left-x;
+
+    // Translucent accent wash over the selected span (18% alpha matches the
+    // SelectionFill convention in docs/design-spec.md §3).
+    Rectangle {
+        x: root.left-x;
+        width: root.span-width;
+        background: Theme.accent.with-alpha(0.18);
+    }
+
+    // 1px accent boundary lines at both ends of the span, full plot height.
+    Rectangle {
+        x: root.left-x;
+        width: 1px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: root.right-x - 1px;
+        width: 1px;
+        background: Theme.accent;
+    }
+
+    // Floating readout: ~24px tall, horizontally centered over the span and
+    // clamped inside the overlay width so it never runs off either edge.
+    // Placed at the overlay's top edge (y: 0); the orchestrator offsets the
+    // overlay if the chip should float above the plot instead.
+    readout := Rectangle {
+        height: 24px;
+        width: min(readout-row.preferred-width, root.width);
+        x: (root.left-x + root.span-width / 2 - self.width / 2)
+            .clamp(0px, root.width - self.width);
+        y: 0px;
+        border-radius: 6px;
+        background: Theme.elevated-card;
+        border-width: 1px;
+        border-color: Theme.separator;
+
+        readout-row := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: root.range-text;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+}
