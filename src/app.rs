@@ -1063,28 +1063,55 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     } else {
                         search::search_symbols(&search_client, &query).unwrap_or_default()
                     };
+                    // Batched crumb quote for the results: fills the price /
+                    // plain change / currency columns on search rows (audit
+                    // FW2 fix). Failure degrades to empty columns.
+                    let result_syms: Vec<String> =
+                        results.iter().map(|r| r.symbol.clone()).collect();
+                    let quote_map: HashMap<String, crate::data::quote::QuoteStats> =
+                        crate::data::quote::fetch_quote_stats(&search_client, &result_syms)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|s| (s.symbol.clone(), s))
+                            .collect();
                     let prepared: Vec<RowPrepared> = results
                         .iter()
-                        .map(|r| RowPrepared {
-                            symbol: r.symbol.clone(),
-                            name: r.name.clone(),
-                            price: String::new(),
-                            change: String::new(),
-                            secondary: String::new(),
-                            gain: false,
-                            secondary_gain: false,
-                            spark: Vec::new(),
-                            spark_commands: String::new(),
-                            exchange: r.exchange.clone(),
-                            currency: String::new(),
-                            // Membership checkmark state for the search rows.
-                            added: store_w
-                                .lock()
-                                .unwrap()
-                                .current()
-                                .symbols
-                                .iter()
-                                .any(|s| s.eq_ignore_ascii_case(&r.symbol)),
+                        .map(|r| {
+                            let qs = quote_map.get(&r.symbol);
+                            let price = qs
+                                .and_then(|q| q.price)
+                                .map(session::format_price)
+                                .unwrap_or_default();
+                            let change = qs
+                                .and_then(|q| q.change_abs)
+                                .map(|v| session::format_change_abs(v, ""))
+                                .unwrap_or_default();
+                            RowPrepared {
+                                symbol: r.symbol.clone(),
+                                name: r.name.clone(),
+                                price,
+                                change,
+                                gain: qs
+                                    .and_then(|q| q.change_abs)
+                                    .map(|v| v > 0.0)
+                                    .unwrap_or(false),
+                                secondary: String::new(),
+                                secondary_gain: false,
+                                spark: Vec::new(),
+                                spark_commands: String::new(),
+                                exchange: r.exchange.clone(),
+                                currency: qs
+                                    .and_then(|q| q.currency.clone())
+                                    .unwrap_or_default(),
+                                // Membership checkmark state for the search rows.
+                                added: store_w
+                                    .lock()
+                                    .unwrap()
+                                    .current()
+                                    .symbols
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(&r.symbol)),
+                            }
                         })
                         .collect();
                     let weak = weak.clone();

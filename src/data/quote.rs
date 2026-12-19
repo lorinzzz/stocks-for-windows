@@ -11,10 +11,12 @@ const COOKIE_URL: &str = "https://fc.yahoo.com";
 const CRUMB_URL: &str = "https://query1.finance.yahoo.com/v1/test/getcrumb";
 const QUOTE_URL: &str = "https://query1.finance.yahoo.com/v7/finance/quote";
 // Beta is omitted from the default field set. Request both names for Open and EPS.
+// Price/Change/Currency power the search-result rows (audit FW2 fix).
 const QUOTE_FIELDS: &str = concat!(
     "open,regularMarketOpen,regularMarketDayHigh,regularMarketDayLow,regularMarketVolume,",
     "trailingPE,marketCap,averageDailyVolume3Month,fiftyTwoWeekHigh,fiftyTwoWeekLow,",
-    "trailingAnnualDividendYield,beta,trailingEps,epsTrailingTwelveMonths"
+    "trailingAnnualDividendYield,beta,trailingEps,epsTrailingTwelveMonths,",
+    "regularMarketPrice,regularMarketChange,currency"
 );
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +35,11 @@ pub struct QuoteStats {
     pub yield_pct: Option<f64>,
     pub beta: Option<f64>,
     pub eps: Option<f64>,
+    /// Last trade price + signed absolute change + quote currency — used
+    /// by the search-result rows.
+    pub price: Option<f64>,
+    pub change_abs: Option<f64>,
+    pub currency: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,6 +178,14 @@ fn parse_quote(result: &Value) -> Option<QuoteStats> {
             .filter(|pct| pct.is_finite()),
         beta: number("beta"),
         eps: number("trailingEps").or_else(|| number("epsTrailingTwelveMonths")),
+        price: number("regularMarketPrice"),
+        change_abs: number("regularMarketChange"),
+        currency: result
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     })
 }
 
