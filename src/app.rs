@@ -839,21 +839,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         "Market Closed"
                     };
                     // One batched crumb-auth quote call per refresh feeds the
-                    // stats grid (FW2-F). Failures are non-fatal but logged.
-                    match crate::data::quote::fetch_quote_stats(&search_client, &symbols) {
-                        Ok(stats) => {
-                            eprintln!(
-                                "[quote] ok: {} stats (first: {})",
-                                stats.len(),
-                                stats.first().map(|s| s.symbol.clone()).unwrap_or_default()
-                            );
-                            let mut map = quote_stats_w.lock().unwrap();
-                            for s in stats {
-                                map.insert(s.symbol.clone(), s);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[quote] FAILED: {e:?}");
+                    // stats grid (FW2-F). Failures are non-fatal.
+                    if let Ok(stats) =
+                        crate::data::quote::fetch_quote_stats(&search_client, &symbols)
+                    {
+                        let mut map = quote_stats_w.lock().unwrap();
+                        for s in stats {
+                            map.insert(s.symbol.clone(), s);
                         }
                     }
                     let _ = invoke_from_event_loop(move || {
