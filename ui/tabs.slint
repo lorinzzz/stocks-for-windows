@@ -1,0 +1,28 @@
+// WP7 OWNED FILE (ticker-symbol tab strip). Replace the TODO body; keep the
+// exported component name and these in-properties/callbacks (add private
+// helpers freely). Do not edit other files.
+//
+// Apple reference (docs/reference-notes.md §11 + main-window.png): a tab bar
+// across the TOP of the window, one tab per open ticker symbol, thin
+// separators between tabs, the ACTIVE tab = light filled pill (dark mode:
+// Theme.elevated-card) with bold text, inactive = plain Theme.text-primary,
+// and a circular "+" button at the strip's right end (opens a new tab whose
+// detail pane shows the empty "select a symbol" state and focuses search).
+// Tabs close via a hover-revealed small x (like the watchlist rows' x) and
+// Ctrl+W (handled by the sidebar's key capture, wired through main.slint).
+// The strip sits BELOW the window's top edge with modest padding and is
+// roughly 34-40px tall.
+
+import { Theme } from "theme.slint";
+import { TabData } from "common.slint";
+
+export component Tabs inherits Rectangle {
+    in property <[TabData]> tabs;
+    in property <int> active-tab;
+    callback tab-selected(int);
+    callback tab-closed(int);
+    callback new-tab-clicked();
+
+    background: Theme.window-bg;
+    // TODO(WP7): strip layout per the reference.
+}

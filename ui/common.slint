@@ -42,3 +42,9 @@ export struct ListCheck {
     name: string,
     checked: bool,
 }
+
+// One ticker-symbol tab in the window's tab strip (WP7). An empty symbol
+// renders as a "New Tab" placeholder until a symbol is chosen for it.
+export struct TabData {
+    symbol: string,
+}

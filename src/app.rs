@@ -14,13 +14,13 @@ use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
 use crate::store::WatchlistStore;
-use crate::{ListCheck, MainWindow, PointData, RowData, StatItem};
+use crate::{ListCheck, MainWindow, PointData, RowData, StatItem, TabData};
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
     invoke_from_event_loop,
 };
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -443,6 +443,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         Arc::new(Mutex::new(HashMap::new()));
     // Global watchlist change display mode (FW2-D: cycles on badge click).
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
+    // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
+    let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
     // (last refresh ms, current interval ms)
     let last_refresh: Shared<(i64, u64)> = Arc::new(Mutex::new((0, REGULAR_REFRESH_MS)));
     let (tx, rx) = mpsc::channel::<Request>();
@@ -465,10 +467,61 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     // ---- UI callbacks ----------------------------------------------------
 
+    // Sync the tab strip model to the shared state.
+    let sync_tabs = |app: &MainWindow, tabs: &Shared<Vec<String>>, active: i32| {
+        let model: ModelRc<TabData> = ModelRc::new(VecModel::from(
+            tabs.lock()
+                .unwrap()
+                .iter()
+                .map(|s| TabData {
+                    symbol: s.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        ));
+        app.set_tabs(model);
+        app.set_active_tab(active);
+    };
+
+    // Update the ACTIVE tab's symbol (row/search selection follows the tab).
+    // (Inlines sync_tabs' model rebuild — a small closure can't borrow it.)
+    let update_active_tab = |app: &MainWindow, tabs: &Shared<Vec<String>>, symbol: &str| {
+        let mut t = tabs.lock().unwrap();
+        let active = (app.get_active_tab().max(0) as usize).min(t.len().saturating_sub(1));
+        let changed = t.get(active).map(|s| s.as_str()) != Some(symbol);
+        if changed {
+            t[active] = symbol.to_string();
+        }
+        drop(t);
+        if changed {
+            let model: ModelRc<TabData> = ModelRc::new(VecModel::from(
+                tabs.lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| TabData {
+                        symbol: s.as_str().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            app.set_tabs(model);
+        }
+    };
+
+    // Seed the initial tab with the preselected symbol.
+    {
+        let initial = app.get_selected_symbol().to_string();
+        tabs.lock().unwrap()[0] = initial.clone();
+        let model: ModelRc<TabData> = ModelRc::new(VecModel::from(vec![TabData {
+            symbol: initial.into(),
+        }]));
+        app.set_tabs(model);
+        app.set_active_tab(0);
+    }
+
     {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let tabs = tabs.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_row_selected(move |i| {
@@ -486,6 +539,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         update_detail_header(&app, &q);
                     }
                     apply_cached_stats(&app, &symbol, &quote_stats);
+                    update_active_tab(&app, &tabs, &symbol);
                     let range = range_at(app.get_selected_range());
                     tx.send(Request::Series(symbol, range)).ok();
                 }
@@ -506,6 +560,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 update_detail_header(&app, &q);
             }
             apply_cached_stats(&app, &symbol, &quote_stats);
+            update_active_tab(&app, &tabs, &symbol);
             let range = range_at(app.get_selected_range());
             tx.send(Request::Series(symbol, range)).ok();
         });
@@ -581,6 +636,101 @@ pub fn run() -> Result<(), slint::PlatformError> {
         app.on_refresh(move || {
             let symbols = store_ref_symbols(&store);
             tx.send(Request::Refresh(symbols)).ok();
+        });
+    }
+
+    // Show the detail pane for a symbol (or the empty state) and refresh
+    // the sidebar's selection highlight when the symbol is in the list.
+    let show_symbol = |app: &MainWindow,
+                       store: &Shared<WatchlistStore>,
+                       snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+                       quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+                       tx: &Sender<Request>,
+                       symbol: &str| {
+        app.set_selected_symbol(symbol.into());
+        if let Some(q) = snapshots.lock().unwrap().get(symbol) {
+            let q = q.clone();
+            update_detail_header(&app, &q);
+        }
+        apply_cached_stats(app, symbol, quote_stats);
+        // Sidebar highlight follows the tab's symbol when it's in the list.
+        let idx = store
+            .lock()
+            .unwrap()
+            .current()
+            .symbols
+            .iter()
+            .position(|s| s == symbol);
+        app.set_selected_index(idx.map(|i| i as i32).unwrap_or(-1));
+        if !symbol.is_empty() {
+            let range = range_at(app.get_selected_range());
+            tx.send(Request::Series(symbol.to_string(), range)).ok();
+        }
+    };
+
+    // ---- WP7 tab handlers ---------------------------------------------------
+
+    {
+        let tabs = tabs.clone();
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_tab_selected(move |i| {
+            let app = weak.unwrap();
+            let mut t = tabs.lock().unwrap();
+            let idx = (i.max(0) as usize).min(t.len().saturating_sub(1));
+            let symbol = t.get(idx).cloned().unwrap_or_default();
+            drop(t);
+            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+        });
+    }
+
+    {
+        let tabs = tabs.clone();
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_new_tab_opened(move || {
+            let app = weak.unwrap();
+            let mut t = tabs.lock().unwrap();
+            t.push(String::new());
+            let active = (t.len() - 1) as i32;
+            drop(t);
+            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, "");
+            sync_tabs(&app, &tabs, active);
+        });
+    }
+
+    {
+        let tabs = tabs.clone();
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_tab_closed(move |i| {
+            let app = weak.unwrap();
+            let mut t = tabs.lock().unwrap();
+            if t.len() <= 1 {
+                // Never close the last tab: it becomes an empty one.
+                t[0] = String::new();
+                let active = 0;
+                drop(t);
+                show_symbol(&app, &store, &snapshots, &quote_stats, &tx, "");
+                sync_tabs(&app, &tabs, active);
+                return;
+            }
+            let idx = (i.max(0) as usize).min(t.len() - 1);
+            t.remove(idx);
+            let active = (idx.min(t.len() - 1)) as i32;
+            let symbol = t.get(active as usize).cloned().unwrap_or_default();
+            drop(t);
+            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+            sync_tabs(&app, &tabs, active);
         });
     }
 

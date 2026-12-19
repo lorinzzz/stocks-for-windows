@@ -180,6 +180,9 @@ export component Sidebar inherits Rectangle {
     callback search-add-requested(string);
     callback change-mode-clicked();
     callback watchlist-menu-clicked();
+    // WP7 tab shortcuts (routed from the global key capture below)
+    callback new-tab-requested();
+    callback close-tab-requested();
 
     width: 260px;
     background: Theme.panel-bg;
@@ -214,6 +217,15 @@ export component Sidebar inherits Rectangle {
         capture-key-pressed(ev) => {
             if root.search-open && ev.text == Key.Escape {
                 root.search-exited();
+                return accept;
+            }
+            // WP7 tab shortcuts (global, in and out of search mode).
+            if ev.modifiers.control && (ev.text == "t" || ev.text == "T") {
+                root.new-tab-requested();
+                return accept;
+            }
+            if ev.modifiers.control && (ev.text == "w" || ev.text == "W") {
+                root.close-tab-requested();
                 return accept;
             }
             if !root.search-open && root.rows.length > 0

@@ -12,7 +12,8 @@
 import { Theme } from "theme.slint";
 import { Sidebar } from "sidebar.slint";
 import { DetailPane } from "detail.slint";
-import { RowData, PointData, StatItem, ListCheck } from "common.slint";
+import { Tabs } from "tabs.slint";
+import { RowData, PointData, StatItem, ListCheck, TabData } from "common.slint";
 import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog } from "menus.slint";
 
 export component MainWindow inherits Window {
@@ -58,6 +59,10 @@ export component MainWindow inherits Window {
     in-out property <bool> add-symbol-open: false;
     in-out property <string> add-symbol-target;
     in-out property <[ListCheck]> add-symbol-checks;
+    // WP7: ticker-symbol tabs (per-tab selected symbol; the strip renders
+    // above the sidebar/detail split).
+    in-out property <[TabData]> tabs;
+    in-out property <int> active-tab;
 
     // --- UI -> Rust ---
     callback row-selected(int);
@@ -75,9 +80,22 @@ export component MainWindow inherits Window {
     callback list-deleted(int);
     callback list-moved(int, int);           // reorder in Manage dialog
     callback membership-toggled(int, string, bool); // (list idx, symbol, on)
+    // WP7 tab callbacks
+    callback tab-selected(int);
+    callback tab-closed(int);
+    callback new-tab-opened();
 
-    HorizontalLayout {
-        Sidebar {
+    VerticalLayout {
+        Tabs {
+            tabs: root.tabs;
+            active-tab: root.active-tab;
+            tab-selected(i) => { root.active-tab = i; root.tab-selected(i); }
+            tab-closed(i) => { root.tab-closed(i); }
+            new-tab-clicked => { root.new-tab-opened(); }
+        }
+
+        HorizontalLayout {
+            Sidebar {
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
             rows: root.rows;
@@ -92,6 +110,8 @@ export component MainWindow inherits Window {
             search-add-requested(sym) => { root.search-add-requested(sym); }
             change-mode-clicked => { root.change-mode-clicked(); }
             watchlist-menu-clicked => { root.watchlist-menu-clicked(); }
+            new-tab-requested => { root.new-tab-opened(); }
+            close-tab-requested => { root.tab-closed(root.active-tab); }
         }
 
         DetailPane {
@@ -113,6 +133,7 @@ export component MainWindow inherits Window {
             series: root.detail-series;
             series-commands: root.detail-series-commands;
             range-selected(i) => { root.selected-range = i; root.range-selected(i); }
+        }
         }
     }
 
