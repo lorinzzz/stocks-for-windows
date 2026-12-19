@@ -186,6 +186,7 @@ export component MainWindow inherits Window {
     }
 
     if root.row-menu-open : RowContextMenu {
+        open: root.row-menu-open;
         x: 232px;
         y: (150px + root.row-menu-index * 90px)
             .clamp(40px, max(40px, root.height - 110px));
