@@ -204,7 +204,10 @@ closed-market primary-% rule.
 - **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
   in the layout but render nothing; a later work package owns it.
 - **Custom-range drag on the chart** showing start/end price + % change **[verified]**.
-- **Earnings-date banner above the chart.**
+- **Earnings-date banner above the chart.** Apple's guide: the date is listed
+  "shortly before" the report is expected. Implemented with a 14-day
+  look-ahead (`EARNINGS_LOOKAHEAD_DAYS` in `src/data/quote.rs`); past or
+  further-out dates stay hidden.
 - **Real news content** — v1 uses placeholder cards only; article bodies, share, and save
   are future work.
 - **Share menus** (symbol share button top-right **[guide]**, story share button **[guide]**)
