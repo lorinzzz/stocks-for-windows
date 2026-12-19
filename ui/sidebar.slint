@@ -206,16 +206,18 @@ export component Sidebar inherits Rectangle {
     }
 
     key-scope := FocusScope {
+        // Declarative initial focus: focusing the scope (init, row clicks)
+        // forwards into the nested TextInput, which participates in key
+        // delivery. capture-key-pressed runs BEFORE the focused input, so
+        // the shortcuts below work in and out of search mode.
+        forward-focus: input;
         capture-key-pressed(ev) => {
             if root.search-open && ev.text == Key.Escape {
                 root.search-exited();
                 return accept;
             }
-            return reject;
-        }
-        key-pressed(ev) => {
-            if root.search-open || root.rows.length == 0 { return reject; }
-            if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
+            if !root.search-open && root.rows.length > 0
+                && (ev.text == Key.DownArrow || ev.text == Key.UpArrow) {
                 root.navigate(clamp(root.selected-index + (ev.text == Key.DownArrow ? 1 : -1),
                     0, root.rows.length - 1));
                 return accept;
@@ -277,7 +279,9 @@ export component Sidebar inherits Rectangle {
                             overflow: elide;
                         }
                         input := TextInput {
-                            enabled: root.search-open;
+                            // Always enabled: this input is the sidebar's
+                            // focus anchor (see key-scope forward-focus) so
+                            // arrow-key navigation works outside search mode.
                             accessible-label: "Search Stocks";
                             width: max(parent.width, self.preferred-width);
                             height: 100%;
@@ -288,7 +292,13 @@ export component Sidebar inherits Rectangle {
                             color: Theme.text-primary;
                             selection-background-color: Theme.accent;
                             selection-foreground-color: Theme.text-primary;
-                            edited => { root.search-query-changed(self.text); }
+                            edited => {
+                                // Type-to-search: any typing enters search mode.
+                                if (self.text != "" && !root.search-open) {
+                                    root.search-clicked();
+                                }
+                                root.search-query-changed(self.text);
+                            }
                             cursor-position-changed(pos) => {
                                 self.x = clamp(self.x, parent.width - self.width, 0px);
                                 if pos.x + self.x < 0px {
