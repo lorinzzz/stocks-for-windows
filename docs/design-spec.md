@@ -197,6 +197,10 @@ closed-market primary-% rule.
 
 ## 7. Deferred to v2 (explicitly out of scope for v1)
 
+> UPDATE 2026-12-19: the custom-range drag, earnings-date banner, and
+> row context menu below are now IMPLEMENTED (commit c83be20). Still open:
+> real news content, share menus/Save-to-News, and tab/window commands.
+
 - **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
   in the layout but render nothing; a later work package owns it.
 - **Custom-range drag on the chart** showing start/end price + % change **[verified]**.
