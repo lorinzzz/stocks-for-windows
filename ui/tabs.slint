@@ -1,20 +1,148 @@
-// WP7 OWNED FILE (ticker-symbol tab strip). Replace the TODO body; keep the
-// exported component name and these in-properties/callbacks (add private
-// helpers freely). Do not edit other files.
+// WP7 OWNED FILE (ticker-symbol tab strip).
 //
-// Apple reference (docs/reference-notes.md §11 + main-window.png): a tab bar
+// Apple reference (docs/reference-notes.md §7 + main-window.png): a tab bar
 // across the TOP of the window, one tab per open ticker symbol, thin
 // separators between tabs, the ACTIVE tab = light filled pill (dark mode:
-// Theme.elevated-card) with bold text, inactive = plain Theme.text-primary,
-// and a circular "+" button at the strip's right end (opens a new tab whose
-// detail pane shows the empty "select a symbol" state and focuses search).
+// Theme.elevated-card) with bold text, inactive = plain text, and a circular
+// "+" button at the strip's right end (opens a fresh tab whose detail pane
+// shows the empty "select a symbol" state and focuses search).
 // Tabs close via a hover-revealed small x (like the watchlist rows' x) and
 // Ctrl+W (handled by the sidebar's key capture, wired through main.slint).
-// The strip sits BELOW the window's top edge with modest padding and is
-// roughly 34-40px tall.
+// The strip sits BELOW the window's top edge with modest padding, is ~38px
+// tall, and scrolls horizontally when the tabs overflow.
 
 import { Theme } from "theme.slint";
 import { TabData } from "common.slint";
+
+// One ticker tab. A SINGLE TouchArea covers the whole tab: a click inside the
+// hover-revealed close disc's zone closes the tab, anything else selects it,
+// so a close can never also fire tab-selected. The hit zone (and the disc's
+// highlight) share one expression, `over-close`, driven by the pointer x.
+component TabItem inherits Rectangle {
+    in property <TabData> tab-data;
+    in property <bool> is-active;
+    in property <bool> is-last;
+    callback selected();
+    callback closed();
+
+    private property <string> title: root.tab-data.symbol == "" ? "New Tab" : root.tab-data.symbol;
+    // Close disc (16px) + right margin: the clickable close zone is 26px wide.
+    private property <length> close-zone: 26px;
+    private property <bool> over-close:
+        touch.has-hover && touch.mouse-x >= root.width - root.close-zone;
+
+    height: 26px;
+    // Text width + 12 left + 8 right + 6 spacing + 16 disc, clamped so short
+    // symbols keep a comfortable target and long ones elide.
+    width: min(max(label.preferred-width + 44px, 96px), 176px);
+
+    pill := Rectangle {
+        y: 1px;
+        width: parent.width;
+        height: 24px;
+        border-radius: 7px;
+        background: root.is-active ? Theme.elevated-card
+            : touch.has-hover ? Theme.elevated-card.transparentize(0.55)
+            : transparent;
+        animate background { duration: 120ms; }
+    }
+
+    HorizontalLayout {
+        y: 1px;
+        height: 24px;
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 6px;
+        cross-axis-alignment: center;
+
+        label := Text {
+            horizontal-stretch: 1;
+            text: root.title;
+            font-family: Theme.font-text;
+            font-size: 13px;
+            font-weight: root.is-active ? FontWeight.bold : FontWeight.normal;
+            color: root.is-active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        close-disc := Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            opacity: touch.has-hover ? 1 : 0;
+            background: root.over-close ? Theme.text-primary : Theme.text-secondary;
+            animate background { duration: 120ms; }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "×";
+                font-family: Theme.font-text;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.window-bg;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Last child = on top: receives the click, the pill and labels below it
+    // still render (a TouchArea draws nothing).
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.title;
+        clicked => {
+            if (root.over-close) {
+                root.closed();
+            } else {
+                root.selected();
+            }
+        }
+    }
+
+    // Hairline divider between tabs (Apple's thin separators), centered in
+    // the strip and never after the last tab.
+    if !root.is-last : Rectangle {
+        x: parent.width - 1px;
+        y: (parent.height - 16px) / 2;
+        width: 1px;
+        height: 16px;
+        background: Theme.separator;
+    }
+}
+
+// Circular "+" (new tab) button at the strip's right end.
+component PlusButton inherits Rectangle {
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: plus-touch.pressed ? Theme.elevated-card.brighter(0.15) : Theme.elevated-card;
+    border-width: 1px;
+    border-color: Theme.separator;
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: "+";
+        font-family: Theme.font-text;
+        font-size: 18px;
+        font-weight: 500;
+        color: Theme.accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    plus-touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: "New tab";
+        clicked => { root.clicked(); }
+    }
+}
 
 export component Tabs inherits Rectangle {
     in property <[TabData]> tabs;
@@ -23,6 +151,46 @@ export component Tabs inherits Rectangle {
     callback tab-closed(int);
     callback new-tab-clicked();
 
+    height: 38px;
     background: Theme.window-bg;
-    // TODO(WP7): strip layout per the reference.
+
+    // Tab row: 6px padding on each side, 26px tall (24px pill + 1px slack),
+    // 6px above and 6px below; the + button is 26px + 8px gap at the right.
+    // At 1000px wide the scroller gets 1000 - 6 - 6 - 26 - 8 = 954px.
+    Flickable {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 6px - 6px - 26px - 8px;
+        height: 26px;
+        interactive: true;
+        // Flickable clips its content to the viewport by nature (it is not a
+        // Rectangle, so an explicit `clip: true` is rejected by the compiler).
+
+        // content-width is auto-derived from this layout's preferred width,
+        // so the row scrolls only when the tabs actually overflow.
+        tab-row := HorizontalLayout {
+            spacing: 0px;
+            for tab[i] in root.tabs : TabItem {
+                tab-data: tab;
+                is-active: i == root.active-tab;
+                is-last: i == root.tabs.length - 1;
+                selected => { root.tab-selected(i); }
+                closed => { root.tab-closed(i); }
+            }
+        }
+    }
+
+    PlusButton {
+        x: parent.width - 6px - 26px;
+        y: 6px;
+        clicked => { root.new-tab-clicked(); }
+    }
+
+    // Hairline under the strip, separating it from sidebar + detail pane.
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.separator;
+    }
 }

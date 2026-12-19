@@ -1,6 +1,46 @@
 import { Theme } from "theme.slint";
 import { PointData, StatItem } from "common.slint";
 
+// Purely visual header affordances (share / more). The real actions are v2.
+component HeaderButton inherits Rectangle {
+    width: 34px;
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.elevated-card.with-alpha(0.55);
+    border-width: 1px;
+    border-color: Theme.separator;
+    @children
+}
+
+// Square-and-arrow share glyph, stroked like the sidebar's ✕/chevron drawings.
+component ShareGlyph inherits Path {
+    width: 13px;
+    height: 15px;
+    viewbox-width: 13;
+    viewbox-height: 15;
+    commands: "M 6.5 9.5 L 6.5 1 M 2.8 4.7 L 6.5 1 L 10.2 4.7 M 2 6.5 L 2 14 L 11 14 L 11 6.5";
+    stroke: Theme.text-secondary;
+    stroke-width: 1.4px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+}
+
+// Three 2px dots.
+component MoreGlyph inherits Rectangle {
+    width: 14px;
+    height: 2px;
+    HorizontalLayout {
+        spacing: 4px;
+        for i in 3 : Rectangle {
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.text-secondary;
+        }
+    }
+}
+
 component NewsCard inherits Rectangle {
     in property <string> publisher;
     in property <string> headline;
@@ -18,10 +58,17 @@ component NewsCard inherits Rectangle {
         spacing: 4px;
 
         Text {
+            text: "News+";
+            font-family: Theme.font-text;
+            font-size: 13px;
+            font-weight: 800;
+            color: Theme.loss;
+        }
+        Text {
             text: root.publisher.to-uppercase();
             font-family: Theme.font-text;
             font-size: 11px;
-            font-weight: 700;
+            font-weight: 600;
             letter-spacing: 0.6px;
             color: Theme.text-secondary;
             overflow: elide;
@@ -36,12 +83,26 @@ component NewsCard inherits Rectangle {
             max-lines: 2;
             overflow: elide;
         }
-        Text {
-            text: root.meta;
-            font-family: Theme.font-text;
-            font-size: 12px;
-            color: Theme.text-secondary;
-            overflow: elide;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.meta;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            // Ellipsis affordance at the card's bottom-right (no thumbnail in v1).
+            // U+2026, not U+22EF: Segoe UI Variable has no glyph for the latter.
+            Text {
+                text: "…";
+                font-family: Theme.font-text;
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
         }
     }
 }
@@ -178,10 +239,10 @@ export component DetailPane inherits Rectangle {
             padding-right: root.inset;
             padding-top: 10px;
             padding-bottom: 10px;
-            height: root.secondary.is-empty ? 90px : 110px;
+            height: root.secondary.is-empty ? 94px : 114px;
 
             HorizontalLayout {
-                height: 70px;
+                height: 74px;
                 spacing: 16px;
 
                 VerticalLayout {
@@ -219,8 +280,16 @@ export component DetailPane inherits Rectangle {
                 }
 
                 VerticalLayout {
-                    padding-top: 13px;
                     alignment: start;
+                    spacing: 0px;
+                    // Visual-only circular affordances, kept above the quote line.
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        HeaderButton { ShareGlyph { } }
+                        HeaderButton { MoreGlyph { } }
+                    }
                     HorizontalLayout {
                         height: 24px;
                         spacing: 10px;
@@ -275,11 +344,19 @@ export component DetailPane inherits Rectangle {
                         : range-ta.has-hover ? Theme.elevated-card : transparent;
                     animate background { duration: 120ms; }
                     Text {
+                        width: 100%;
+                        height: 100%;
                         text: label;
                         font-family: Theme.font-text;
                         font-size: 14px;
                         font-weight: root.range-index == i ? 700 : 400;
                         color: Theme.text-primary;
+                        vertical-alignment: center;
+                        // Anchor the outer labels so the row reads edge-to-edge
+                        // inside the padded content width instead of leaving
+                        // half a pill of dead space after ALL.
+                        horizontal-alignment: i == 0 ? left
+                            : i == root.range-labels.length - 1 ? right : center;
                     }
                     range-ta := TouchArea {
                         mouse-cursor: pointer;

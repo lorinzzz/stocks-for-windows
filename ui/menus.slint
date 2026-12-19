@@ -151,7 +151,7 @@ export component WatchlistMenu inherits Rectangle {
             scroll-event(ev) => { return accept; }
         }
         Surface {
-            width: min(210px, max(0px, root.width - 28px));
+            width: min(185px, max(0px, root.width - 28px));
             height: menu.preferred-height;
             x: 14px;
             y: min(84px, max(8px, root.height - self.height - 8px));
@@ -176,8 +176,15 @@ export component WatchlistMenu inherits Rectangle {
                     }
                 }
                 Rectangle {
-                    height: 11px;
-                    Rectangle { height: 1px; width: parent.width - 12px; background: Theme.separator; }
+                    height: 13px;
+                    // Full-width 1px hairline between the list items and the
+                    // Manage / New actions; explicit y keeps it on a pixel row.
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 100%;
+                        height: 1px;
+                        background: Theme.separator;
+                    }
                 }
                 MenuRow { label: "Manage Watchlists"; clicked => { root.pending = MenuAction.manage; } }
                 MenuRow { label: "New Watchlist"; clicked => { root.pending = MenuAction.create; } }
