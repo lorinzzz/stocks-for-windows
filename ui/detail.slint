@@ -365,9 +365,12 @@ export component DetailPane inherits Rectangle {
 
                 if root.hovering : Rectangle {
                     x: root.cross-x - 0.5px;
-                    y: root.cross-y;
+                    // The crosshair hangs from the TOP of the plot down to
+                    // the dot (user-verified behavior of the real macOS app;
+                    // supersedes the earlier "dot to baseline" reading).
+                    y: 1px;
                     width: 1px;
-                    height: plot.height - root.cross-y;
+                    height: root.cross-y;
                     background: Theme.text-secondary;
                 }
                 // Leave the plot unclipped so the marker survives at the edges.
