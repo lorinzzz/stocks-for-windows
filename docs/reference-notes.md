@@ -74,10 +74,13 @@ symbols-guide-1..10), video frames at `...\stocks-video\frames\f001-151.png`.
   below plot, bold ~14px (years on long ranges, day-of-month numbers on
   1D) · baseline thin gray, **dotted in 1D** · volume band BELOW x-labels:
   ~18px, 1–2px gray bars, plot-width aligned, no axis.
-- Hover: **blue dot ~20px on the line** · single 1px gray vertical line
-  dot→baseline · two-line readout centered ABOVE the point: bold date
-  (`Dec 26, 2021`) / **blue price** · the line itself may recolor blue on
-  hover (verify live).
+- Hover: **full-height accent-blue crosshair** (~2-3px, top border to
+  baseline, through the dot; dot ~21-26px with a bg-colored ring) ·
+  two-line readout centered ABOVE the point: bold date / **blue price**
+  · the line itself may recolor blue on hover (verify live).
+  (CORRECTED 2026-12-18 by pixel-level re-analysis: the earlier "gray
+  1px dot-to-baseline" deep-mine reading was wrong — the hover line is
+  blue, full height, through the dot.)
 - Custom range (v2): opacity emphasis — saturated inside span, faded
   outside; green 1px boundary lines + ~16px dots; readout: date span en-dash
   + green `+delta` + `+pct`.
