@@ -197,9 +197,11 @@ closed-market primary-% rule.
 
 ## 7. Deferred to v2 (explicitly out of scope for v1)
 
-> UPDATE 2026-12-19: the custom-range drag, earnings-date banner, and
-> row context menu below are now IMPLEMENTED (commit c83be20). Still open:
-> real news content, share menus/Save-to-News, and tab/window commands.
+> UPDATE 2026-12-19: the custom-range drag, earnings-date banner, row context
+> menu, live per-symbol news (Yahoo RSS), the share/copy-link button, and a
+> distributable package with an app icon are IMPLEMENTED (commit 065ca6b).
+> Still open: Save-to-News/story share, File-menu tab commands, and Favorite
+> Watchlists.
 
 - **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
   in the layout but render nothing; a later work package owns it.
