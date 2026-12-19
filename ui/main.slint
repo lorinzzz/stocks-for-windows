@@ -13,7 +13,7 @@ import { Theme } from "theme.slint";
 import { Sidebar } from "sidebar.slint";
 import { DetailPane } from "detail.slint";
 import { Tabs } from "tabs.slint";
-import { RowData, PointData, StatItem, ListCheck, TabData } from "common.slint";
+import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
 import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu } from "menus.slint";
 
 export component MainWindow inherits Window {
@@ -35,6 +35,7 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-secondary-gain: true;   // colors detail-secondary per spec §6
     in-out property <string> detail-earnings;              // "Earnings Report <date>" (empty hides banner)
     in-out property <string> detail-custom-range-text;     // custom-range drag readout
+    in-out property <[NewsItem]> detail-news;              // live per-symbol headlines
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <[RowData]> rows;
@@ -75,6 +76,8 @@ export component MainWindow inherits Window {
     callback remove-requested(int);
     callback range-selected(int);
     callback custom-range-dragged(int, int);   // series indices from a chart drag
+    callback news-opened(string);              // open a headline in the browser
+    callback share-clicked();                  // copy a symbol link to clipboard
     callback search-query-changed(string);
     callback search-add-requested(string);
     callback search-close();
@@ -140,6 +143,9 @@ export component MainWindow inherits Window {
             earnings-text: root.detail-earnings;
             custom-range-text: root.detail-custom-range-text;
             custom-range-dragged(a, b) => { root.custom-range-dragged(a, b); }
+            news: root.detail-news;
+            news-opened(url) => { root.news-opened(url); }
+            share-clicked => { root.share-clicked(); }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;

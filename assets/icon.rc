@@ -1,0 +1,4 @@
+// Icon resource for the Stocks executable. build.rs compiles this with
+// rc.exe (Windows SDK) when available and links the result into the exe.
+// Note: keep the ID numeric so rc.exe needs no resource.h.
+1 ICON "stocks.ico"

@@ -20,6 +20,8 @@ use slint::{
     invoke_from_event_loop,
 };
 use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +36,7 @@ enum Request {
     Refresh(Vec<String>),
     Series(String, ChartRange),
     Search(String),
+    News(String),
 }
 
 fn now_ms() -> i64 {
@@ -436,6 +439,35 @@ fn apply_cached_stats(
     app.set_detail_earnings(banner.into());
 }
 
+/// Rebuild sidebar rows from cached snapshots without a network refresh.
+/// Module-level so every watchlist handler (including row removal and the
+/// membership dialog) can apply store changes immediately instead of waiting
+/// for the next refresh tick.
+fn rebuild_rows(
+    app: &MainWindow,
+    store: &Shared<WatchlistStore>,
+    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    change_mode: &Shared<ChangeMode>,
+) {
+    let st = store.lock().unwrap();
+    let mode = *change_mode.lock().unwrap();
+    let map = snapshots.lock().unwrap();
+    let prepared: Vec<RowPrepared> = st
+        .current()
+        .symbols
+        .iter()
+        .map(|sym| {
+            map.get(sym)
+                .map(|q| prepare_row(q, mode))
+                .unwrap_or_else(|| placeholder_row(sym))
+        })
+        .collect();
+    app.set_watchlist_name(st.current().name.clone().into());
+    drop(map);
+    drop(st);
+    set_rows(app, prepared);
+}
+
 // ---------------------------------------------------------------------------
 // App entry
 // ---------------------------------------------------------------------------
@@ -549,7 +581,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     apply_cached_stats(&app, &symbol, &quote_stats);
                     update_active_tab(&app, &tabs, &symbol);
                     let range = range_at(app.get_selected_range());
-                    tx.send(Request::Series(symbol, range)).ok();
+                    tx.send(Request::Series(symbol.clone(), range)).ok();
+                    tx.send(Request::News(symbol)).ok();
                 }
                 return;
             }
@@ -576,6 +609,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_remove_requested(move |i| {
@@ -595,6 +630,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     app.set_selected_symbol(sym.into());
                 }
                 tx.send(Request::Refresh(symbols)).ok();
+                rebuild_rows(&app, &store, &snapshots, &change_mode);
             }
         });
     }
@@ -626,6 +662,36 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 display.start_price, display.end_price, display.change
             );
             app.set_detail_custom_range_text(text.into());
+        });
+    }
+
+    {
+        let weak = app.as_weak();
+        app.on_share_clicked(move || {
+            let app = weak.unwrap();
+            let symbol = app.get_selected_symbol().to_string();
+            if symbol.is_empty() {
+                return;
+            }
+            let url = format!("https://finance.yahoo.com/quote/{symbol}");
+            if let Ok(mut child) = Command::new("clip.exe").stdin(Stdio::piped()).spawn() {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(url.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+    }
+
+    {
+        app.on_news_opened(move |url| {
+            let url = url.to_string();
+            if url.starts_with("https://") || url.starts_with("http://") {
+                // Windows URL handler; no shell, so no injection surface.
+                let _ = Command::new("rundll32.exe")
+                    .args(["url.dll,FileProtocolHandler", &url])
+                    .spawn();
+            }
         });
     }
 
@@ -684,8 +750,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
         let tx = tx.clone();
+        let weak = app.as_weak();
         app.on_remove_symbol_requested(move |symbol| {
+            let app = weak.unwrap();
             let symbols = {
                 let mut st = store.lock().unwrap();
                 let list = st.current_index();
@@ -694,6 +764,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 st.current().symbols.clone()
             };
             tx.send(Request::Refresh(symbols)).ok();
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
         });
     }
 
@@ -732,6 +803,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
         if !symbol.is_empty() {
             let range = range_at(app.get_selected_range());
             tx.send(Request::Series(symbol.to_string(), range)).ok();
+            tx.send(Request::News(symbol.to_string())).ok();
+        } else {
+            app.set_detail_news(ModelRc::new(VecModel::from(Vec::<crate::NewsItem>::new())));
         }
     };
 
@@ -803,29 +877,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     // ---- FW2 menu / dialog handlers (watchlist management) -----------------
 
-    // Rebuild sidebar rows from cached snapshots without a network refresh.
-    let rebuild = |app: &MainWindow, store: &Shared<WatchlistStore>,
-                   snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
-                   change_mode: &Shared<ChangeMode>| {
-        let st = store.lock().unwrap();
-        let mode = *change_mode.lock().unwrap();
-        let map = snapshots.lock().unwrap();
-        let prepared: Vec<RowPrepared> = st
-            .current()
-            .symbols
-            .iter()
-            .map(|sym| {
-                map.get(sym)
-                    .map(|q| prepare_row(q, mode))
-                    .unwrap_or_else(|| placeholder_row(sym))
-            })
-            .collect();
-        app.set_watchlist_name(st.current().name.clone().into());
-        drop(map);
-        drop(st);
-        set_rows(app, prepared);
-    };
-
     // Populate the checks model: every list with the active one checked.
     let list_checks = |store: &Shared<WatchlistStore>| -> Vec<ListCheck> {
         let st = store.lock().unwrap();
@@ -856,7 +907,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 let mut mode = change_mode.lock().unwrap();
                 *mode = mode.next();
             }
-            rebuild(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
         });
     }
 
@@ -893,7 +944,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 let _ = st.save();
                 st.current().symbols.clone()
             };
-            rebuild(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -906,17 +957,22 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_new_list_submitted(move |name| {
             let app = weak.unwrap();
-            let symbols = {
+            let (created, symbols) = {
                 let mut st = store.lock().unwrap();
-                st.new_list(&name);
-                // Switch to the newly created (last user) list.
-                let new_idx = st.lists().len().saturating_sub(1);
-                st.set_current(new_idx);
-                let _ = st.save();
-                st.current().symbols.clone()
+                let created = st.new_list(&name);
+                if created {
+                    // Switch to the newly created (last user) list only when
+                    // creation actually succeeded (empty/duplicate names fail).
+                    let new_idx = st.lists().len().saturating_sub(1);
+                    st.set_current(new_idx);
+                    let _ = st.save();
+                }
+                (created, st.current().symbols.clone())
             };
-            rebuild(&app, &store, &snapshots, &change_mode);
-            tx.send(Request::Refresh(symbols)).ok();
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            if created {
+                tx.send(Request::Refresh(symbols)).ok();
+            }
         });
     }
 
@@ -938,7 +994,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
             ));
             app.set_manageable_list_names(names);
-            rebuild(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
         });
     }
 
@@ -962,7 +1018,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             ));
             app.set_manageable_list_names(names);
             app.set_managed_selected_index(0);
-            rebuild(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1005,7 +1061,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 let _ = st.save();
                 st.current().symbols.clone()
             };
-            rebuild(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1130,6 +1186,26 @@ pub fn run() -> Result<(), slint::PlatformError> {
                         });
                     }
                 }
+                Request::News(symbol) => {
+                    let items = crate::data::news::fetch_news(&search_client, &symbol);
+                    let model: Vec<crate::NewsItem> = items
+                        .into_iter()
+                        .map(|n| crate::NewsItem {
+                            title: n.title.into(),
+                            publisher: n.publisher.into(),
+                            published: n.published.into(),
+                            url: n.url.into(),
+                        })
+                        .collect();
+                    let weak = weak.clone();
+                    let _ = invoke_from_event_loop(move || {
+                        let app = weak.unwrap();
+                        // Ignore a late response for a symbol no longer shown.
+                        if app.get_selected_symbol().to_string() == symbol {
+                            app.set_detail_news(ModelRc::new(VecModel::from(model)));
+                        }
+                    });
+                }
                 Request::Search(query) => {
                     let results = if query.trim().is_empty() {
                         Vec::new()
@@ -1225,7 +1301,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         tx.send(Request::Refresh(symbols)).ok();
         let selected = app.get_selected_symbol().to_string();
         if !selected.is_empty() {
-            tx.send(Request::Series(selected, ChartRange::D1)).ok();
+            tx.send(Request::Series(selected.clone(), ChartRange::D1)).ok();
+            tx.send(Request::News(selected)).ok();
         }
     }
 

@@ -15,3 +15,6 @@ pub mod search;
 
 /// FW2-F owns this file: crumb/cookie-auth v7 quote endpoint -> QuoteStats.
 pub mod quote;
+
+/// Live per-symbol headlines from Yahoo's public RSS feed.
+pub mod news;

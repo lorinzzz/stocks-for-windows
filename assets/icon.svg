@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Stocks icon">
+  <!-- Dark rounded tile (matches the app's dark theme) -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#1C1C1E"/>
+  <!-- Green upward market line (Theme.gain #30D158) -->
+  <path d="M50 174 L104 122 L142 146 L206 78"
+        fill="none" stroke="#30D158" stroke-width="20"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { EarningsBanner } from "earnings-banner.slint";
 import { CustomRangeOverlay } from "custom-range-overlay.slint";
+import { NewsItem } from "common.slint";
 import { PointData, StatItem } from "common.slint";
 
 // Purely visual header affordances (share / more). The real actions are v2.
@@ -47,6 +48,7 @@ component NewsCard inherits Rectangle {
     in property <string> publisher;
     in property <string> headline;
     in property <string> meta;
+    callback opened();
 
     background: Theme.elevated-card;
     border-radius: 12px;
@@ -105,6 +107,10 @@ component NewsCard inherits Rectangle {
                 color: Theme.text-secondary;
                 vertical-alignment: center;
             }
+        }
+        card-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.opened(); }
         }
     }
 }
@@ -177,7 +183,10 @@ export component DetailPane inherits Rectangle {
     in property <[string]> hover-prices;
     in property <[float]> volume-bars;
     in property <[StatItem]> stats;
+    in property <[NewsItem]> news;
     callback range-selected(int);
+    callback news-opened(string);
+    callback share-clicked();
 
     private property <[string]> range-labels: [
         "1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "2Y", "5Y", "10Y", "ALL"
@@ -305,7 +314,14 @@ export component DetailPane inherits Rectangle {
                         height: 34px;
                         spacing: 8px;
                         Rectangle { horizontal-stretch: 1; }
-                        HeaderButton { ShareGlyph { } }
+                        HeaderButton {
+                            accessible-role: button;
+                            accessible-label: "Copy link for " + root.symbol;
+                            ShareGlyph { }
+                            touche := TouchArea {
+                                clicked => { root.share-clicked(); }
+                            }
+                        }
                         HeaderButton { MoreGlyph { } }
                     }
                     HorizontalLayout {
@@ -585,25 +601,17 @@ export component DetailPane inherits Rectangle {
                 padding-bottom: 16px;
                 spacing: 10px;
 
-                NewsCard {
-                    publisher: "Reuters";
-                    headline: "Markets steady ahead of earnings week";
-                    meta: "1h ago · Alex Morgan";
+                if root.news.length == 0 : Text {
+                    text: "No recent headlines available.";
+                    font-family: Theme.font-text;
+                    font-size: 13px;
+                    color: Theme.text-secondary;
                 }
-                NewsCard {
-                    publisher: "Bloomberg";
-                    headline: "Tech sector momentum continues into quarter end";
-                    meta: "4h ago · Sam Ellis";
-                }
-                NewsCard {
-                    publisher: "Associated Press";
-                    headline: "Investors weigh rate outlook as inflation data cools";
-                    meta: "6h ago · Jordan Lee";
-                }
-                NewsCard {
-                    publisher: "MarketWatch";
-                    headline: "Energy shares lead a broad market advance";
-                    meta: "8h ago · Taylor Chen";
+                for item in root.news : NewsCard {
+                    publisher: item.publisher;
+                    headline: item.title;
+                    meta: item.published;
+                    opened => { root.news-opened(item.url); }
                 }
             }
         }

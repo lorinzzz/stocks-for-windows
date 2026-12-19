@@ -30,6 +30,14 @@ export struct PointData {
     price: float,
 }
 
+// One live headline for the detail pane's news section.
+export struct NewsItem {
+    title: string,
+    publisher: string,
+    published: string,
+    url: string,
+}
+
 // One cell of the detail-pane stats grid (12 items, column-major order:
 // Open/High/Low | Vol/P-E/MktCap | 52W H/L/AvgVol | Yield/Beta/EPS).
 export struct StatItem {

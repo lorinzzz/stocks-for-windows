@@ -214,10 +214,21 @@ impl WatchlistStore {
         true
     }
 
+    /// Whether a list with this name already exists (case-insensitive,
+    /// surrounding whitespace ignored).
+    pub fn contains_list(&self, name: &str) -> bool {
+        let name = name.trim();
+        self.lists.iter().any(|l| l.name.eq_ignore_ascii_case(name))
+    }
+
     /// Create a new (empty) list. Names are unique, case-insensitively.
+    ///
+    /// Returns `true` only when the list was actually appended. A blank or
+    /// duplicate name returns `false` and leaves the store untouched, so
+    /// callers can use the result to validate creation directly.
     pub fn new_list(&mut self, name: &str) -> bool {
         let name = name.trim();
-        if name.is_empty() || self.lists.iter().any(|l| l.name.eq_ignore_ascii_case(name)) {
+        if name.is_empty() || self.contains_list(name) {
             return false;
         }
 
@@ -268,15 +279,15 @@ impl WatchlistStore {
         {
             return false;
         }
+        // Capture the active list's identity BEFORE indices shift: after the
+        // remove/insert, `self.lists[self.current]` is a different list.
+        let active_name = self.current().name.clone();
         let list = self.lists.remove(from);
         self.lists.insert(to, list);
-        // Keep `current` pointing at the same list.
-        let name = self.lists[self.current].name.clone();
-        self.current = self
-            .lists
-            .iter()
-            .position(|l| l.name == name)
-            .unwrap_or(self.current);
+        // Re-point `current` at the same list (names are unique).
+        if let Some(pos) = self.lists.iter().position(|l| l.name == active_name) {
+            self.current = pos;
+        }
         true
     }
 
@@ -669,5 +680,91 @@ mod tests {
         let store = WatchlistStore::with_path(&file);
         assert_eq!(names(&store), vec![DEFAULT_LIST_NAME]);
         assert_eq!(store.lists()[0].symbols.len(), DEFAULT_SYMBOLS.len());
+    }
+
+    #[test]
+    fn move_list_keeps_the_active_list_by_name() {
+        let (_dir, mut store) = seeded("move-list-active");
+        assert!(store.new_list("Tech"));
+        assert!(store.new_list("Energy"));
+        assert!(store.set_current(1), "Tech is active");
+        assert_eq!(store.current().name, "Tech");
+
+        // Tech moves from 1 to 2: every index in between shifts, but the
+        // active list must stay the same one.
+        assert!(store.move_list(1, 2));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "Energy", "Tech"]);
+        assert_eq!(store.current().name, "Tech");
+        assert_eq!(store.current_index(), 2);
+
+        // And back.
+        assert!(store.move_list(2, 1));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "Tech", "Energy"]);
+        assert_eq!(store.current().name, "Tech");
+        assert_eq!(store.current_index(), 1);
+    }
+
+    #[test]
+    fn move_list_of_a_non_active_list_keeps_current_valid() {
+        let (_dir, mut store) = seeded("move-list-other");
+        assert!(store.new_list("A"));
+        assert!(store.new_list("B"));
+        assert!(store.new_list("C"));
+        assert!(store.set_current(2), "B is active");
+        assert_eq!(store.current().name, "B");
+
+        // Move A past the active list: B shifts from 2 down to 1.
+        assert!(store.move_list(1, 3));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "B", "C", "A"]);
+        assert_eq!(store.current().name, "B");
+        assert_eq!(store.current_index(), 1);
+
+        // Move C in front of the active list: B shifts from 1 up to 2.
+        assert!(store.move_list(2, 1));
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "C", "B", "A"]);
+        assert_eq!(store.current().name, "B");
+        assert_eq!(store.current_index(), 2);
+        assert!(store.current_index() < store.lists().len());
+
+        // A move entirely after the active list leaves the index untouched.
+        assert!(store.set_current(1)); // C
+        assert!(store.move_list(2, 3)); // B <-> A, both after C
+        assert_eq!(names(&store), vec![DEFAULT_LIST_NAME, "C", "A", "B"]);
+        assert_eq!(store.current().name, "C");
+        assert_eq!(store.current_index(), 1);
+    }
+
+    #[test]
+    fn move_list_rejects_noops_and_out_of_range() {
+        let (_dir, mut store) = seeded("move-list-guard");
+        assert!(store.new_list("Tech"));
+        let before = names(&store);
+
+        assert!(!store.move_list(1, 1), "no-op");
+        assert!(!store.move_list(0, 1), "My Symbols is pinned");
+        assert!(!store.move_list(1, 0), "cannot move into the pinned slot");
+        assert!(!store.move_list(9, 1), "from out of range");
+        assert!(!store.move_list(1, 9), "to out of range");
+        assert_eq!(names(&store), before);
+        assert_eq!(store.current_index(), 0);
+    }
+
+    #[test]
+    fn new_list_rejects_duplicates_and_empty_without_mutating() {
+        let (_dir, mut store) = seeded("new-list-guard");
+
+        assert!(store.new_list("Tech"), "fresh name is created");
+        assert_eq!(store.lists().last().unwrap().name, "Tech");
+        assert!(store.contains_list("Tech"));
+        assert!(store.contains_list("  tech  "), "case-insensitive, trimmed");
+        assert!(!store.contains_list("Energy"));
+
+        let before = names(&store);
+        assert!(!store.new_list("tech"), "duplicate (case-insensitive)");
+        assert!(!store.new_list(" Tech "), "duplicate after trim");
+        assert!(!store.new_list(""), "empty");
+        assert!(!store.new_list("   "), "blank");
+        assert_eq!(names(&store), before, "rejected names never mutate");
+        assert_eq!(store.current_index(), 0);
     }
 }
