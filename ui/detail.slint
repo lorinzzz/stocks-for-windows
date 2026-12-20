@@ -44,69 +44,130 @@ component MoreGlyph inherits Rectangle {
     }
 }
 
+// Right-hand story thumbnail: the decoded image when the feed had one,
+// otherwise a deterministic muted gradient tile with the publisher's initial.
+// Purely visual - it never takes input, so the card TouchArea still owns the
+// whole card.
+component NewsThumb inherits Rectangle {
+    in property <image> thumb;
+    in property <bool> has-thumb;
+    in property <int> tile-index;
+    in property <string> initial;
+    // Keep the length in sync with news::TILE_PALETTE_LEN (Rust picks the
+    // index from the publisher name with a stable hash).
+    private property <[color]> tile-colors: [
+        #4A5A78, #7A5A3C, #4E6B4E, #6A4E72,
+        #7A4A4A, #3F6062, #705A3A, #4A5270
+    ];
+    private property <color> tile-base:
+        root.tile-colors[mod(max(0, root.tile-index), root.tile-colors.length)];
+
+    border-radius: 10px;
+    clip: true;
+    background: @linear-gradient(135deg,
+        root.tile-base 0%,
+        root.tile-base.darker(0.42) 100%);
+
+    if root.has-thumb : Image {
+        width: 100%;
+        height: 100%;
+        source: root.thumb;
+        image-fit: cover;
+    }
+    if !root.has-thumb : Text {
+        width: 100%;
+        height: 100%;
+        text: root.initial;
+        font-family: Theme.font-display;
+        font-size: 30px;
+        font-weight: 800;
+        color: white.with-alpha(0.88);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 component NewsCard inherits Rectangle {
     in property <string> publisher;
     in property <string> headline;
     in property <string> meta;
+    in property <image> thumb;
+    in property <bool> has-thumb;
+    in property <int> tile-index;
+    in property <string> tile-initial;
     callback opened();
 
     background: Theme.elevated-card;
     border-radius: 12px;
     height: story.preferred-height;
 
-    story := VerticalLayout {
+    story := HorizontalLayout {
         padding-left: 16px;
-        padding-right: 16px;
+        padding-right: 12px;
         padding-top: 12px;
         padding-bottom: 12px;
-        spacing: 4px;
+        spacing: 12px;
 
-        Text {
-            text: "News+";
-            font-family: Theme.font-text;
-            font-size: 13px;
-            font-weight: 800;
-            color: Theme.loss;
-        }
-        Text {
-            text: root.publisher.to-uppercase();
-            font-family: Theme.font-text;
-            font-size: 11px;
-            font-weight: 600;
-            letter-spacing: 0.6px;
-            color: Theme.text-secondary;
-            overflow: elide;
-        }
-        Text {
-            text: root.headline;
-            font-family: Theme.font-display;
-            font-size: 17px;
-            font-weight: 700;
-            color: Theme.text-primary;
-            wrap: word-wrap;
-            max-lines: 2;
-            overflow: elide;
-        }
-        HorizontalLayout {
-            spacing: 6px;
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 4px;
+
             Text {
-                text: root.meta;
+                text: "News+";
                 font-family: Theme.font-text;
-                font-size: 12px;
+                font-size: 13px;
+                font-weight: 800;
+                color: Theme.loss;
+            }
+            Text {
+                text: root.publisher.to-uppercase();
+                font-family: Theme.font-text;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.6px;
                 color: Theme.text-secondary;
-                horizontal-stretch: 1;
                 overflow: elide;
             }
-            // Ellipsis affordance at the card's bottom-right (no thumbnail in v1).
-            // U+2026, not U+22EF: Segoe UI Variable has no glyph for the latter.
             Text {
-                text: "…";
-                font-family: Theme.font-text;
-                font-size: 14px;
+                text: root.headline;
+                font-family: Theme.font-display;
+                font-size: 17px;
                 font-weight: 700;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+                max-lines: 3;
+                overflow: elide;
             }
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.meta;
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                // U+2026, not U+22EF: Segoe UI Variable has no glyph for the latter.
+                Text {
+                    text: "…";
+                    font-family: Theme.font-text;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Apple's cards inset a rounded thumbnail on the right, full height.
+        NewsThumb {
+            width: 108px;
+            vertical-stretch: 1;
+            thumb: root.thumb;
+            has-thumb: root.has-thumb;
+            tile-index: root.tile-index;
+            initial: root.tile-initial;
         }
     }
 
@@ -637,6 +698,10 @@ export component DetailPane inherits Rectangle {
                     publisher: item.publisher;
                     headline: item.title;
                     meta: item.published;
+                    thumb: item.thumb;
+                    has-thumb: item.has-thumb;
+                    tile-index: item.tile-index;
+                    tile-initial: item.tile-initial;
                     opened => { root.news-opened(item.url, item.title, item.publisher); }
                 }
             }
