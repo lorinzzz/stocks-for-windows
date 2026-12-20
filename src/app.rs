@@ -10,6 +10,7 @@
 //!   300s otherwise; a 30s slint::Timer checks the deadline.
 
 use crate::cli::LaunchArgs;
+use crate::data::news;
 use crate::data::search;
 use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
@@ -23,7 +24,7 @@ use slint::{
 };
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -41,6 +42,27 @@ enum Request {
     Series(String, ChartRange),
     Search(String, u64),
     News(String),
+}
+
+/// One headline prepared on the quote worker as plain (Send) data. Slint
+/// values - above all `Image` - are built from this on the UI thread only.
+#[derive(Clone)]
+struct NewsPrepared {
+    title: String,
+    publisher: String,
+    published: String,
+    url: String,
+    image_url: Option<String>,
+    image_path: Option<PathBuf>,
+    tile_index: usize,
+    tile_initial: String,
+}
+
+/// Thumbnail download job handed to the dedicated thumbnail worker, so slow
+/// image hosts never block quote refreshes on the main worker.
+struct ThumbJob {
+    symbol: String,
+    items: Vec<NewsPrepared>,
 }
 
 fn now_ms() -> i64 {
@@ -336,6 +358,48 @@ fn set_search_results(app: &MainWindow, prepared: Vec<RowPrepared>) {
     app.set_search_results(model);
 }
 
+/// Convert one prepared headline to the Slint model type. Runs on the UI
+/// thread: `Image` is not `Send`, so thumbnails are decoded here from the
+/// paths the thumbnail worker cached.
+fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
+    let thumb = item
+        .image_path
+        .as_deref()
+        .and_then(|path| slint::Image::load_from_path(path).ok())
+        .unwrap_or_default();
+    let size = thumb.size();
+    let has_thumb = size.width > 0 && size.height > 0;
+    crate::NewsItem {
+        title: item.title.as_str().into(),
+        publisher: item.publisher.as_str().into(),
+        published: item.published.as_str().into(),
+        url: item.url.as_str().into(),
+        thumb,
+        has_thumb,
+        tile_index: item.tile_index as i32,
+        tile_initial: item.tile_initial.as_str().into(),
+    }
+}
+
+fn apply_news(app: &MainWindow, items: &[NewsPrepared]) {
+    let model: Vec<crate::NewsItem> = items.iter().map(into_news_item).collect();
+    app.set_detail_news(ModelRc::new(VecModel::from(model)));
+}
+
+/// True when the news model on screen is still the feed these items came
+/// from (same headlines in the same order) - guards late thumbnail results
+/// against a symbol switch and back.
+fn news_feed_matches(app: &MainWindow, items: &[NewsPrepared]) -> bool {
+    let current = app.get_detail_news();
+    current.row_count() == items.len()
+        && (0..items.len()).all(|i| {
+            current
+                .row_data(i)
+                .map(|shown| shown.url.as_str() == items[i].url)
+                .unwrap_or(false)
+        })
+}
+
 fn update_detail_header(app: &MainWindow, q: &QuoteSnapshot) {
     let display = session::row_display(q, ChangeMode::default());
     app.set_detail_name(q.name.clone().into());
@@ -550,6 +614,37 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Latest search generation: keystroke N is only worth fetching or
     // applying if no newer keystroke has arrived meanwhile.
     let search_seq = Arc::new(AtomicU64::new(0));
+    let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
+
+    // Dedicated thumbnail worker: downloads run off both the UI thread and
+    // the quote worker (a slow image host must never delay quotes). Results
+    // are applied back on the UI thread via invoke_from_event_loop.
+    {
+        let weak = app.as_weak();
+        let cache_dir = news::default_thumb_cache_dir().unwrap_or_else(std::env::temp_dir);
+        std::thread::spawn(move || {
+            let client = search::default_client();
+            let cache = news::ThumbCache::new(cache_dir);
+            while let Ok(job) = thumb_rx.recv() {
+                let mut items = job.items;
+                for item in &mut items {
+                    if let Some(url) = item.image_url.as_deref() {
+                        item.image_path = news::fetch_thumb(&client, &cache, url);
+                    }
+                }
+                let symbol = job.symbol;
+                let weak = weak.clone();
+                let _ = invoke_from_event_loop(move || {
+                    let app = weak.unwrap();
+                    if app.get_selected_symbol().to_string() == symbol
+                        && news_feed_matches(&app, &items)
+                    {
+                        apply_news(&app, &items);
+                    }
+                });
+            }
+        });
+    }
 
     // Seed the sidebar with placeholders in store order (row i == symbol i).
     // The display sort starts at Manual, so store order == display order
@@ -1365,6 +1460,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
     let search_seq_w = search_seq.clone();
+    let thumb_tx_w = thumb_tx.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         while let Ok(req) = rx.recv() {
@@ -1469,24 +1565,38 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     }
                 }
                 Request::News(symbol) => {
-                    let items = crate::data::news::fetch_news(&search_client, &symbol);
-                    let model: Vec<crate::NewsItem> = items
+                    let items = news::fetch_news(&search_client, &symbol);
+                    let prepared: Vec<NewsPrepared> = items
                         .into_iter()
-                        .map(|n| crate::NewsItem {
-                            title: n.title.into(),
-                            publisher: n.publisher.into(),
-                            published: n.published.into(),
-                            url: n.url.into(),
+                        .map(|n| NewsPrepared {
+                            tile_index: news::tile_index(&n.publisher),
+                            tile_initial: news::tile_initial(&n.publisher),
+                            title: n.title,
+                            publisher: n.publisher,
+                            published: n.published,
+                            url: n.url,
+                            image_url: n.image,
+                            image_path: None,
                         })
                         .collect();
+
+                    // Text first (never waits on thumbnails)...
+                    let needs_thumbs = prepared.iter().any(|item| item.image_url.is_some());
                     let weak = weak.clone();
+                    let ui_items = prepared.clone();
+                    let ui_symbol = symbol.clone();
                     let _ = invoke_from_event_loop(move || {
                         let app = weak.unwrap();
                         // Ignore a late response for a symbol no longer shown.
-                        if app.get_selected_symbol().to_string() == symbol {
-                            app.set_detail_news(ModelRc::new(VecModel::from(model)));
+                        if app.get_selected_symbol().to_string() == ui_symbol {
+                            apply_news(&app, &ui_items);
                         }
                     });
+
+                    // ...then let the thumbnail worker fill in images.
+                    if needs_thumbs {
+                        thumb_tx_w.send(ThumbJob { symbol, items: prepared }).ok();
+                    }
                 }
                 Request::Search(query, seq) => {
                     // A newer keystroke superseded this one while it waited in
