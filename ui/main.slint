@@ -82,6 +82,7 @@ export component MainWindow inherits Window {
 
     // --- UI -> Rust ---
     callback row-selected(int);
+    callback row-reordered(string, int);    // drag a watchlist row (symbol, target display index)
     callback remove-requested(int);
     callback range-selected(int);
     callback custom-range-dragged(int, int);   // series indices from a chart drag
@@ -123,9 +124,13 @@ export component MainWindow inherits Window {
             market-status: root.market-status;
             rows: root.rows;
             selected-index: root.selected-index;
+            // Drag-to-reorder only applies to the manual order; with a
+            // display sort active the rows don't reflect the persisted order.
+            drag-enabled: root.sort-key == 0;
             search-open: root.search-open;
             search-results: root.search-results;
             row-selected(i) => { root.row-selected(i); }
+            row-reordered(symbol, target) => { root.row-reordered(symbol, target); }
             remove-requested(i) => { root.remove-requested(i); }
             search-clicked => { root.search-open = true; }
             search-exited => { root.search-open = false; root.search-close(); }

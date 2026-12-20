@@ -229,6 +229,25 @@ impl WatchlistStore {
         true
     }
 
+    /// Move `symbol` to the manual position currently held by `target`.
+    ///
+    /// Both ends are resolved by NAME, which is what drag-and-drop needs: the
+    /// sidebar rows can be display-sorted, so a row index does not identify a
+    /// symbol. Returns false when either symbol is missing or the move is a
+    /// no-op.
+    pub fn move_symbol_to(&mut self, list_index: usize, symbol: &str, target: &str) -> bool {
+        let Some(list) = self.lists.get(list_index) else {
+            return false;
+        };
+        let Some(from) = list.symbols.iter().position(|s| s == symbol) else {
+            return false;
+        };
+        let Some(to) = list.symbols.iter().position(|s| s == target) else {
+            return false;
+        };
+        self.move_symbol(list_index, from, to)
+    }
+
     /// Whether a list with this name already exists (case-insensitive,
     /// surrounding whitespace ignored).
     pub fn contains_list(&self, name: &str) -> bool {
@@ -626,6 +645,68 @@ mod tests {
         assert!(store.move_symbol(1, 1, 0));
         assert_eq!(store.lists()[1].symbols, vec!["ORCL", "AMD"]);
         assert_eq!(store.lists()[0].symbols, union_before);
+    }
+
+    /// Drag-and-drop move semantics: up, down, no-op, out-of-range, and the
+    /// reordered list surviving a save/load round trip.
+    #[test]
+    fn move_symbol_up_down_noop_out_of_range_and_persist() {
+        let (dir, mut store) = seeded("move-persist");
+
+        // Up: NVDA (2) to 1.
+        assert!(store.move_symbol(0, 2, 1));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["AAPL", "NVDA", "MSFT", "TSLA", "^GSPC", "^IXIC"]
+        );
+
+        // Down: NVDA (1) past MSFT and TSLA to 3.
+        assert!(store.move_symbol(0, 1, 3));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["AAPL", "MSFT", "TSLA", "NVDA", "^GSPC", "^IXIC"]
+        );
+
+        // No-op and out-of-range moves leave the order untouched.
+        let before = store.lists()[0].symbols.clone();
+        assert!(!store.move_symbol(0, 2, 2), "no-op");
+        assert!(!store.move_symbol(0, before.len(), 0), "from out of range");
+        assert!(!store.move_symbol(0, 0, before.len()), "to out of range");
+        assert!(!store.move_symbol(4, 0, 1), "bad list index");
+        assert_eq!(store.lists()[0].symbols, before);
+
+        // Persistence round trip: the reloaded list keeps the new order.
+        store.save().expect("save must succeed");
+        let reloaded = WatchlistStore::with_path(dir.watchlist_file());
+        assert_eq!(reloaded.lists()[0].symbols, before);
+    }
+
+    /// The drag path resolves both ends by symbol name (row indices shift
+    /// under a display sort), so the by-name helper gets its own semantics.
+    #[test]
+    fn move_symbol_to_resolves_both_ends_by_name() {
+        let (_dir, mut store) = seeded("move-by-name");
+
+        // Down: AAPL onto TSLA lands in TSLA's old slot.
+        assert!(store.move_symbol_to(0, "AAPL", "TSLA"));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["MSFT", "NVDA", "TSLA", "AAPL", "^GSPC", "^IXIC"]
+        );
+
+        // Up: AAPL back onto MSFT (now first) lands above it.
+        assert!(store.move_symbol_to(0, "AAPL", "MSFT"));
+        assert_eq!(
+            store.lists()[0].symbols,
+            vec!["AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC"]
+        );
+
+        // Unknown names, a self-target and a bad list index are rejected.
+        assert!(!store.move_symbol_to(0, "NOPE", "MSFT"));
+        assert!(!store.move_symbol_to(0, "AAPL", "NOPE"));
+        assert!(!store.move_symbol_to(0, "AAPL", "AAPL"), "no-op");
+        assert!(!store.move_symbol_to(9, "AAPL", "MSFT"), "bad list index");
+        assert_eq!(store.lists()[0].symbols.len(), 6);
     }
 
     #[test]

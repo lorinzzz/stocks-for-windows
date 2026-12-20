@@ -4,6 +4,9 @@ import { ControlMark } from "control-mark.slint";
 import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
 
+// Where the insertion indicator is drawn while a watchlist row is dragged.
+enum DropSide { none, above, below }
+
 component CloseButton inherits TouchArea {
     width: 24px;
     height: 24px;
@@ -24,10 +27,33 @@ component CloseButton inherits TouchArea {
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
     in property <bool> is-selected;
+    // Drag-to-reorder state, owned by Sidebar:
+    // - drag-enabled is false while a display sort other than Manual is
+    //   active (the sorted rows no longer describe the persisted order, so a
+    //   drop position would be ambiguous; the gesture is ignored instead of
+    //   silently switching the sort back to Manual).
+    // - dragging lifts this row (elevated pill + shadow).
+    // - drop-side draws the insertion line above/below this row.
+    in property <bool> drag-enabled: true;
+    in property <bool> dragging: false;
+    in property <DropSide> drop-side: DropSide.none;
     callback select();
     callback remove();
     callback change-mode();
     callback context-menu();
+    callback drag-started();
+    callback drag-moved(length);
+    callback drag-finished();
+    callback drag-cancelled();
+
+    // Pointer gesture state for drag-to-reorder. A ~6px movement threshold
+    // keeps plain clicks (select) and right-clicks (context menu) untouched.
+    private property <length> press-y: 0px;
+    private property <length> drag-delta: 0px;
+    private property <bool> tracking: false;
+    private property <bool> drag-active: false;
+    // Set once a drag begins: the release that ends it must not also select.
+    private property <bool> suppress-click: false;
 
     height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
@@ -39,15 +65,42 @@ component WatchRow inherits Rectangle {
 
     // Selection/hover pill: symmetric 8px margins, leaving room inside the
     // right edge for the small circular remove control (Apple keeps it in
-    // the row, not floating outside the bubble).
+    // the row, not floating outside the bubble). While dragging, the pill
+    // turns into a lifted card: elevated fill, accent outline and a drop
+    // shadow so the row reads as picked up.
     Rectangle {
         x: 8px;
         width: parent.width - 16px;
         height: parent.height - 6px;
         border-radius: 10px;
-        background: root.is-selected ? Theme.selection-fill
+        background: root.dragging ? Theme.elevated-card
+            : root.is-selected ? Theme.selection-fill
             : row-touch.has-hover ? Theme.elevated-card : transparent;
+        border-width: root.dragging ? 1px : 0px;
+        border-color: Theme.accent;
+        drop-shadow-blur: root.dragging ? 14px : 0px;
+        drop-shadow-color: root.dragging ? #000000B0 : transparent;
+        drop-shadow-offset-y: root.dragging ? 5px : 0px;
         animate background { duration: 120ms; }
+    }
+
+    // Insertion indicator: a 2px accent line (plus a leading dot) marking
+    // where the dragged row lands if it is dropped now.
+    if root.drop-side != DropSide.none : Rectangle {
+        x: 14px;
+        y: root.drop-side == DropSide.above ? 0px : parent.height - 2px;
+        width: parent.width - 28px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+        Rectangle {
+            x: -3px;
+            y: -2px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.accent;
+        }
     }
 
     // The host supplies a 100×100 polyline. Draw the baseline separately so
@@ -133,13 +186,46 @@ component WatchRow inherits Rectangle {
     }
 
     row-touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.select(); }
-        // Right-click opens the compact row context menu (Slint 1.19
-        // TouchArea.pointer-event; clicked above stays left-button only).
+        mouse-cursor: root.drag-active ? grabbing : pointer;
+        clicked => {
+            // A release that ended a drag must not also select the row; a
+            // plain click (no threshold crossed) still selects as before.
+            if (!root.suppress-click) { root.select(); }
+        }
+        // Drag-to-reorder gesture. Position is not part of PointerEvent, so
+        // the delta comes from this TouchArea's local mouse-y (updated for
+        // every pointer move while the press is grabbed, even outside the
+        // row). Right-click stays the context-menu trigger.
         pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.context-menu();
+            if (ev.kind == PointerEventKind.down) {
+                if (ev.button == PointerEventButton.right) {
+                    root.context-menu();
+                } else if (ev.button == PointerEventButton.left) {
+                    root.press-y = self.mouse-y;
+                    root.drag-delta = 0px;
+                    root.tracking = true;
+                    root.suppress-click = false;
+                }
+            } else if (ev.kind == PointerEventKind.move && root.tracking) {
+                root.drag-delta = self.mouse-y - root.press-y;
+                if (!root.drag-active && root.drag-enabled && abs(root.drag-delta) >= 6px) {
+                    root.drag-active = true;
+                    root.suppress-click = true;
+                    root.drag-started();
+                }
+                if (root.drag-active) {
+                    root.drag-moved(root.drag-delta);
+                }
+            } else if (ev.kind == PointerEventKind.up && root.tracking) {
+                if (root.drag-active) { root.drag-finished(); }
+                root.tracking = false;
+                root.drag-active = false;
+                root.drag-delta = 0px;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                if (root.drag-active) { root.drag-cancelled(); }
+                root.tracking = false;
+                root.drag-active = false;
+                root.drag-delta = 0px;
             }
         }
 
@@ -193,11 +279,27 @@ export component Sidebar inherits Rectangle {
     callback watchlist-menu-clicked();
     // Right-click or the hover ⋯ on a watchlist row (row index).
     callback row-context-menu(int);
+    // Drag-to-reorder finished: (dragged symbol, target DISPLAY index).
+    // Rust resolves the target index to a symbol again before touching the
+    // store, because a quote refresh can reorder rows mid-gesture.
+    callback row-reordered(string, int);
     // WP7 tab shortcuts (routed from the global key capture below)
     callback new-tab-requested();
     callback close-tab-requested();
     callback window-menu-requested();
     callback save-story-requested();
+
+    // Drag-to-reorder is enabled only in Manual sort: main.slint passes
+    // drag-enabled = sort-key == 0. Under any display sort the rows are
+    // ordered by value, so a drop position would not describe the persisted
+    // manual order; we ignore the gesture rather than silently switching
+    // back to Manual (that would surprise the user mid-click).
+    in property <bool> drag-enabled: true;
+    private property <int> drag-index: -1;
+    private property <int> drag-target: -1;
+    // WatchRow height (90px above) is the row pitch used to translate the
+    // pointer delta into a target row. Keep in sync with WatchRow.height.
+    private property <length> row-pitch: 90px;
 
     width: 260px;
     background: Theme.panel-bg;
@@ -207,6 +309,30 @@ export component Sidebar inherits Rectangle {
         input.x = 0px;
         root.search-query-changed("");
     }
+
+    // Translate the pointer delta into the row the dragged row would land on.
+    // Rounding to the nearest row flips the target once the pointer crosses
+    // half a row, matching the insertion line.
+    function update-drag(delta: length) {
+        if (root.drag-index < 0) { return; }
+        root.drag-target = (root.drag-index + round(delta / root.row-pitch))
+            .clamp(0, root.rows.length - 1);
+    }
+    function finish-drag() {
+        if (root.drag-index >= 0 && root.drag-target >= 0
+            && root.drag-target != root.drag-index
+            && root.drag-index < root.rows.length) {
+            root.row-reordered(root.rows[root.drag-index].symbol, root.drag-target);
+        }
+        root.cancel-drag();
+    }
+    function cancel-drag() {
+        root.drag-index = -1;
+        root.drag-target = -1;
+    }
+    // A refresh replaces the rows model mid-gesture; abandon the drag rather
+    // than leave a stale indicator pointing at a recycled row.
+    changed rows => { root.cancel-drag(); }
 
     init => { key-scope.focus(); }
     changed search-open => {
@@ -482,6 +608,12 @@ export component Sidebar inherits Rectangle {
                     for row[i] in root.rows : WatchRow {
                         row-data: row;
                         is-selected: i == root.selected-index;
+                        drag-enabled: root.drag-enabled;
+                        dragging: root.drag-index == i;
+                        drop-side: root.drag-target < 0 || i != root.drag-target ? DropSide.none
+                            : root.drag-target > root.drag-index ? DropSide.below
+                            : root.drag-target < root.drag-index ? DropSide.above
+                            : DropSide.none;
                         select => {
                             key-scope.focus();
                             root.row-selected(i);
@@ -489,6 +621,13 @@ export component Sidebar inherits Rectangle {
                         remove => { root.remove-requested(i); }
                         change-mode => { root.change-mode-clicked(); }
                         context-menu => { root.row-context-menu(i); }
+                        drag-started => {
+                            root.drag-index = i;
+                            root.drag-target = i;
+                        }
+                        drag-moved(delta) => { root.update-drag(delta); }
+                        drag-finished => { root.finish-drag(); }
+                        drag-cancelled => { root.cancel-drag(); }
                     }
                 }
                 if !root.search-open && root.rows.length == 0 : Text {
