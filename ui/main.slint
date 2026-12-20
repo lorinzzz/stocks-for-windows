@@ -67,6 +67,10 @@ export component MainWindow inherits Window {
     in-out property <string> row-menu-symbol;
     in-out property <int> row-menu-index: -1;
     in-out property <bool> window-menu-open: false;
+    // Where the shared window menu drops: under the sidebar capsule or the
+    // detail header's ⋯ button, whichever opened it.
+    in-out property <length> window-menu-x: 202px;
+    in-out property <length> window-menu-y: 35px;
     // WP7: ticker-symbol tabs (per-tab selected symbol; the strip renders
     // above the sidebar/detail split).
     in-out property <[TabData]> tabs;
@@ -107,17 +111,8 @@ export component MainWindow inherits Window {
     callback tab-closed(int);
     callback new-tab-opened();
 
-    VerticalLayout {
-        Tabs {
-            tabs: root.tabs;
-            active-tab: root.active-tab;
-            tab-selected(i) => { root.active-tab = i; root.tab-selected(i); }
-            tab-closed(i) => { root.tab-closed(i); }
-            new-tab-clicked => { root.new-tab-opened(); }
-        }
-
-        HorizontalLayout {
-            Sidebar {
+    HorizontalLayout {
+        Sidebar {
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
             rows: root.rows;
@@ -139,11 +134,22 @@ export component MainWindow inherits Window {
             }
             new-tab-requested => { root.new-tab-opened(); }
             close-tab-requested => { root.tab-closed(root.active-tab); }
-            window-menu-requested => { root.window-menu-open = true; }
+            window-menu-requested => { root.window-menu-x = 202px; root.window-menu-y = 35px; root.window-menu-open = true; }
             save-story-requested => { root.save-story-requested(); }
         }
 
-        DetailPane {
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            Tabs {
+                tabs: root.tabs;
+                active-tab: root.active-tab;
+                tab-selected(i) => { root.active-tab = i; root.tab-selected(i); }
+                tab-closed(i) => { root.tab-closed(i); }
+                new-tab-clicked => { root.new-tab-opened(); }
+            }
+
+            DetailPane {
             symbol: root.selected-symbol;
             name: root.detail-name;
             exchange-currency: root.detail-exchange;
@@ -158,7 +164,7 @@ export component MainWindow inherits Window {
             news: root.detail-news;
             news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             share-clicked => { root.share-clicked(); }
-            more-clicked => { root.window-menu-open = !root.window-menu-open; }
+            more-clicked => { root.window-menu-x = root.width - 220px; root.window-menu-y = 90px; root.window-menu-open = !root.window-menu-open; }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;
@@ -245,10 +251,10 @@ export component MainWindow inherits Window {
 
     if root.window-menu-open : WindowMenu {
         open: root.window-menu-open;
-        // Drop from the ⋯⌄ capsule in the watchlist header (x 202-246,
-        // y 173-197), not from under the search field.
-        x: 202px;
-        y: 200px;
+        // Anchored by whichever control opened it (sidebar capsule or the
+        // detail header's ⋯ button).
+        x: root.window-menu-x;
+        y: root.window-menu-y;
         dismissed => { root.window-menu-open = false; }
         new-window => { root.window-menu-open = false; root.new-window-requested(); }
         new-tab => { root.window-menu-open = false; root.new-tab-opened(); }
