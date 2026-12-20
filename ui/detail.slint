@@ -108,10 +108,15 @@ component NewsCard inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        card-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.opened(); }
-        }
+    }
+
+    // Whole-card click target as a sibling of the layout: inside a
+    // VerticalLayout a TouchArea has no preferred height and collapses to 0px.
+    card-touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.opened(); }
     }
 }
 
@@ -187,6 +192,7 @@ export component DetailPane inherits Rectangle {
     callback range-selected(int);
     callback news-opened(string, string, string);   // url, title, publisher
     callback share-clicked();
+    callback more-clicked();
 
     private property <[string]> range-labels: [
         "1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "2Y", "5Y", "10Y", "ALL"
@@ -213,12 +219,17 @@ export component DetailPane inherits Rectangle {
         return 1px + (plot.width - 2px) * max(0, i) / max(1, root.series.length - 1);
     }
 
+    // Snap to whole logical pixels: a 1px hairline at a fractional offset
+    // covers two device rows at partial opacity and renders blurred.
+    pure function snap(v: length) -> length {
+        return round(v / 1px) * 1px;
+    }
     // The bridge emits evenly spaced ticks, with the price ticks ordered low to high.
     pure function tick-x(i: int) -> length {
-        return plot.width * i / max(1, root.x-count - 1);
+        return root.snap(plot.width * i / max(1, root.x-count - 1));
     }
     pure function tick-y(i: int) -> length {
-        return plot.height * (1 - i / max(1, root.y-count - 1));
+        return root.snap(plot.height * (1 - i / max(1, root.y-count - 1)));
     }
 
     private property <bool> hovering: plot-ta.has-hover && root.series.length > 0
@@ -229,8 +240,8 @@ export component DetailPane inherits Rectangle {
 
     // Match path_commands' 2-decimal coordinates in a 100x100 viewbox. Slint
     // insets the fitted path by half the stroke width on each side.
-    private property <length> cross-x: 1px + (plot.width - 2px)
-        * round(10000 * root.hover-index / max(1, root.series.length - 1)) / 10000;
+    private property <length> cross-x: root.snap(1px + (plot.width - 2px)
+        * round(10000 * root.hover-index / max(1, root.series.length - 1)) / 10000);
 
     // point-at takes distance along the line, not candle index. Bisect the
     // monotone x coordinate on Slint's cached path to get the actual drawn y,
@@ -322,7 +333,15 @@ export component DetailPane inherits Rectangle {
                                 clicked => { root.share-clicked(); }
                             }
                         }
-                        HeaderButton { MoreGlyph { } }
+                        HeaderButton {
+                            MoreGlyph { }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                accessible-role: button;
+                                accessible-label: "More actions";
+                                clicked => { root.more-clicked(); }
+                            }
+                        }
                     }
                     HorizontalLayout {
                         height: 24px;
@@ -375,7 +394,7 @@ export component DetailPane inherits Rectangle {
 
         // Share the same strip so the plot never moves when hover begins.
         Rectangle {
-            height: 52px;
+            height: 40px;
             if !root.hovering : Rectangle {
                 width: parent.width - 2 * root.inset;
                 for label[i] in root.range-labels : Rectangle {
@@ -464,11 +483,14 @@ export component DetailPane inherits Rectangle {
                     fill: @linear-gradient(180deg, root.trend.with-alpha(0.22) 0%,
                         root.trend.with-alpha(0) 100%);
                 }
+                // Previous-close baseline: dotted on 1D only (Apple's
+                // convention); longer ranges use the plain bottom axis line.
                 for i in floor(plot.width / 6px) : Rectangle {
                     x: i * 6px;
                     y: plot.height - 1px;
                     width: 2px;
                     height: 1px;
+                    visible: root.range-index == 0;
                     background: Theme.text-secondary.with-alpha(0.65);
                 }
                 line := Path {
@@ -544,9 +566,11 @@ export component DetailPane inherits Rectangle {
                 text: root.axis-labels[i];
                 x: plot.x + plot.width + 6px;
                 width: root.gutter - 6px;
-                y: root.tick-y(i) - self.height / 2;
+                // One size for the whole axis; clamp so the first/last labels
+                // stay inside the plot instead of spilling into the strips.
+                y: (root.tick-y(i) - self.height / 2).clamp(0px, plot.height - self.height);
                 font-family: Theme.font-text;
-                font-size: self.text.character-count > 9 ? 12px : 14px;
+                font-size: 14px;
                 font-weight: 600;
                 color: Theme.text-primary;
                 horizontal-alignment: right;
@@ -572,9 +596,11 @@ export component DetailPane inherits Rectangle {
         Rectangle {
             height: root.volume-bars.length > 0 ? 18px : 0px;
             for volume[i] in root.volume-bars : Rectangle {
-                x: root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1);
+                // 1px bars: at a ~1.6px pitch a 2px bar overlaps its neighbour
+                // and the strip reads as a dotted line instead of bars.
+                x: root.snap(root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1));
                 y: parent.height - self.height;
-                width: 2px;
+                width: 1px;
                 height: volume.clamp(0, 1) * parent.height;
                 background: Theme.text-secondary.with-alpha(0.4);
             }

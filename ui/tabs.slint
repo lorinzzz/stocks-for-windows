@@ -43,7 +43,7 @@ component TabItem inherits Rectangle {
         width: parent.width - 8px;
         height: 24px;
         border-radius: 7px;
-        background: root.is-active ? Theme.elevated-card
+        background: root.is-active ? Theme.elevated-card.brighter(0.22)
             : touch.has-hover ? Theme.elevated-card.transparentize(0.55)
             : transparent;
         animate background { duration: 120ms; }
@@ -55,7 +55,9 @@ component TabItem inherits Rectangle {
 
         label := Text {
             x: 10px;
-            width: parent.width - (touch.has-hover ? 38px : 20px);
+            // Reserve the close zone always, so the label does not jump
+            // 9px left when the hover close disc appears.
+            width: parent.width - 38px;
             horizontal-alignment: center;
             text: root.title;
             font-family: Theme.font-text;
@@ -68,6 +70,7 @@ component TabItem inherits Rectangle {
 
         close-disc := Rectangle {
             x: parent.width - 26px;
+            y: (parent.height - self.height) / 2;
             width: 16px;
             height: 16px;
             border-radius: 8px;
@@ -99,7 +102,7 @@ component TabItem inherits Rectangle {
     // Hairline divider between tabs (Apple's thin separators), centered in
     // the strip and never after the last tab.
     if !root.is-last : Rectangle {
-        x: parent.width - 1px;
+        x: round((parent.width - 1px) / 1px) * 1px;
         y: (parent.height - 16px) / 2;
         width: 1px;
         height: 16px;

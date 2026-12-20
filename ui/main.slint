@@ -158,6 +158,7 @@ export component MainWindow inherits Window {
             news: root.detail-news;
             news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             share-clicked => { root.share-clicked(); }
+            more-clicked => { root.window-menu-open = !root.window-menu-open; }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;
@@ -206,7 +207,9 @@ export component MainWindow inherits Window {
     if root.row-menu-open : RowContextMenu {
         open: root.row-menu-open;
         x: 232px;
-        y: (150px + root.row-menu-index * 90px)
+        // Rows start at y=206 (tabs 38 + search 56 + news 70 + header 42);
+        // anchoring at 150 opened the menu one row above the clicked row.
+        y: (206px + root.row-menu-index * 90px)
             .clamp(40px, max(40px, root.height - 110px));
         symbol: root.row-menu-symbol;
         dismissed => { root.row-menu-open = false; }
@@ -242,8 +245,10 @@ export component MainWindow inherits Window {
 
     if root.window-menu-open : WindowMenu {
         open: root.window-menu-open;
-        x: 240px;
-        y: 56px;
+        // Drop from the ⋯⌄ capsule in the watchlist header (x 202-246,
+        // y 173-197), not from under the search field.
+        x: 202px;
+        y: 200px;
         dismissed => { root.window-menu-open = false; }
         new-window => { root.window-menu-open = false; root.new-window-requested(); }
         new-tab => { root.window-menu-open = false; root.new-tab-opened(); }

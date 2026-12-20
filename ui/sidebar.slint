@@ -269,7 +269,7 @@ export component Sidebar inherits Rectangle {
                     height: 34px;
                     border-radius: self.height / 2;
                     background: Theme.elevated-card;
-                    border-width: root.search-open ? 2px : 1px;
+                    border-width: 1px;
                     border-color: root.search-open ? Theme.accent : Theme.separator;
 
                     TouchArea {
@@ -390,7 +390,7 @@ export component Sidebar inherits Rectangle {
                     color: Theme.text-primary;
                 }
                 Text {
-                    text: "From  News";
+                    text: "From News";
                     font-family: Theme.font-text;
                     font-size: 12px;
                     color: Theme.text-secondary;
@@ -504,6 +504,8 @@ export component Sidebar inherits Rectangle {
                         private property <string> requested-symbol;
                         private property <string> requested-list;
                         SearchResultRow {
+                            x: 8px;
+                            width: parent.width - 16px;
                             result: result;
                             highlighted: parent.has-hover;
                             added: parent.requested-symbol == result.symbol
