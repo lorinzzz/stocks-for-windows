@@ -14,6 +14,7 @@ use crate::data::search;
 use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
+use crate::sort::{SortKey, SortState, sort_symbols};
 use crate::store::WatchlistStore;
 use crate::{ListCheck, MainWindow, PointData, RowData, StatItem, TabData};
 use slint::{
@@ -111,6 +112,25 @@ fn placeholder_row(symbol: &str) -> RowPrepared {
         currency: String::new(),
         added: false,
     }
+}
+
+/// Rows in DISPLAY order: the current watchlist's saved order arranged by the
+/// active display sort. `WatchlistStore` itself is never reordered here.
+fn build_rows(
+    store: &WatchlistStore,
+    snapshots: &HashMap<String, QuoteSnapshot>,
+    mode: ChangeMode,
+    sort: SortState,
+) -> Vec<RowPrepared> {
+    sort_symbols(&store.current().symbols, sort, snapshots)
+        .iter()
+        .map(|sym| {
+            snapshots
+                .get(sym)
+                .map(|q| prepare_row(q, mode))
+                .unwrap_or_else(|| placeholder_row(sym))
+        })
+        .collect()
 }
 
 struct SeriesPrepared {
@@ -291,9 +311,22 @@ fn into_row_data(p: RowPrepared) -> RowData {
 }
 
 fn set_rows(app: &MainWindow, prepared: Vec<RowPrepared>) {
+    // Selection is tracked by SYMBOL: a display sort (or a re-quote) moves
+    // rows around, so the highlight index is re-derived from the symbol here.
+    let selected = app.get_selected_symbol().to_string();
+    let selected_index = if selected.is_empty() {
+        -1
+    } else {
+        prepared
+            .iter()
+            .position(|p| p.symbol == selected)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    };
     let model: ModelRc<RowData> =
         ModelRc::new(VecModel::from(prepared.into_iter().map(into_row_data).collect::<Vec<_>>()));
     app.set_rows(model);
+    app.set_selected_index(selected_index);
 }
 
 fn set_search_results(app: &MainWindow, prepared: Vec<RowPrepared>) {
@@ -466,20 +499,13 @@ fn rebuild_rows(
     store: &Shared<WatchlistStore>,
     snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
     change_mode: &Shared<ChangeMode>,
+    sort: &Shared<SortState>,
 ) {
     let st = store.lock().unwrap();
     let mode = *change_mode.lock().unwrap();
+    let sort_state = *sort.lock().unwrap();
     let map = snapshots.lock().unwrap();
-    let prepared: Vec<RowPrepared> = st
-        .current()
-        .symbols
-        .iter()
-        .map(|sym| {
-            map.get(sym)
-                .map(|q| prepare_row(q, mode))
-                .unwrap_or_else(|| placeholder_row(sym))
-        })
-        .collect();
+    let prepared = build_rows(&st, &map, mode, sort_state);
     app.set_watchlist_name(st.current().name.clone().into());
     drop(map);
     drop(st);
@@ -501,6 +527,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         Arc::new(Mutex::new(HashMap::new()));
     // Global watchlist change display mode (FW2-D: cycles on badge click).
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
+    // Display sort for the current watchlist ("View > Sort Watchlist By").
+    // In-memory only: sorting never touches the persisted manual order.
+    let sort: Shared<SortState> = Arc::new(Mutex::new(SortState::default()));
     // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
     let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
     // Saved stories (our local equivalent of Apple's Save-to-News) and the
@@ -519,11 +548,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let (tx, rx) = mpsc::channel::<Request>();
 
     // Seed the sidebar with placeholders in store order (row i == symbol i).
-    // `--symbol` only changes what this window shows: the persisted list
-    // selection in the store is left untouched.
+    // The display sort starts at Manual, so store order == display order
+    // here. `--symbol` only changes what this window shows: the persisted
+    // list selection in the store is left untouched.
     {
         let st = store.lock().unwrap();
         app.set_watchlist_name(st.current().name.clone().into());
+        if let Some(sym) = st.current().symbols.first() {
+            app.set_selected_symbol(sym.as_str().into());
+        }
         let prepared: Vec<RowPrepared> = st
             .current()
             .symbols
@@ -601,7 +634,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
-        let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tabs = tabs.clone();
@@ -630,13 +662,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 return;
             }
             app.set_selected_index(i);
-            let symbol = {
-                let st = store.lock().unwrap();
-                st.current()
-                    .symbols
-                    .get(i.max(0) as usize)
-                    .cloned()
-            };
+            // Rows can be display-sorted, so `i` indexes the ROWS model, not
+            // the store order: resolve it to a symbol first.
+            let symbol = app
+                .get_rows()
+                .row_data(i.max(0) as usize)
+                .map(|row| row.symbol.to_string());
             let Some(symbol) = symbol else { return };
             app.set_selected_symbol(symbol.as_str().into());
             if let Some(q) = snapshots.lock().unwrap().get(&symbol) {
@@ -654,27 +685,36 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_remove_requested(move |i| {
             let app = weak.unwrap();
-            let mut st = store.lock().unwrap();
-            let list = st.current_index();
-            if let Some(sym) = st.current().symbols.get((i.max(0) as usize)).cloned() {
+            let idx = i.max(0) as usize;
+            // The sidebar index is a DISPLAY index: resolve it to a symbol.
+            let displayed = app.get_rows();
+            let Some(sym) = displayed.row_data(idx).map(|row| row.symbol.to_string())
+            else {
+                return;
+            };
+            let symbols = {
+                let mut st = store.lock().unwrap();
+                let list = st.current_index();
                 st.remove_symbol(list, &sym);
                 let _ = st.save();
-                // Keep a valid selection after removal.
-                let symbols = st.current().symbols.clone();
-                let new_sel = symbols
-                    .get((i.max(0) as usize).min(symbols.len().saturating_sub(1)))
-                    .cloned();
-                drop(st);
-                if let Some(sym) = new_sel {
-                    app.set_selected_symbol(sym.into());
-                }
-                tx.send(Request::Refresh(symbols)).ok();
-                rebuild_rows(&app, &store, &snapshots, &change_mode);
+                st.current().symbols.clone()
+            };
+            // Keep a valid selection: the neighbor in the displayed order.
+            let mut shown: Vec<String> = (0..displayed.row_count())
+                .filter_map(|j| displayed.row_data(j).map(|row| row.symbol.to_string()))
+                .collect();
+            shown.retain(|s| s != &sym);
+            match shown.get(idx.min(shown.len().saturating_sub(1))) {
+                Some(next) => app.set_selected_symbol(next.as_str().into()),
+                None => app.set_selected_symbol("".into()),
             }
+            tx.send(Request::Refresh(symbols)).ok();
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
     }
 
@@ -897,6 +937,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_remove_symbol_requested(move |symbol| {
@@ -909,7 +950,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 st.current().symbols.clone()
             };
             tx.send(Request::Refresh(symbols)).ok();
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
     }
 
@@ -925,7 +966,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Show the detail pane for a symbol (or the empty state) and refresh
     // the sidebar's selection highlight when the symbol is in the list.
     let show_symbol = |app: &MainWindow,
-                       store: &Shared<WatchlistStore>,
                        snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
                        quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
                        tx: &Sender<Request>,
@@ -936,14 +976,11 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             update_detail_header(&app, &q);
         }
         apply_cached_stats(app, symbol, quote_stats);
-        // Sidebar highlight follows the tab's symbol when it's in the list.
-        let idx = store
-            .lock()
-            .unwrap()
-            .current()
-            .symbols
-            .iter()
-            .position(|s| s == symbol);
+        // Sidebar highlight follows the tab's symbol in the DISPLAYED rows
+        // (the sort may have moved it).
+        let rows = app.get_rows();
+        let idx = (0..rows.row_count())
+            .find(|i| rows.row_data(*i).map(|r| r.symbol == symbol).unwrap_or(false));
         app.set_selected_index(idx.map(|i| i as i32).unwrap_or(-1));
         if !symbol.is_empty() {
             let range = range_at(app.get_selected_range());
@@ -956,7 +993,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let tabs = tabs.clone();
-        let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tx = tx.clone();
@@ -969,7 +1005,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let active = (t.len() - 1) as i32;
             drop(t);
             app.set_active_tab(active);
-            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
             sync_tabs(&app, &tabs, active);
         });
     }
@@ -978,7 +1014,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let tabs = tabs.clone();
-        let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tx = tx.clone();
@@ -989,13 +1024,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let idx = (i.max(0) as usize).min(t.len().saturating_sub(1));
             let symbol = t.get(idx).cloned().unwrap_or_default();
             drop(t);
-            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
         });
     }
 
     {
         let tabs = tabs.clone();
-        let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tx = tx.clone();
@@ -1006,14 +1040,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             t.push(String::new());
             let active = (t.len() - 1) as i32;
             drop(t);
-            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, "");
+            show_symbol(&app, &snapshots, &quote_stats, &tx, "");
             sync_tabs(&app, &tabs, active);
         });
     }
 
     {
         let tabs = tabs.clone();
-        let store = store.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tx = tx.clone();
@@ -1026,7 +1059,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 t[0] = String::new();
                 let active = 0;
                 drop(t);
-                show_symbol(&app, &store, &snapshots, &quote_stats, &tx, "");
+                show_symbol(&app, &snapshots, &quote_stats, &tx, "");
                 sync_tabs(&app, &tabs, active);
                 return;
             }
@@ -1035,7 +1068,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let active = (idx.min(t.len() - 1)) as i32;
             let symbol = t.get(active as usize).cloned().unwrap_or_default();
             drop(t);
-            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
             sync_tabs(&app, &tabs, active);
         });
     }
@@ -1065,6 +1098,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let weak = app.as_weak();
         app.on_change_mode_clicked(move || {
             let app = weak.unwrap();
@@ -1072,7 +1106,50 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let mut mode = change_mode.lock().unwrap();
                 *mode = mode.next();
             }
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+        });
+    }
+
+    // ---- Display sorting (View > Sort Watchlist By) ------------------------
+    // Entry point: the watchlist-name menu (ui/sidebar.slint header ->
+    // ui/menus.slint WatchlistMenu -> these callbacks). Sorting is display
+    // only; the store's manual order is never written here.
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
+        let weak = app.as_weak();
+        app.on_sort_key_selected(move |i| {
+            let app = weak.unwrap();
+            let (key, ascending) = {
+                let mut state = sort.lock().unwrap();
+                let key = SortKey::from_index(i.max(0) as usize);
+                if key != state.key {
+                    state.key = key;
+                    // Fresh key: start in its natural direction.
+                    state.ascending = key.default_ascending();
+                }
+                (state.key, state.ascending)
+            };
+            app.set_sort_key(key.index() as i32);
+            app.set_sort_ascending(ascending);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+        });
+    }
+
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
+        let weak = app.as_weak();
+        app.on_sort_direction_selected(move |ascending| {
+            let app = weak.unwrap();
+            sort.lock().unwrap().ascending = ascending;
+            app.set_sort_ascending(ascending);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
     }
 
@@ -1099,6 +1176,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_select_list(move |i| {
@@ -1109,7 +1187,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let _ = st.save();
                 st.current().symbols.clone()
             };
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1118,6 +1196,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_new_list_submitted(move |name| {
@@ -1134,7 +1213,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 }
                 (created, st.current().symbols.clone())
             };
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             if created {
                 tx.send(Request::Refresh(symbols)).ok();
             }
@@ -1145,6 +1224,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let weak = app.as_weak();
         app.on_list_renamed(move |i, name| {
             let app = weak.unwrap();
@@ -1159,7 +1239,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
             ));
             app.set_manageable_list_names(names);
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
     }
 
@@ -1167,6 +1247,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_list_deleted(move |i| {
@@ -1183,7 +1264,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             ));
             app.set_manageable_list_names(names);
             app.set_managed_selected_index(0);
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1212,6 +1293,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_membership_toggled(move |list_idx, symbol, on| {
@@ -1226,7 +1308,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let _ = st.save();
                 st.current().symbols.clone()
             };
-            rebuild_rows(&app, &store, &snapshots, &change_mode);
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1240,6 +1322,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let last_refresh_w = last_refresh.clone();
     let store_w = store.clone();
     let mode_w = change_mode.clone();
+    let sort_w = sort.clone();
     let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
     std::thread::spawn(move || {
@@ -1263,6 +1346,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     let snapshots_c = snapshots_w.clone();
                     let store_c = store_w.clone();
                     let mode_c = mode_w.clone();
+                    let sort_c = sort_w.clone();
                     let quote_stats_c = quote_stats_w.clone();
                     let tx_c = tx_w.clone();
                     let any_pre = snaps.iter().any(|s| s.session == MarketSession::PreMarket);
@@ -1301,20 +1385,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 map.insert(s.symbol.clone(), s.clone());
                             }
                         }
-                        // Rows follow STORE order so indexes stay in sync.
+                        // Rows follow the DISPLAY order (manual order plus the
+                        // active sort); selection is re-derived by symbol.
                         let st = store_c.lock().unwrap();
                         let map = snapshots_c.lock().unwrap();
                         let mode = *mode_c.lock().unwrap();
-                        let prepared: Vec<RowPrepared> = st
-                            .current()
-                            .symbols
-                            .iter()
-                            .map(|sym| {
-                                map.get(sym)
-                                    .map(|q| prepare_row(q, mode))
-                                    .unwrap_or_else(|| placeholder_row(sym))
-                            })
-                            .collect();
+                        let sort_state = *sort_c.lock().unwrap();
+                        let prepared = build_rows(&st, &map, mode, sort_state);
                         drop(map);
                         drop(st);
                         set_rows(&app, prepared);

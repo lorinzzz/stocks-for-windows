@@ -71,6 +71,10 @@ export component MainWindow inherits Window {
     // detail header's ⋯ button, whichever opened it.
     in-out property <length> window-menu-x: 202px;
     in-out property <length> window-menu-y: 35px;
+    // Watchlist display sort (View > Sort Watchlist By): 0 Manual, 1 Price
+    // Change, 2 Percentage Change, 3 Market Cap, 4 Symbol, 5 Name.
+    in-out property <int> sort-key: 0;
+    in-out property <bool> sort-ascending: true;
     // WP7: ticker-symbol tabs (per-tab selected symbol; the strip renders
     // above the sidebar/detail split).
     in-out property <[TabData]> tabs;
@@ -98,6 +102,8 @@ export component MainWindow inherits Window {
     callback refresh();
     callback change-mode-clicked();          // cycles Price -> % -> Cap (global)
     callback watchlist-menu-clicked();      // opens the watchlist popup
+    callback sort-key-selected(int);        // 0 Manual .. 5 Name (display only)
+    callback sort-direction-selected(bool); // true = ascending
     callback select-list(int);
     callback new-list-submitted(string);
     callback list-renamed(int, string);
@@ -183,7 +189,14 @@ export component MainWindow inherits Window {
 
     if root.watchlist-menu-open : WatchlistMenu {
         lists: root.watchlist-checks;
+        sort-key: root.sort-key;
+        sort-ascending: root.sort-ascending;
         select-list(i) => { root.watchlist-menu-open = false; root.select-list(i); }
+        sort-key-selected(i) => { root.sort-key = i; root.sort-key-selected(i); }
+        sort-direction-selected(asc) => {
+            root.sort-ascending = asc;
+            root.sort-direction-selected(asc);
+        }
         manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }
         new-list-clicked => { root.watchlist-menu-open = false; root.new-list-open = true; }
         close => { root.watchlist-menu-open = false; }

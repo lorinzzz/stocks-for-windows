@@ -129,7 +129,13 @@ enum MenuAction { none, select, manage, create, dismiss }
 
 export component WatchlistMenu inherits Rectangle {
     in property <[ListCheck]> lists;   // every list; checked marks the ACTIVE one
+    // Display sort (View > Sort Watchlist By): 0 Manual, 1 Price Change,
+    // 2 Percentage Change, 3 Market Cap, 4 Symbol, 5 Name.
+    in property <int> sort-key;
+    in property <bool> sort-ascending;
     callback select-list(int);
+    callback sort-key-selected(int);
+    callback sort-direction-selected(bool); // true = ascending
     callback manage-clicked();
     callback new-list-clicked();
     callback close();
@@ -173,7 +179,9 @@ export component WatchlistMenu inherits Rectangle {
             menu := VerticalLayout {
                 padding: 5px;
                 Flickable {
-                    height: min(lists-layout.preferred-height, max(27px, root.height - 170px));
+                    // Reserve room for the actions and the sort section below
+                    // so the popup never grows past the window bottom.
+                    height: min(lists-layout.preferred-height, max(27px, root.height - 410px));
                     content-width: self.width;
                     content-height: lists-layout.preferred-height;
                     lists-layout := VerticalLayout {
@@ -200,6 +208,61 @@ export component WatchlistMenu inherits Rectangle {
                 }
                 MenuRow { label: "Manage Watchlists"; clicked => { root.pending = MenuAction.manage; } }
                 MenuRow { label: "New Watchlist"; clicked => { root.pending = MenuAction.create; } }
+
+                // Display sorting. Unlike the actions above, these keep the
+                // popup open so the field and the direction can be set in one
+                // visit; the backdrop dismisses it.
+                MenuSeparator { }
+                Rectangle {
+                    height: 20px;
+                    Label {
+                        x: 8px;
+                        text: "Sort Watchlist By";
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                    }
+                }
+                MenuRow {
+                    label: "Manual";
+                    checked: root.sort-key == 0;
+                    clicked => { root.sort-key-selected(0); }
+                }
+                MenuRow {
+                    label: "Price Change";
+                    checked: root.sort-key == 1;
+                    clicked => { root.sort-key-selected(1); }
+                }
+                MenuRow {
+                    label: "Percentage Change";
+                    checked: root.sort-key == 2;
+                    clicked => { root.sort-key-selected(2); }
+                }
+                MenuRow {
+                    label: "Market Cap";
+                    checked: root.sort-key == 3;
+                    clicked => { root.sort-key-selected(3); }
+                }
+                MenuRow {
+                    label: "Symbol";
+                    checked: root.sort-key == 4;
+                    clicked => { root.sort-key-selected(4); }
+                }
+                MenuRow {
+                    label: "Name";
+                    checked: root.sort-key == 5;
+                    clicked => { root.sort-key-selected(5); }
+                }
+                MenuSeparator { }
+                MenuRow {
+                    label: "Ascending";
+                    checked: root.sort-ascending;
+                    clicked => { root.sort-direction-selected(true); }
+                }
+                MenuRow {
+                    label: "Descending";
+                    checked: !root.sort-ascending;
+                    clicked => { root.sort-direction-selected(false); }
+                }
             }
         }
         if root.pending != MenuAction.none : TouchArea { }

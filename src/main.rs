@@ -3,6 +3,7 @@ slint::include_modules!();
 mod app;
 mod cli;
 mod data;
+mod sort;
 mod store;
 
 fn main() {

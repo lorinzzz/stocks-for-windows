@@ -101,8 +101,15 @@ pub struct WatchlistStore {
 
 impl WatchlistStore {
     /// Production path: `dirs::config_dir()/stocks/watchlists.json`.
+    ///
+    /// `STOCKS_CONFIG_DIR` overrides the config root so a run can use an
+    /// isolated profile (portable copy, tests, agent runs) without touching
+    /// the user's real watchlists.
     pub fn path() -> PathBuf {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        let base = std::env::var_os("STOCKS_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
         base.join("stocks").join("watchlists.json")
     }
 
