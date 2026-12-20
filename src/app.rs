@@ -9,6 +9,7 @@
 //! - Refresh cadence: 60s while any symbol is in the regular session,
 //!   300s otherwise; a 30s slint::Timer checks the deadline.
 
+use crate::cli::LaunchArgs;
 use crate::data::search;
 use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
@@ -489,7 +490,7 @@ fn rebuild_rows(
 // App entry
 // ---------------------------------------------------------------------------
 
-pub fn run() -> Result<(), slint::PlatformError> {
+pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let app = MainWindow::new()?;
 
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
@@ -518,6 +519,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let (tx, rx) = mpsc::channel::<Request>();
 
     // Seed the sidebar with placeholders in store order (row i == symbol i).
+    // `--symbol` only changes what this window shows: the persisted list
+    // selection in the store is left untouched.
     {
         let st = store.lock().unwrap();
         app.set_watchlist_name(st.current().name.clone().into());
@@ -528,8 +531,20 @@ pub fn run() -> Result<(), slint::PlatformError> {
             .map(|s| placeholder_row(s))
             .collect();
         set_rows(&app, prepared);
-        if let Some(sym) = st.current().symbols.first() {
+        let initial = launch
+            .symbol
+            .clone()
+            .or_else(|| st.current().symbols.first().cloned());
+        if let Some(sym) = initial {
             app.set_selected_symbol(sym.as_str().into());
+            // Highlight the matching row; a symbol outside this watchlist
+            // still opens in the detail pane, just without a row highlight.
+            let index = st
+                .current()
+                .symbols
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(&sym));
+            app.set_selected_index(index.map(|i| i as i32).unwrap_or(-1));
         }
     }
 
@@ -780,11 +795,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
 
     {
-        app.on_open_symbol_in_new_window(move |_symbol| {
-            // The new process starts with the same watchlist; passing a
-            // per-window symbol requires an IPC/launch-argument contract.
+        app.on_open_symbol_in_new_window(move |symbol| {
+            // A separate process is enough: pass the clicked symbol as a
+            // launch argument and let the new instance preselect it.
             if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).spawn();
+                let mut cmd = Command::new(exe);
+                if let Some(sym) = crate::cli::normalize_symbol(&symbol.to_string()) {
+                    cmd.arg("--symbol").arg(sym);
+                }
+                let _ = cmd.spawn();
             }
         });
     }
@@ -1441,9 +1460,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
         );
     }
 
-    // Initial load + initial series for the preselected symbol.
+    // Initial load + initial series for the preselected symbol. A `--symbol`
+    // outside the current watchlist is quoted too, without being persisted.
     {
-        let symbols = store_ref_symbols(&store);
+        let mut symbols = store_ref_symbols(&store);
+        if let Some(sym) = &launch.symbol {
+            if !symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
+                symbols.push(sym.clone());
+            }
+        }
         tx.send(Request::Refresh(symbols)).ok();
         let selected = app.get_selected_symbol().to_string();
         if !selected.is_empty() {
