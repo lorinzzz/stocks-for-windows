@@ -22,36 +22,6 @@ component CloseButton inherits TouchArea {
     }
 }
 
-// Hover-revealed row menu (⋯) disc. Nested TouchArea like CloseButton: the
-// topmost TouchArea takes the mouse grab, so this click never reaches the
-// row-touch and can't also fire select().
-component MoreButton inherits TouchArea {
-    width: 18px;
-    height: 18px;
-    mouse-cursor: pointer;
-    accessible-role: button;
-    accessible-label: "Row actions";
-    Rectangle {
-        width: 100%;
-        height: 100%;
-        border-radius: 9px;
-        background: Theme.elevated-card;
-        border-width: 1px;
-        border-color: Theme.separator;
-        HorizontalLayout {
-            alignment: center;
-            cross-axis-alignment: center;
-            spacing: 3px;
-            for i in 3 : Rectangle {
-                width: 2px;
-                height: 2px;
-                border-radius: 1px;
-                background: root.has-hover ? Theme.text-primary : Theme.text-secondary;
-            }
-        }
-    }
-}
-
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
     in property <bool> is-selected;
@@ -68,8 +38,12 @@ component WatchRow inherits Rectangle {
     private property <length> label-x: 18px + root.spark-width + 6px;
     private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
 
+    // Selection/hover pill: symmetric 8px margins, leaving room inside the
+    // right edge for the small circular remove control (Apple keeps it in
+    // the row, not floating outside the bubble).
     Rectangle {
-        width: parent.width - 28px;
+        x: 8px;
+        width: parent.width - 16px;
         height: parent.height - 6px;
         border-radius: 10px;
         background: root.is-selected ? Theme.selection-fill
@@ -195,13 +169,8 @@ component WatchRow inherits Rectangle {
                 clicked => { root.change-mode(); }
             }
         }
-        if row-touch.has-hover : MoreButton {
-            x: root.right-edge - 18px;
-            accessible-label: "Actions for " + root.row-data.symbol;
-            clicked => { root.context-menu(); }
-        }
         if row-touch.has-hover : CloseButton {
-            x: root.right-edge + 1px;
+            x: root.width - 28px;
             accessible-label: "Remove " + root.row-data.symbol;
             clicked => { root.remove(); }
         }
@@ -228,6 +197,8 @@ export component Sidebar inherits Rectangle {
     // WP7 tab shortcuts (routed from the global key capture below)
     callback new-tab-requested();
     callback close-tab-requested();
+    callback window-menu-requested();
+    callback save-story-requested();
 
     width: 260px;
     background: Theme.panel-bg;
@@ -271,6 +242,10 @@ export component Sidebar inherits Rectangle {
             }
             if ev.modifiers.control && (ev.text == "w" || ev.text == "W") {
                 root.close-tab-requested();
+                return accept;
+            }
+            if ev.modifiers.control && (ev.text == "s" || ev.text == "S") {
+                root.save-story-requested();
                 return accept;
             }
             if !root.search-open && root.rows.length > 0
@@ -488,7 +463,12 @@ export component Sidebar inherits Rectangle {
                             stroke-line-join: round;
                         }
                     }
-                    TouchArea { mouse-cursor: pointer; }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Window options";
+                        clicked => { root.window-menu-requested(); }
+                    }
                 }
             }
 

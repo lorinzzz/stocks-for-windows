@@ -113,6 +113,18 @@ component MenuRow inherits Rectangle {
     hit := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Inset hairline between groups of menu rows: a 1px Theme.separator line
+// centered in a small vertical gap.
+component MenuSeparator inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 100%;
+        height: 1px;
+        background: Theme.separator;
+    }
+}
+
 enum MenuAction { none, select, manage, create, dismiss }
 
 export component WatchlistMenu inherits Rectangle {
@@ -204,6 +216,11 @@ export component WatchlistMenu inherits Rectangle {
 export component RowContextMenu inherits Rectangle {
     in property <bool> open;
     in property <string> symbol;
+    callback open-in-new-tab(string);
+    callback open-in-new-window(string);
+    callback share(string);
+    callback copy-link(string);
+    callback manage-symbol(string);
     callback add-to-watchlist(string);
     callback remove-from-watchlist(string);
     callback dismissed();
@@ -235,6 +252,28 @@ export component RowContextMenu inherits Rectangle {
         menu := VerticalLayout {
             padding: 5px;
             MenuRow {
+                label: "Open in New Tab";
+                clicked => { root.open-in-new-tab(root.symbol); }
+            }
+            MenuRow {
+                label: "Open in New Window";
+                clicked => { root.open-in-new-window(root.symbol); }
+            }
+            MenuSeparator { }
+            MenuRow {
+                label: "Share…";
+                clicked => { root.share(root.symbol); }
+            }
+            MenuRow {
+                label: "Copy Link";
+                clicked => { root.copy-link(root.symbol); }
+            }
+            MenuRow {
+                label: "Manage Symbol";
+                clicked => { root.manage-symbol(root.symbol); }
+            }
+            MenuSeparator { }
+            MenuRow {
                 label: "Add to Watchlist…";
                 clicked => { root.add-to-watchlist(root.symbol); }
             }
@@ -242,6 +281,59 @@ export component RowContextMenu inherits Rectangle {
                 label: "Remove from Watchlist";
                 clicked => { root.remove-from-watchlist(root.symbol); }
             }
+        }
+    }
+}
+
+// Window (File) menu: the ⋯ window-options popup. Same anchoring contract as
+// RowContextMenu: `x`/`y` are the root's builtin geometry, set by the caller to
+// the window-relative anchor position; the panel is clamped inside the window.
+export component WindowMenu inherits Rectangle {
+    in property <bool> open;
+    callback new-window();
+    callback new-tab();
+    callback new-watchlist();
+    callback manage-watchlists();
+    callback share();
+    callback add-to-watchlist();
+    callback add-to-favorite();
+    callback close();
+    callback dismissed();
+
+    visible: root.open;
+
+    // Full-window backdrop: root fills the window content, so 100% is the
+    // whole window and -root.x/-root.y undoes the anchor offset.
+    backdrop := TouchArea {
+        x: -root.x;
+        y: -root.y;
+        width: 100%;
+        height: 100%;
+        clicked => { root.dismissed(); }
+    }
+
+    panel := Surface {
+        width: 230px;
+        height: menu.preferred-height;
+        // Clamp in window coordinates, then map back into the root's (offset)
+        // coordinate space.
+        x: root.x.clamp(8px, max(8px, root.width - self.width - 8px)) - root.x;
+        y: root.y.clamp(8px, max(8px, root.height - self.height - 8px)) - root.y;
+        background: Theme.elevated-card;
+        border-color: Theme.separator;
+        border-radius: 8px;
+        menu := VerticalLayout {
+            padding: 5px;
+            MenuRow { label: "New Window"; clicked => { root.new-window(); } }
+            MenuRow { label: "New Tab"; clicked => { root.new-tab(); } }
+            MenuRow { label: "New Watchlist"; clicked => { root.new-watchlist(); } }
+            MenuRow { label: "Manage Watchlists"; clicked => { root.manage-watchlists(); } }
+            MenuSeparator { }
+            MenuRow { label: "Share…"; clicked => { root.share(); } }
+            MenuRow { label: "Add to Watchlist"; clicked => { root.add-to-watchlist(); } }
+            MenuRow { label: "Add to Favorite Watchlist…"; clicked => { root.add-to-favorite(); } }
+            MenuSeparator { }
+            MenuRow { label: "Close Window"; clicked => { root.close(); } }
         }
     }
 }

@@ -185,7 +185,7 @@ export component DetailPane inherits Rectangle {
     in property <[StatItem]> stats;
     in property <[NewsItem]> news;
     callback range-selected(int);
-    callback news-opened(string);
+    callback news-opened(string, string, string);   // url, title, publisher
     callback share-clicked();
 
     private property <[string]> range-labels: [
@@ -611,7 +611,7 @@ export component DetailPane inherits Rectangle {
                     publisher: item.publisher;
                     headline: item.title;
                     meta: item.published;
-                    opened => { root.news-opened(item.url); }
+                    opened => { root.news-opened(item.url, item.title, item.publisher); }
                 }
             }
         }

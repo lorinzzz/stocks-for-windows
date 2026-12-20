@@ -21,6 +21,7 @@ use slint::{
 };
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -503,6 +504,17 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
     // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
     let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
+    // Saved stories (our local equivalent of Apple's Save-to-News) and the
+    // most recently opened headline, used by Ctrl+S.
+    let saved_path = crate::data::saved::default_path();
+    let saved: Shared<crate::data::saved::SavedStories> = Arc::new(Mutex::new(
+        saved_path
+            .as_deref()
+            .map(crate::data::saved::SavedStories::load)
+            .unwrap_or_else(|| crate::data::saved::SavedStories::load(Path::new(""))),
+    ));
+    let last_story: Shared<Option<crate::data::saved::SavedStory>> =
+        Arc::new(Mutex::new(None));
     // (last refresh ms, current interval ms)
     let last_refresh: Shared<(i64, u64)> = Arc::new(Mutex::new((0, REGULAR_REFRESH_MS)));
     let (tx, rx) = mpsc::channel::<Request>();
@@ -688,28 +700,126 @@ pub fn run() -> Result<(), slint::PlatformError> {
         app.on_share_clicked(move || {
             let app = weak.unwrap();
             let symbol = app.get_selected_symbol().to_string();
-            if symbol.is_empty() {
-                return;
-            }
-            let url = format!("https://finance.yahoo.com/quote/{symbol}");
-            if let Ok(mut child) = Command::new("clip.exe").stdin(Stdio::piped()).spawn() {
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(url.as_bytes());
-                }
-                let _ = child.wait();
+            if !symbol.is_empty() {
+                copy_to_clipboard(&quote_url(&symbol));
             }
         });
     }
 
     {
-        app.on_news_opened(move |url| {
+        let copy = last_story.clone();
+        app.on_news_opened(move |url, title, publisher| {
             let url = url.to_string();
+            *copy.lock().unwrap() = Some(crate::data::saved::SavedStory {
+                title: title.to_string(),
+                url: url.clone(),
+                publisher: publisher.to_string(),
+                saved_at: now_ms(),
+            });
             if url.starts_with("https://") || url.starts_with("http://") {
                 // Windows URL handler; no shell, so no injection surface.
                 let _ = Command::new("rundll32.exe")
                     .args(["url.dll,FileProtocolHandler", &url])
                     .spawn();
             }
+        });
+    }
+
+    {
+        let saved = saved.clone();
+        let last_story = last_story.clone();
+        app.on_save_story_requested(move || {
+            let story = { last_story.lock().unwrap().clone() };
+            if let Some(story) = story {
+                let mut store = saved.lock().unwrap();
+                store.toggle(story);
+                if let Some(path) = &saved_path {
+                    let _ = store.save(path);
+                }
+            }
+        });
+    }
+
+    {
+        app.on_new_window_requested(move || {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe).spawn();
+            }
+        });
+    }
+
+    {
+        let store = store.clone();
+        let weak = app.as_weak();
+        app.on_manage_requested(move || {
+            let app = weak.unwrap();
+            let names: Vec<SharedString> = {
+                let st = store.lock().unwrap();
+                st.lists().iter().skip(1).map(|l| l.name.clone().into()).collect()
+            };
+            let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(names));
+            app.set_manageable_list_names(names);
+            app.set_managed_selected_index(0);
+            app.set_managed_rename_target(String::new().into());
+            app.set_manage_open(true);
+        });
+    }
+
+    {
+        let store = store.clone();
+        app.on_favorite_requested(move || {
+            let mut st = store.lock().unwrap();
+            let idx = st.current_index();
+            st.toggle_favorite(idx);
+            let _ = st.save();
+        });
+    }
+
+    {
+        app.on_close_window_requested(move || {
+            std::process::exit(0);
+        });
+    }
+
+    {
+        app.on_open_symbol_in_new_window(move |_symbol| {
+            // The new process starts with the same watchlist; passing a
+            // per-window symbol requires an IPC/launch-argument contract.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe).spawn();
+            }
+        });
+    }
+
+    {
+        app.on_copy_link_requested(move |symbol| {
+            copy_to_clipboard(&quote_url(&symbol));
+        });
+    }
+
+    {
+        let store = store.clone();
+        let weak = app.as_weak();
+        app.on_manage_symbol_requested(move |symbol| {
+            let app = weak.unwrap();
+            let sym = symbol.to_string();
+            if sym.is_empty() {
+                return;
+            }
+            app.set_add_symbol_target(sym.into());
+            let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from({
+                let st = store.lock().unwrap();
+                st.lists()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| ListCheck {
+                        name: l.name.clone().into(),
+                        checked: i == st.current_index(),
+                    })
+                    .collect::<Vec<_>>()
+            }));
+            app.set_add_symbol_checks(checks);
+            app.set_add_symbol_open(true);
         });
     }
 
@@ -826,6 +936,26 @@ pub fn run() -> Result<(), slint::PlatformError> {
             app.set_detail_news(ModelRc::new(VecModel::from(Vec::<crate::NewsItem>::new())));
         }
     };
+
+    {
+        let tabs = tabs.clone();
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_open_symbol_in_new_tab(move |symbol| {
+            let app = weak.unwrap();
+            let symbol = symbol.to_string();
+            let mut t = tabs.lock().unwrap();
+            t.push(symbol.clone());
+            let active = (t.len() - 1) as i32;
+            drop(t);
+            app.set_active_tab(active);
+            show_symbol(&app, &store, &snapshots, &quote_stats, &tx, &symbol);
+            sync_tabs(&app, &tabs, active);
+        });
+    }
 
     // ---- WP7 tab handlers ---------------------------------------------------
 
@@ -1327,6 +1457,19 @@ pub fn run() -> Result<(), slint::PlatformError> {
     app.run()?;
     drop(timer);
     Ok(())
+}
+
+fn copy_to_clipboard(text: &str) {
+    if let Ok(mut child) = Command::new("clip.exe").stdin(Stdio::piped()).spawn() {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn quote_url(symbol: &str) -> String {
+    format!("https://finance.yahoo.com/quote/{symbol}")
 }
 
 fn store_ref_symbols(store: &Shared<WatchlistStore>) -> Vec<String> {

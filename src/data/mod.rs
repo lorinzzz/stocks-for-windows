@@ -18,3 +18,6 @@ pub mod quote;
 
 /// Live per-symbol headlines from Yahoo's public RSS feed.
 pub mod news;
+
+/// Locally saved stories (Windows equivalent of Save-to-News).
+pub mod saved;

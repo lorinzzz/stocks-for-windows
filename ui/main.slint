@@ -14,7 +14,7 @@ import { Sidebar } from "sidebar.slint";
 import { DetailPane } from "detail.slint";
 import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
-import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu } from "menus.slint";
+import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu } from "menus.slint";
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -66,6 +66,7 @@ export component MainWindow inherits Window {
     in-out property <bool> row-menu-open: false;
     in-out property <string> row-menu-symbol;
     in-out property <int> row-menu-index: -1;
+    in-out property <bool> window-menu-open: false;
     // WP7: ticker-symbol tabs (per-tab selected symbol; the strip renders
     // above the sidebar/detail split).
     in-out property <[TabData]> tabs;
@@ -76,8 +77,17 @@ export component MainWindow inherits Window {
     callback remove-requested(int);
     callback range-selected(int);
     callback custom-range-dragged(int, int);   // series indices from a chart drag
-    callback news-opened(string);              // open a headline in the browser
+    callback news-opened(string, string, string);   // url, title, publisher
     callback share-clicked();                  // copy a symbol link to clipboard
+    callback save-story-requested();           // Ctrl+S -> save current headline
+    callback new-window-requested();
+    callback manage-requested();
+    callback favorite-requested();
+    callback close-window-requested();
+    callback open-symbol-in-new-tab(string);
+    callback open-symbol-in-new-window(string);
+    callback copy-link-requested(string);
+    callback manage-symbol-requested(string);
     callback search-query-changed(string);
     callback search-add-requested(string);
     callback search-close();
@@ -129,6 +139,8 @@ export component MainWindow inherits Window {
             }
             new-tab-requested => { root.new-tab-opened(); }
             close-tab-requested => { root.tab-closed(root.active-tab); }
+            window-menu-requested => { root.window-menu-open = true; }
+            save-story-requested => { root.save-story-requested(); }
         }
 
         DetailPane {
@@ -144,7 +156,7 @@ export component MainWindow inherits Window {
             custom-range-text: root.detail-custom-range-text;
             custom-range-dragged(a, b) => { root.custom-range-dragged(a, b); }
             news: root.detail-news;
-            news-opened(url) => { root.news-opened(url); }
+            news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             share-clicked => { root.share-clicked(); }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
@@ -206,6 +218,44 @@ export component MainWindow inherits Window {
             root.row-menu-open = false;
             root.remove-symbol-requested(sym);
         }
+        open-in-new-tab(sym) => {
+            root.row-menu-open = false;
+            root.open-symbol-in-new-tab(sym);
+        }
+        open-in-new-window(sym) => {
+            root.row-menu-open = false;
+            root.open-symbol-in-new-window(sym);
+        }
+        share(sym) => {
+            root.row-menu-open = false;
+            root.copy-link-requested(sym);
+        }
+        copy-link(sym) => {
+            root.row-menu-open = false;
+            root.copy-link-requested(sym);
+        }
+        manage-symbol(sym) => {
+            root.row-menu-open = false;
+            root.manage-symbol-requested(sym);
+        }
+    }
+
+    if root.window-menu-open : WindowMenu {
+        open: root.window-menu-open;
+        x: 240px;
+        y: 56px;
+        dismissed => { root.window-menu-open = false; }
+        new-window => { root.window-menu-open = false; root.new-window-requested(); }
+        new-tab => { root.window-menu-open = false; root.new-tab-opened(); }
+        new-watchlist => { root.window-menu-open = false; root.new-list-open = true; }
+        manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
+        share => { root.window-menu-open = false; root.share-clicked(); }
+        add-to-watchlist => {
+            root.window-menu-open = false;
+            root.add-symbol-requested(root.selected-symbol);
+        }
+        add-to-favorite => { root.window-menu-open = false; root.favorite-requested(); }
+        close => { root.window-menu-open = false; root.close-window-requested(); }
     }
 
     // Instantiated AFTER AddSymbolDialog so "New Watchlist" opened from it

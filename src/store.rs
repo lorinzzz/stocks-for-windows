@@ -43,12 +43,18 @@ pub const DEFAULT_LIST_NAME: &str = "My Symbols";
 pub const DEFAULT_SYMBOLS: [&str; 6] = ["AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC"];
 
 /// One watchlist: a display name plus symbols in manual (drag) order.
+///
+/// `favorite` mirrors Apple's File > "Add to Favorite Watchlists…": a
+/// per-list flag persisted in watchlists.json. It is `#[serde(default)]` so
+/// files written before the flag existed still load (as not favorite).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watchlist {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub symbols: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 impl Watchlist {
@@ -56,6 +62,7 @@ impl Watchlist {
         Watchlist {
             name: name.into(),
             symbols: Vec::new(),
+            favorite: false,
         }
     }
 
@@ -68,6 +75,7 @@ impl Watchlist {
         Watchlist {
             name: DEFAULT_LIST_NAME.to_string(),
             symbols: DEFAULT_SYMBOLS.iter().map(|s| s.to_string()).collect(),
+            favorite: false,
         }
     }
 }
@@ -269,6 +277,35 @@ impl WatchlistStore {
 
         self.lists[index].name = name.to_string();
         true
+    }
+
+    /// Whether list `index` is marked as a favorite. "My Symbols" (index 0)
+    /// is never a favorite, and out-of-range indices report `false`.
+    pub fn is_favorite(&self, index: usize) -> bool {
+        index != 0 && self.lists.get(index).map(|l| l.favorite).unwrap_or(false)
+    }
+
+    /// Flip the favorite flag of list `index` and return the new value.
+    /// "My Symbols" (index 0) and out-of-range indices cannot be favorited:
+    /// they are a no-op returning `false`.
+    pub fn toggle_favorite(&mut self, index: usize) -> bool {
+        match self.lists.get_mut(index) {
+            Some(list) if index != 0 => {
+                list.favorite = !list.favorite;
+                list.favorite
+            }
+            _ => false,
+        }
+    }
+
+    /// Names of the favorite lists, in sidebar order.
+    pub fn favorites(&self) -> Vec<String> {
+        self.lists
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| *i != 0 && l.favorite)
+            .map(|(_, l)| l.name.clone())
+            .collect()
     }
 
     /// Reorder watchlists (FW2-E Manage dialog). Index 0 ("My Symbols") stays
@@ -766,5 +803,133 @@ mod tests {
         assert!(!store.new_list("   "), "blank");
         assert_eq!(names(&store), before, "rejected names never mutate");
         assert_eq!(store.current_index(), 0);
+    }
+
+    #[test]
+    fn favorite_defaults_to_false() {
+        let (_dir, mut store) = seeded("favorite-default");
+        assert!(!store.lists()[0].favorite, "My Symbols starts not favorite");
+        assert!(!store.is_favorite(0));
+        assert!(store.favorites().is_empty());
+
+        assert!(store.new_list("Tech"));
+        assert!(!store.lists()[1].favorite, "new lists default to not favorite");
+        assert!(!store.is_favorite(1));
+        assert!(store.favorites().is_empty());
+    }
+
+    #[test]
+    fn toggle_favorite_on_off_persists_through_round_trip() {
+        let (dir, mut store) = seeded("favorite-roundtrip");
+        assert!(store.new_list("Tech"));
+        assert!(store.new_list("Energy"));
+
+        assert!(store.toggle_favorite(1), "toggle returns the new flag");
+        assert!(store.is_favorite(1));
+        assert!(store.toggle_favorite(2));
+        // Toggle Tech off and back on to prove both directions survive a save.
+        assert!(!store.toggle_favorite(1), "toggling off returns false");
+        assert!(store.toggle_favorite(1), "and back on returns true");
+
+        store.save().expect("save must succeed");
+        let raw = fs::read_to_string(dir.watchlist_file()).unwrap();
+        assert!(raw.contains("\"favorite\": true"), "raw: {raw}");
+        assert!(raw.contains("\"favorite\": false"), "raw: {raw}");
+
+        let reloaded = WatchlistStore::with_path(dir.watchlist_file());
+        assert!(reloaded.is_favorite(1));
+        assert!(reloaded.is_favorite(2));
+        assert!(!reloaded.is_favorite(0));
+
+        // Toggling off also persists.
+        let (dir2, mut store2) = seeded("favorite-roundtrip-off");
+        assert!(store2.new_list("Tech"));
+        assert!(store2.toggle_favorite(1));
+        store2.save().expect("save must succeed");
+        let mut reloaded2 = WatchlistStore::with_path(dir2.watchlist_file());
+        assert!(reloaded2.is_favorite(1));
+        assert!(!reloaded2.toggle_favorite(1));
+        reloaded2.save().expect("save must succeed");
+        let reloaded3 = WatchlistStore::with_path(dir2.watchlist_file());
+        assert!(!reloaded3.is_favorite(1));
+    }
+
+    #[test]
+    fn old_json_without_favorite_field_loads_as_false() {
+        let dir = TempDir::new("favorite-old-json");
+        let file = dir.watchlist_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Exactly the pre-favorite on-disk shape (no `favorite` key).
+        fs::write(
+            &file,
+            r#"{"version":1,"current":1,"lists":[
+                 {"name":"My Symbols","symbols":["AAPL"]},
+                 {"name":"Tech","symbols":["AMD"]}
+               ]}"#,
+        )
+        .unwrap();
+
+        let store = WatchlistStore::with_path(&file);
+        assert_eq!(store.lists()[1].name, "Tech");
+        assert!(!store.lists()[1].favorite, "missing field deserializes as false");
+        assert!(!store.is_favorite(1));
+        assert!(store.favorites().is_empty());
+
+        // Bare-array files (hand-edited) behave the same.
+        fs::write(&file, r#"[{"name":"Tech","symbols":["AMD"]}]"#).unwrap();
+        let store = WatchlistStore::with_path(&file);
+        assert!(!store.lists().iter().any(|l| l.favorite));
+    }
+
+    #[test]
+    fn my_symbols_and_out_of_range_cannot_be_favorited() {
+        let (_dir, mut store) = seeded("favorite-guard");
+        assert!(store.new_list("Tech"));
+
+        assert!(!store.toggle_favorite(0), "index 0 is a no-op");
+        assert!(!store.is_favorite(0));
+        assert!(!store.lists()[0].favorite);
+        assert!(store.favorites().is_empty());
+
+        assert!(!store.toggle_favorite(99), "out of range is a no-op");
+        assert!(!store.is_favorite(99));
+        assert!(store.favorites().is_empty());
+
+        // A hand-edited file claiming My Symbols is favorite stays excluded.
+        store.lists[0].favorite = true;
+        assert!(!store.is_favorite(0), "index 0 never reports favorite");
+        assert_eq!(store.favorites(), Vec::<String>::new());
+        assert!(store.toggle_favorite(1));
+        assert_eq!(store.favorites(), vec!["Tech".to_string()]);
+    }
+
+    #[test]
+    fn favorites_returns_names_in_sidebar_order() {
+        let (dir, mut store) = seeded("favorite-order");
+        assert!(store.new_list("Alpha"));
+        assert!(store.new_list("Beta"));
+        assert!(store.new_list("Gamma"));
+
+        // Toggle out of order; results follow list order, not toggle order.
+        assert!(store.toggle_favorite(3));
+        assert!(store.toggle_favorite(1));
+        assert_eq!(
+            store.favorites(),
+            vec!["Alpha".to_string(), "Gamma".to_string()]
+        );
+
+        // Order survives a save/load round trip and reordering.
+        store.save().expect("save must succeed");
+        let mut reloaded = WatchlistStore::with_path(dir.watchlist_file());
+        assert_eq!(
+            reloaded.favorites(),
+            vec!["Alpha".to_string(), "Gamma".to_string()]
+        );
+        assert!(reloaded.move_list(1, 3), "Alpha moves to the end");
+        assert_eq!(
+            reloaded.favorites(),
+            vec!["Gamma".to_string(), "Alpha".to_string()]
+        );
+        assert_eq!(reloaded.favorites().len(), 2);
     }
 }
