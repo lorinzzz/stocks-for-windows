@@ -205,7 +205,8 @@ closed-market primary-% rule.
 > local saved stories (Ctrl+S replaces Apple News save), and favorite
 > watchlists. Hover-row controls follow Apple: only a small ✕ inside the
 > row pill — actions are Control-click / right-click; there is no hover ⋯.
-> Chart Y bounds include 8% headroom (`Y_AXIS_PADDING`).
+> Detail charts reserve 13% of the observed price span above and 8% below.
+> Sidebar sparklines keep 8% on both sides; flat series stay centered.
 
 - **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
   in the layout but render nothing; a later work package owns it.

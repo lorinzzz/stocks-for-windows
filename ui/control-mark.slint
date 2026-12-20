@@ -1,0 +1,13 @@
+// A shared, symmetric glyph box keeps these small controls independent of font metrics.
+export component ControlMark inherits Path {
+    in property <bool> close;
+    in property <color> ink;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    commands: close ? "M5 5 L11 11 M11 5 L5 11" : "M3 8 L13 8 M8 3 L8 13";
+    stroke: ink;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+}

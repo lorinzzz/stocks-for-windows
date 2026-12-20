@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { RowData } from "common.slint";
+import { ControlMark } from "control-mark.slint";
 import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
 
@@ -13,11 +14,9 @@ component CloseButton inherits TouchArea {
         height: 16px;
         border-radius: 8px;
         background: root.has-hover ? Theme.text-secondary : Theme.text-secondary.darker(0.35);
-        Text {
-            text: "×";
-            color: Theme.text-primary;
-            font-size: 14px;
-            font-weight: 600;
+        ControlMark {
+            close: true;
+            ink: Theme.window-bg;
         }
     }
 }
@@ -32,9 +31,9 @@ component WatchRow inherits Rectangle {
 
     height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
-    private property <length> right-edge: root.width - 34px;
+    private property <length> right-edge: root.width - 38px;
     // Let a non-overlay scrollbar take space from the graph, not the ticker.
-    private property <length> spark-width: min(68px, root.width - 192px);
+    private property <length> spark-width: min(64px, root.width - 196px);
     private property <length> label-x: 18px + root.spark-width + 6px;
     private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
 
@@ -170,7 +169,7 @@ component WatchRow inherits Rectangle {
             }
         }
         if row-touch.has-hover : CloseButton {
-            x: root.width - 28px;
+            x: root.width - 36px;
             accessible-label: "Remove " + root.row-data.symbol;
             clicked => { root.remove(); }
         }

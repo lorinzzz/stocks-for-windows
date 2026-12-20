@@ -13,6 +13,7 @@
 
 import { Theme } from "theme.slint";
 import { TabData } from "common.slint";
+import { ControlMark } from "control-mark.slint";
 
 // One ticker tab. A SINGLE TouchArea covers the whole tab: a click inside the
 // hover-revealed close disc's zone closes the tab, anything else selects it,
@@ -48,16 +49,14 @@ component TabItem inherits Rectangle {
         animate background { duration: 120ms; }
     }
 
-    HorizontalLayout {
+    Rectangle {
         y: 1px;
         height: 24px;
-        padding-left: 12px;
-        padding-right: 8px;
-        spacing: 6px;
-        cross-axis-alignment: center;
 
         label := Text {
-            horizontal-stretch: 1;
+            x: 10px;
+            width: parent.width - (touch.has-hover ? 38px : 20px);
+            horizontal-alignment: center;
             text: root.title;
             font-family: Theme.font-text;
             font-size: 13px;
@@ -68,22 +67,16 @@ component TabItem inherits Rectangle {
         }
 
         close-disc := Rectangle {
+            x: parent.width - 26px;
             width: 16px;
             height: 16px;
             border-radius: 8px;
             opacity: touch.has-hover ? 1 : 0;
             background: root.over-close ? Theme.text-primary : Theme.text-secondary;
             animate background { duration: 120ms; }
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: "×";
-                font-family: Theme.font-text;
-                font-size: 12px;
-                font-weight: 700;
-                color: Theme.window-bg;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            ControlMark {
+                close: true;
+                ink: Theme.window-bg;
             }
         }
     }
@@ -125,19 +118,8 @@ component PlusButton inherits Rectangle {
     border-width: 1px;
     border-color: Theme.separator;
 
-    Rectangle {
-        width: 12px;
-        height: 2px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: Theme.accent;
-    }
-    Rectangle {
-        width: 2px;
-        height: 12px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: Theme.accent;
+    ControlMark {
+        ink: Theme.text-primary;
     }
 
     plus-touch := TouchArea {

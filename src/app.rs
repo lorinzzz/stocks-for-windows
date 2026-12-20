@@ -88,7 +88,7 @@ fn prepare_row(q: &QuoteSnapshot, mode: ChangeMode) -> RowPrepared {
             .map(|v| v > 0.0)
             .unwrap_or(display.gain),
         spark: prices.iter().map(|p| *p as f32).collect(),
-        spark_commands: path_commands(&prices, 100.0, 100.0),
+        spark_commands: path_commands(&prices, BASE_PADDING),
         exchange: q.exchange.clone(),
         currency: q.currency.clone(),
         added: false,
@@ -153,7 +153,7 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
             .collect()
     };
     SeriesPrepared {
-        commands: path_commands(&prices, 100.0, 100.0),
+        commands: path_commands(&prices, DETAIL_TOP_PADDING),
         points: series
             .candles
             .iter()
@@ -212,37 +212,35 @@ fn axis_x_labels(series: &types::Series, offset_sec: i32) -> Vec<String> {
         .collect()
 }
 
-/// Fraction of the observed price range reserved above and below the data.
-/// Apple's charts leave headroom: with no padding the highest candle sits
-/// exactly on the top gridline, which looks cramped (especially on 1D/1W).
-const Y_AXIS_PADDING: f64 = 0.08;
+/// Fractions of the observed high-low span. Sparklines stay symmetric.
+const BASE_PADDING: f64 = 0.08;
+const DETAIL_TOP_PADDING: f64 = 0.13;
 
 /// Plot bounds with headroom. Both the path and the axis labels use this so
 /// the drawn line and the labelled ticks stay registered. Flat series get a
 /// small fallback pad (0.1% of the price level) so they still sit mid-chart.
-fn padded_bounds(prices: &[f64]) -> Option<(f64, f64)> {
+fn padded_bounds(prices: &[f64], top_padding: f64) -> Option<(f64, f64)> {
     let min = prices.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = prices.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     if !min.is_finite() || !max.is_finite() {
         return None;
     }
     let observed = max - min;
-    let pad = if observed > 0.0 {
-        observed * Y_AXIS_PADDING
-    } else {
-        (max.abs() * 0.001).max(f64::EPSILON)
-    };
+    if observed > 0.0 {
+        return Some((min - observed * BASE_PADDING, max + observed * top_padding));
+    }
+    let pad = (max.abs() * 0.001).max(f64::EPSILON);
     Some((min - pad, max + pad))
 }
 
 /// SVG-ish path commands in a 100x100 box with INVERTED y (0 = top/max),
 /// evenly spaced x. Empty prices -> "".
-fn path_commands(prices: &[f64], _w: f64, _h: f64) -> String {
+fn path_commands(prices: &[f64], top_padding: f64) -> String {
     let n = prices.len();
     if n == 0 {
         return String::new();
     }
-    let Some((low, high)) = padded_bounds(prices) else {
+    let Some((low, high)) = padded_bounds(prices, top_padding) else {
         return String::new();
     };
     let span = high - low;
@@ -261,7 +259,7 @@ fn path_commands(prices: &[f64], _w: f64, _h: f64) -> String {
 
 /// Five y-axis labels, bottom -> top (index 0 = lowest = min).
 fn axis_labels(prices: &[f64]) -> Vec<String> {
-    let Some((low, high)) = padded_bounds(prices) else {
+    let Some((low, high)) = padded_bounds(prices, DETAIL_TOP_PADDING) else {
         return Vec::new();
     };
     let span = high - low;
@@ -1483,13 +1481,13 @@ mod tests {
     #[test]
     fn y_axis_has_headroom_above_and_below() {
         let prices = [100.0, 110.0, 120.0];
-        let (low, high) = padded_bounds(&prices).unwrap();
+        let (low, high) = padded_bounds(&prices, DETAIL_TOP_PADDING).unwrap();
         assert!(low < 100.0 && high > 120.0);
         assert!((low - 98.4).abs() < 0.2, "low={low}");
-        assert!((high - 121.6).abs() < 0.2, "high={high}");
+        assert!((high - 122.6).abs() < 1e-8, "high={high}");
 
         // The highest/lowest candle no longer lands on a plot edge.
-        let path = path_commands(&prices, 100.0, 100.0);
+        let path = path_commands(&prices, DETAIL_TOP_PADDING);
         let nums: Vec<f64> = path
             .split_whitespace()
             .filter_map(|token| token.parse::<f64>().ok())
@@ -1501,17 +1499,17 @@ mod tests {
         // Axis labels span the padded range, not the raw min/max.
         let labels = axis_labels(&prices);
         assert_eq!(labels.len(), 5);
-        assert_ne!(labels[4], session::format_price(120.0));
+        assert_eq!(labels[4], session::format_price(high));
     }
 
     #[test]
     fn flat_and_empty_series_are_handled() {
-        assert_eq!(padded_bounds(&[]), None);
-        assert_eq!(path_commands(&[], 100.0, 100.0), "");
+        assert_eq!(padded_bounds(&[], DETAIL_TOP_PADDING), None);
+        assert_eq!(path_commands(&[], DETAIL_TOP_PADDING), "");
         assert!(axis_labels(&[]).is_empty());
 
-        let (low, high) = padded_bounds(&[50.0, 50.0]).unwrap();
+        let (low, high) = padded_bounds(&[50.0, 50.0], DETAIL_TOP_PADDING).unwrap();
         assert!(low < 50.0 && high > 50.0);
-        assert!(path_commands(&[50.0], 100.0, 100.0).contains("50.00"));
+        assert!(path_commands(&[50.0], DETAIL_TOP_PADDING).contains("50.00"));
     }
 }
