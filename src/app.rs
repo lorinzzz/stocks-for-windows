@@ -40,8 +40,14 @@ type Shared<T> = Arc<Mutex<T>>;
 enum Request {
     Refresh(Vec<String>),
     Series(String, ChartRange),
-    Search(String, u64),
     News(String),
+}
+
+/// One debounced search keystroke. `seq` identifies the newest query so
+/// superseded work can be skipped before and after the network calls.
+struct SearchRequest {
+    query: String,
+    seq: u64,
 }
 
 /// One headline prepared on the quote worker as plain (Send) data. Slint
@@ -358,6 +364,45 @@ fn set_search_results(app: &MainWindow, prepared: Vec<RowPrepared>) {
     app.set_search_results(model);
 }
 
+/// Build search rows. `quotes` may be empty for the first paint so the list
+/// appears as soon as the search returns, with prices filling in after.
+fn search_rows(
+    results: &[types::SearchResult],
+    quotes: &HashMap<String, crate::data::quote::QuoteStats>,
+    membership: &[bool],
+) -> Vec<RowPrepared> {
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let qs = quotes.get(&r.symbol);
+            RowPrepared {
+                symbol: r.symbol.clone(),
+                name: r.name.clone(),
+                price: qs
+                    .and_then(|q| q.price)
+                    .map(session::format_price)
+                    .unwrap_or_default(),
+                change: qs
+                    .and_then(|q| q.change_abs)
+                    .map(|v| session::format_change_abs(v, ""))
+                    .unwrap_or_default(),
+                gain: qs
+                    .and_then(|q| q.change_abs)
+                    .map(|v| v > 0.0)
+                    .unwrap_or(false),
+                secondary: String::new(),
+                secondary_gain: false,
+                spark: Vec::new(),
+                spark_commands: String::new(),
+                exchange: r.exchange.clone(),
+                currency: qs.and_then(|q| q.currency.clone()).unwrap_or_default(),
+                added: membership.get(i).copied().unwrap_or(false),
+            }
+        })
+        .collect()
+}
+
 /// Convert one prepared headline to the Slint model type. Runs on the UI
 /// thread: `Image` is not `Send`, so thumbnails are decoded here from the
 /// paths the thumbnail worker cached.
@@ -614,6 +659,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Latest search generation: keystroke N is only worth fetching or
     // applying if no newer keystroke has arrived meanwhile.
     let search_seq = Arc::new(AtomicU64::new(0));
+    // Search has its own channel and thread: a 30-symbol quote refresh must
+    // never delay typing.
+    let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
     let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
 
     // Dedicated thumbnail worker: downloads run off both the UI thread and
@@ -1013,11 +1061,16 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
-        let tx = tx.clone();
+        let search_tx = search_tx.clone();
         let search_seq = search_seq.clone();
         app.on_search_query_changed(move |q| {
             let seq = search_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            tx.send(Request::Search(q.to_string(), seq)).ok();
+            search_tx
+                .send(SearchRequest {
+                    query: q.to_string(),
+                    seq,
+                })
+                .ok();
         });
     }
 
@@ -1459,7 +1512,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let sort_w = sort.clone();
     let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
-    let search_seq_w = search_seq.clone();
     let thumb_tx_w = thumb_tx.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
@@ -1598,88 +1650,101 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         thumb_tx_w.send(ThumbJob { symbol, items: prepared }).ok();
                     }
                 }
-                Request::Search(query, seq) => {
-                    // A newer keystroke superseded this one while it waited in
-                    // the queue: skip its network work entirely.
-                    if search_seq_w.load(Ordering::SeqCst) != seq {
-                        continue;
-                    }
-                    let results = if query.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        search::search_symbols(&search_client, &query).unwrap_or_default()
-                    };
-                    if search_seq_w.load(Ordering::SeqCst) != seq {
-                        continue;
-                    }
-                    // Batched crumb quote for the results: fills the price /
-                    // plain change / currency columns on search rows (audit
-                    // FW2 fix). Failure degrades to empty columns.
-                    let result_syms: Vec<String> =
-                        results.iter().map(|r| r.symbol.clone()).collect();
-                    let quote_map: HashMap<String, crate::data::quote::QuoteStats> =
-                        crate::data::quote::fetch_quote_stats(&search_client, &result_syms)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|s| (s.symbol.clone(), s))
-                            .collect();
-                    if search_seq_w.load(Ordering::SeqCst) != seq {
-                        continue;
-                    }
-                    let prepared: Vec<RowPrepared> = results
-                        .iter()
-                        .map(|r| {
-                            let qs = quote_map.get(&r.symbol);
-                            let price = qs
-                                .and_then(|q| q.price)
-                                .map(session::format_price)
-                                .unwrap_or_default();
-                            let change = qs
-                                .and_then(|q| q.change_abs)
-                                .map(|v| session::format_change_abs(v, ""))
-                                .unwrap_or_default();
-                            RowPrepared {
-                                symbol: r.symbol.clone(),
-                                name: r.name.clone(),
-                                price,
-                                change,
-                                gain: qs
-                                    .and_then(|q| q.change_abs)
-                                    .map(|v| v > 0.0)
-                                    .unwrap_or(false),
-                                secondary: String::new(),
-                                secondary_gain: false,
-                                spark: Vec::new(),
-                                spark_commands: String::new(),
-                                exchange: r.exchange.clone(),
-                                currency: qs
-                                    .and_then(|q| q.currency.clone())
-                                    .unwrap_or_default(),
-                                // Membership checkmark state for the search rows.
-                                added: store_w
-                                    .lock()
-                                    .unwrap()
-                                    .current()
-                                    .symbols
-                                    .iter()
-                                    .any(|s| s.eq_ignore_ascii_case(&r.symbol)),
-                            }
-                        })
-                        .collect();
-                    let weak = weak.clone();
-                    let search_seq_c = search_seq_w.clone();
-                    let _ = invoke_from_event_loop(move || {
-                        // Drop results that lost the race with later typing.
-                        if search_seq_c.load(Ordering::SeqCst) != seq {
-                            return;
-                        }
-                        let app = weak.unwrap();
-                        set_search_results(&app, prepared);
-                    });
-                }
             }
         }
     });
+
+    // ---- Search worker -----------------------------------------------------
+    //
+    // Separate from the quote worker so a 30-symbol refresh can never delay
+    // typing. Each keystroke is debounced to the settled query, cached by
+    // query, and painted in two phases: the symbol list as soon as search
+    // returns, then prices when the batch quote lands.
+    {
+        let weak = app.as_weak();
+        let store_s = store.clone();
+        let search_seq_s = search_seq.clone();
+        std::thread::spawn(move || {
+            let client = search::default_client();
+            let mut cache: HashMap<String, Vec<types::SearchResult>> = HashMap::new();
+            while let Ok(mut req) = search_rx.recv() {
+                // Debounce the typing burst: keep only the newest query.
+                loop {
+                    match search_rx.recv_timeout(Duration::from_millis(160)) {
+                        Ok(next) => req = next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let SearchRequest { query, seq } = req;
+                if search_seq_s.load(Ordering::SeqCst) != seq {
+                    continue;
+                }
+                let key = query.trim().to_lowercase();
+                let results = if key.is_empty() {
+                    Vec::new()
+                } else if let Some(hit) = cache.get(&key) {
+                    // Backspacing to a recent query is instant.
+                    hit.clone()
+                } else {
+                    let fetched = search::search_symbols(&client, &query).unwrap_or_default();
+                    if cache.len() >= 32 {
+                        cache.clear();
+                    }
+                    cache.insert(key, fetched.clone());
+                    fetched
+                };
+                if search_seq_s.load(Ordering::SeqCst) != seq {
+                    continue;
+                }
+                let membership: Vec<bool> = {
+                    let st = store_s.lock().unwrap();
+                    results
+                        .iter()
+                        .map(|r| {
+                            st.current()
+                                .symbols
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case(&r.symbol))
+                        })
+                        .collect()
+                };
+
+                // First paint: no waiting on the quote batch.
+                let base = search_rows(&results, &HashMap::new(), &membership);
+                let weak_c = weak.clone();
+                let seq_c = search_seq_s.clone();
+                let _ = invoke_from_event_loop(move || {
+                    if seq_c.load(Ordering::SeqCst) == seq {
+                        set_search_results(&weak_c.unwrap(), base);
+                    }
+                });
+                if results.is_empty() {
+                    continue;
+                }
+
+                // Second paint: price / change / currency.
+                let syms: Vec<String> = results.iter().map(|r| r.symbol.clone()).collect();
+                let quotes: HashMap<String, crate::data::quote::QuoteStats> =
+                    crate::data::quote::fetch_quote_stats(&client, &syms)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| (s.symbol.clone(), s))
+                        .collect();
+                if search_seq_s.load(Ordering::SeqCst) != seq {
+                    continue;
+                }
+                let filled = search_rows(&results, &quotes, &membership);
+                let weak_c = weak.clone();
+                let seq_c = search_seq_s.clone();
+                let _ = invoke_from_event_loop(move || {
+                    if seq_c.load(Ordering::SeqCst) == seq {
+                        set_search_results(&weak_c.unwrap(), filled);
+                    }
+                });
+            }
+        });
+    }
 
     // ---- Refresh timer -----------------------------------------------------
 
