@@ -722,6 +722,39 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Drag-to-reorder of watchlist rows (ui/sidebar.slint). The UI sends the
+    // dragged symbol plus the target DISPLAY index; both ends are resolved by
+    // SYMBOL here because a quote refresh or display sort can shift indices.
+    {
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
+        let weak = app.as_weak();
+        app.on_row_reordered(move |symbol, target_index| {
+            let app = weak.unwrap();
+            // Dragging only edits the manual order. The sidebar already
+            // disables the gesture under a display sort; this guard covers a
+            // sort being picked between press and release.
+            if sort.lock().unwrap().key != SortKey::Manual {
+                return;
+            }
+            let target_symbol = app
+                .get_rows()
+                .row_data(target_index.max(0) as usize)
+                .map(|row| row.symbol.to_string());
+            let Some(target_symbol) = target_symbol else { return };
+            {
+                let mut st = store.lock().unwrap();
+                let list = st.current_index();
+                if st.move_symbol_to(list, symbol.as_str(), &target_symbol) {
+                    let _ = st.save();
+                }
+            }
+            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+        });
+    }
+
     {
         let tx = tx.clone();
         let weak = app.as_weak();
