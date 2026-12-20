@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,7 +39,7 @@ type Shared<T> = Arc<Mutex<T>>;
 enum Request {
     Refresh(Vec<String>),
     Series(String, ChartRange),
-    Search(String),
+    Search(String, u64),
     News(String),
 }
 
@@ -546,6 +547,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // (last refresh ms, current interval ms)
     let last_refresh: Shared<(i64, u64)> = Arc::new(Mutex::new((0, REGULAR_REFRESH_MS)));
     let (tx, rx) = mpsc::channel::<Request>();
+    // Latest search generation: keystroke N is only worth fetching or
+    // applying if no newer keystroke has arrived meanwhile.
+    let search_seq = Arc::new(AtomicU64::new(0));
 
     // Seed the sidebar with placeholders in store order (row i == symbol i).
     // The display sort starts at Manual, so store order == display order
@@ -882,8 +886,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let tx = tx.clone();
+        let search_seq = search_seq.clone();
         app.on_search_query_changed(move |q| {
-            tx.send(Request::Search(q.to_string())).ok();
+            let seq = search_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            tx.send(Request::Search(q.to_string(), seq)).ok();
         });
     }
 
@@ -1325,6 +1331,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let sort_w = sort.clone();
     let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
+    let search_seq_w = search_seq.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         while let Ok(req) = rx.recv() {
@@ -1448,12 +1455,20 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         }
                     });
                 }
-                Request::Search(query) => {
+                Request::Search(query, seq) => {
+                    // A newer keystroke superseded this one while it waited in
+                    // the queue: skip its network work entirely.
+                    if search_seq_w.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
                     let results = if query.trim().is_empty() {
                         Vec::new()
                     } else {
                         search::search_symbols(&search_client, &query).unwrap_or_default()
                     };
+                    if search_seq_w.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
                     // Batched crumb quote for the results: fills the price /
                     // plain change / currency columns on search rows (audit
                     // FW2 fix). Failure degrades to empty columns.
@@ -1465,6 +1480,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             .into_iter()
                             .map(|s| (s.symbol.clone(), s))
                             .collect();
+                    if search_seq_w.load(Ordering::SeqCst) != seq {
+                        continue;
+                    }
                     let prepared: Vec<RowPrepared> = results
                         .iter()
                         .map(|r| {
@@ -1506,7 +1524,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         })
                         .collect();
                     let weak = weak.clone();
+                    let search_seq_c = search_seq_w.clone();
                     let _ = invoke_from_event_loop(move || {
+                        // Drop results that lost the race with later typing.
+                        if search_seq_c.load(Ordering::SeqCst) != seq {
+                            return;
+                        }
                         let app = weak.unwrap();
                         set_search_results(&app, prepared);
                     });
