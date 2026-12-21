@@ -449,6 +449,26 @@ impl WatchlistStore {
         Ok(value)
     }
 
+    /// Re-read the latest file after another window edited it, keeping this
+    /// window's active list by name. Returns true when the lists changed.
+    /// A missing or unreadable file leaves the in-memory store untouched.
+    pub fn reload(&mut self) -> bool {
+        let Some((lists, current)) = read_persisted(&self.path) else {
+            return false;
+        };
+        let active_name = self.current().name.clone();
+        let mut latest = WatchlistStore {
+            path: self.path.clone(),
+            lists,
+            current,
+        };
+        latest.normalize();
+        latest.restore_current_identity(Some(&active_name));
+        let changed = latest.lists != self.lists;
+        *self = latest;
+        changed
+    }
+
     /// Persist atomically: write a temp file in the same directory, then rename
     /// it over the target so a crash never leaves a half-written watchlist.
     ///
@@ -1441,5 +1461,34 @@ mod tests {
             }
         }
         assert_eq!(reloaded.lists()[0].symbols.len(), DEFAULT_SYMBOLS.len() + THREADS * ADDS_PER_THREAD);
+    }
+
+    #[test]
+    fn reload_keeps_the_active_list_by_name_and_takes_other_edits() {
+        let dir = TempDir::new("reload");
+        let path = dir.watchlist_file();
+        let mut seed = WatchlistStore::with_path(&path);
+        assert!(seed.new_list("Tech"));
+        assert!(seed.new_list("Energy"));
+        assert!(seed.set_current(2), "Energy is active");
+        seed.save().expect("seed save");
+
+        let mut window = WatchlistStore::with_path(&path);
+        assert_eq!(window.current().name, "Energy");
+
+        let mut other = WatchlistStore::with_path(&path);
+        other
+            .transact(|latest| {
+                latest.new_list("Banks");
+                latest.remove_list(1)
+            })
+            .expect("other window edits");
+
+        // Energy moved from index 2 to 1; identity, not the index, wins.
+        assert!(window.reload());
+        assert_eq!(window.current().name, "Energy");
+        assert!(window.lists().iter().any(|list| list.name == "Banks"));
+        assert!(!window.lists().iter().any(|list| list.name == "Tech"));
+        assert!(!window.reload(), "nothing new to reload");
     }
 }

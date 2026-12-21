@@ -120,14 +120,32 @@ pub fn format_change_abs(v: f64, _currency: &str) -> String {
     format!("{sign}{}", format_fixed_abs(rounded.abs()))
 }
 
-/// Format a price with two decimals and thousands separators: `1234.56 -> "1,234.56"`.
+/// Format a price with thousands separators and enough decimals to keep
+/// sub-dollar values readable: `1234.56 -> "1,234.56"`, `0.1234 -> "0.1234"`,
+/// `0.00001234 -> "0.00001234"`. Whole-dollar values keep two decimals.
 /// Non-finite -> "—".
 pub fn format_price(v: f64) -> String {
     if !v.is_finite() {
         return DASH.to_string();
     }
+    let abs = v.abs();
+    let decimals = if abs >= 1.0 {
+        2
+    } else if abs >= 0.01 {
+        4
+    } else if abs >= 0.0001 {
+        6
+    } else {
+        8
+    };
+    let mut body = format_fixed_abs_with(abs, decimals);
+    // Trim insignificant zeros, but keep the familiar two decimals ("0.50").
+    while body.ends_with('0')
+        && body.split_once('.').is_some_and(|(_, fraction)| fraction.len() > 2)
+    {
+        body.pop();
+    }
     let sign = if v < 0.0 { "-" } else { "" };
-    let body = format_fixed_abs(v.abs());
     if body == "0.00" {
         // Never render "-0.00".
         body
@@ -317,8 +335,13 @@ pub fn custom_range_display(
 
 /// Two-decimal fixed string with thousands separators for a non-negative value.
 fn format_fixed_abs(v: f64) -> String {
-    let s = format!("{:.2}", v);
-    let (int_part, frac_part) = s.split_once('.').unwrap_or((s.as_str(), "00"));
+    format_fixed_abs_with(v, 2)
+}
+
+/// Fixed-decimal string with thousands separators for a non-negative value.
+fn format_fixed_abs_with(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    let (int_part, frac_part) = s.split_once('.').unwrap_or((s.as_str(), ""));
     let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 1);
     let len = int_part.len();
     for (i, ch) in int_part.chars().enumerate() {
@@ -327,7 +350,11 @@ fn format_fixed_abs(v: f64) -> String {
         }
         grouped.push(ch);
     }
-    format!("{grouped}.{frac_part}")
+    if frac_part.is_empty() {
+        grouped
+    } else {
+        format!("{grouped}.{frac_part}")
+    }
 }
 
 #[cfg(test)]
@@ -762,7 +789,12 @@ mod tests {
         assert_eq!(format_price(999.999), "1,000.00");
         assert_eq!(format_price(0.5), "0.50");
         assert_eq!(format_price(-1234.5), "-1,234.50");
-        assert_eq!(format_price(-0.001), "0.00");
+        // Sub-dollar values keep their significant digits instead of "0.00".
+        assert_eq!(format_price(0.1234), "0.1234");
+        assert_eq!(format_price(0.001234), "0.001234");
+        assert_eq!(format_price(0.00001234), "0.00001234");
+        assert_eq!(format_price(-0.001), "-0.001");
+        assert_eq!(format_price(0.31), "0.31");
         assert_eq!(format_price(f64::NAN), "—");
     }
 

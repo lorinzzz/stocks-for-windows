@@ -464,6 +464,9 @@ export component RemoveSymbolDialog inherits Rectangle {
 }
 
 export component ShareMenu inherits Rectangle {
+    // Window coordinates of the control that opened the menu.
+    in property <length> anchor-x;
+    in property <length> anchor-y;
     callback copy-link();
     callback open-browser();
     callback dismissed();
@@ -478,8 +481,8 @@ export component ShareMenu inherits Rectangle {
     Surface {
         width: 174px;
         height: actions.preferred-height;
-        x: parent.width - self.width - 16px;
-        y: 82px;
+        x: clamp(8px, root.anchor-x, root.width - self.width - 8px);
+        y: clamp(8px, root.anchor-y, root.height - self.height - 8px);
         actions := VerticalLayout {
             padding: 5px;
             MenuRow { label: "Copy Link"; clicked => { root.copy-link(); } }

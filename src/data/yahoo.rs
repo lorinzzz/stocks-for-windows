@@ -663,6 +663,22 @@ fn align_windows_to_candles(raw: SessionWindows, candles: &[Candle]) -> SessionW
     }
 }
 
+/// Yahoo's exchange codes are terse ("NMS"); show the familiar market name
+/// like Apple Stocks does. Unknown codes pass through unchanged.
+fn display_exchange(raw: &str) -> String {
+    let code = raw.trim();
+    match code.to_ascii_uppercase().as_str() {
+        "NMS" | "NGM" | "NCM" | "NASDAQ" | "NASDAQGS" | "NASDAQGM" | "NASDAQCM" => {
+            "NASDAQ".to_string()
+        }
+        "NYQ" | "NYS" | "NYSE" => "NYSE".to_string(),
+        "PCX" | "NYSEARCA" => "NYSE Arca".to_string(),
+        "ASE" | "NYSEAMERICAN" => "NYSE American".to_string(),
+        "BTS" | "BATS" => "BATS".to_string(),
+        _ => code.to_string(),
+    }
+}
+
 /// Parse a full chart JSON payload into a `ChartView`.
 fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let chart = payload
@@ -717,7 +733,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let exchange_name = pick_str(tmeta.and_then(|m| m.exchange_name.as_ref()), "exchangeName");
     let full_exchange_name =
         pick_str(tmeta.and_then(|m| m.full_exchange_name.as_ref()), "fullExchangeName");
-    let exchange = exchange_name.or(full_exchange_name).unwrap_or_default();
+    let exchange = display_exchange(&exchange_name.or(full_exchange_name).unwrap_or_default());
 
     let regular_price = pick_f64(
         tmeta.and_then(|m| m.regular_market_price),
@@ -1239,7 +1255,7 @@ mod tests {
         assert_eq!(view.symbol, "AAPL");
         assert_eq!(view.name, "Apple Inc.");
         assert_eq!(view.currency, "USD");
-        assert_eq!(view.exchange, "NMS");
+        assert_eq!(view.exchange, "NASDAQ");
         assert_eq!(view.regular_price, Some(328.73));
         assert_eq!(view.prev_close, Some(326.57));
         assert_eq!(view.regular_market_time_s, Some(1_797_541_201));
@@ -1319,7 +1335,7 @@ mod tests {
         assert_eq!(q.symbol, "AAPL");
         assert_eq!(q.name, "Apple Inc.");
         assert_eq!(q.currency, "USD");
-        assert_eq!(q.exchange, "NMS");
+        assert_eq!(q.exchange, "NASDAQ");
         assert_eq!(q.regular_price, 328.73);
         assert_eq!(q.regular_prev_close, 326.57);
         assert_eq!(q.session, MarketSession::PostMarket);
@@ -2175,5 +2191,15 @@ mod tests {
         }
         let (_, offset) = parse_series_payload(&missing, "AAPL", ChartRange::W1, 0).unwrap();
         assert_eq!(offset, None);
+    }
+
+    #[test]
+    fn exchange_codes_display_familiar_market_names() {
+        assert_eq!(display_exchange("NMS"), "NASDAQ");
+        assert_eq!(display_exchange("NasdaqGS"), "NASDAQ");
+        assert_eq!(display_exchange("NYQ"), "NYSE");
+        assert_eq!(display_exchange("PCX"), "NYSE Arca");
+        assert_eq!(display_exchange("TOR"), "TOR");
+        assert_eq!(display_exchange(""), "");
     }
 }

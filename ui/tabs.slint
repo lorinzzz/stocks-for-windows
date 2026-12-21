@@ -170,6 +170,28 @@ export component Tabs inherits Rectangle {
         }
     }
 
+    // Keep the active tab inside the scrollable strip (Ctrl+Tab, clicks and
+    // closes). Segments are evenly distributed, so the active range is known.
+    private property <length> segment-width: root.tabs.length <= 1
+        ? tab-scroll.width
+        : tab-scroll.content-width / root.tabs.length;
+    private property <length> active-left: root.segment-width * max(0, root.active-tab);
+    private property <length> active-right: root.active-left + root.segment-width;
+    changed active-tab => {
+        if (root.active-left < -tab-scroll.content-x) {
+            tab-scroll.content-x = -root.active-left;
+        } else if (root.active-right > -tab-scroll.content-x + tab-scroll.width) {
+            tab-scroll.content-x = tab-scroll.width - root.active-right;
+        }
+    }
+    changed tabs => {
+        if (root.active-left < -tab-scroll.content-x) {
+            tab-scroll.content-x = -root.active-left;
+        } else if (root.active-right > -tab-scroll.content-x + tab-scroll.width) {
+            tab-scroll.content-x = tab-scroll.width - root.active-right;
+        }
+    }
+
     PlusButton {
         x: parent.width - 6px - 26px;
         y: 6px;

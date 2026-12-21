@@ -34,6 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REGULAR_REFRESH_MS: u64 = 60_000;
 const CLOSED_REFRESH_MS: u64 = 300_000;
+const RETRY_REFRESH_MS: u64 = 60_000;
 const TIMER_TICK_MS: u64 = 30_000;
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -888,6 +889,20 @@ fn rebuild_rows(
     set_rows(app, prepared);
 }
 
+/// Pick up watchlist edits another window persisted, then repaint if needed.
+fn reload_watchlist(
+    app: &MainWindow,
+    store: &Shared<WatchlistStore>,
+    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    change_mode: &Shared<ChangeMode>,
+    sort: &Shared<SortState>,
+) {
+    let changed = store.lock().unwrap().reload();
+    if changed {
+        rebuild_rows(app, store, snapshots, change_mode, sort);
+    }
+}
+
 /// Checkbox state for the membership dialog: a list is checked when it actually
 /// contains `symbol`, independent of which list is currently selected (that is
 /// what `list_checks` is for). Matching is case-insensitive, mirroring the
@@ -939,6 +954,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             sort_key: session.sort_key,
             sort_ascending: session.sort_ascending,
             change_mode: session.change_mode,
+            range: session.range,
             show_currency: session.show_currency,
             ..Default::default()
         };
@@ -951,6 +967,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             app.window().set_position(slint::PhysicalPosition::new(x, y));
         }
     }
+    if session.maximized {
+        // Restore the normal geometry first, so unmaximizing returns to it.
+        app.window().set_maximized(true);
+    }
+    // Last non-maximized size and position, kept so maximizing does not
+    // overwrite them in the saved session.
+    let normal_geometry: Shared<Option<((f32, f32), (i32, i32))>> = Arc::new(Mutex::new(
+        session.size.zip(session.position),
+    ));
     app.set_selected_range(range_at(session.range as i32).index() as i32);
     app.set_show_currency(session.show_currency);
 
@@ -981,14 +1006,28 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let sort = sort.clone();
         let change_mode = change_mode.clone();
+        let normal_geometry = normal_geometry.clone();
         move |app: &MainWindow| {
             if !writable {
                 return;
             }
             let sort = *sort.lock().unwrap();
             let window = app.window();
-            let size = window.size().to_logical(window.scale_factor());
-            let position = window.position();
+            let maximized = window.is_maximized();
+            let (size, position) = if maximized {
+                // Keep the geometry to restore to when unmaximizing.
+                normal_geometry.lock().unwrap().unwrap_or_else(|| {
+                    let size = window.size().to_logical(window.scale_factor());
+                    let position = window.position();
+                    ((size.width, size.height), (position.x, position.y))
+                })
+            } else {
+                let size = window.size().to_logical(window.scale_factor());
+                let position = window.position();
+                let geometry = ((size.width, size.height), (position.x, position.y));
+                *normal_geometry.lock().unwrap() = Some(geometry);
+                geometry
+            };
             let state = crate::view_state::ViewState {
                 tabs: tabs.lock().unwrap().clone(),
                 active_tab: app.get_active_tab().max(0) as usize,
@@ -997,8 +1036,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 change_mode: *change_mode.lock().unwrap(),
                 range: app.get_selected_range().max(0) as usize,
                 show_currency: app.get_show_currency(),
-                size: Some((size.width, size.height)),
-                position: Some((position.x, position.y)),
+                size: Some(size),
+                position: Some(position),
+                maximized,
             };
             if let Err(error) = state.save(&session_path) {
                 eprintln!("Couldn't save Stocks view state: {error}");
@@ -1321,6 +1361,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         let tx = tx.clone();
         let saved = saved.clone();
+        let saved_path = saved_path.clone();
         app.on_news_page_requested(move |page| {
             let app = weak.unwrap();
             app.set_news_page(page);
@@ -1328,6 +1369,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 app.set_page_news(ModelRc::default());
                 tx.send(Request::News(String::new())).ok();
             } else if page == 2 {
+                // Another window may have saved or removed a story meanwhile.
+                if let Some(path) = &saved_path {
+                    *saved.lock().unwrap() = crate::data::saved::SavedStories::load(path);
+                }
                 show_saved_stories(&app, &saved.lock().unwrap());
             }
         });
@@ -1341,19 +1386,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 copy_to_clipboard(&url);
                 return;
             }
-            let mut saved = saved.lock().unwrap();
-            saved.toggle(crate::data::saved::SavedStory {
+            toggle_saved_story(&saved, path.as_deref(), crate::data::saved::SavedStory {
                 title: title.to_string(),
                 url: url.to_string(),
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
             });
-            if let Some(path) = &path {
-                let _ = saved.save(path);
-            }
             let app = weak.unwrap();
             if app.get_news_page() == 2 {
-                show_saved_stories(&app, &saved);
+                show_saved_stories(&app, &saved.lock().unwrap());
             }
         });
     }
@@ -1364,14 +1405,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         app.on_save_story_requested(move || {
             let story = { last_story.lock().unwrap().clone() };
             if let Some(story) = story {
-                let mut store = saved.lock().unwrap();
-                store.toggle(story);
-                if let Some(path) = &saved_path {
-                    let _ = store.save(path);
-                }
+                toggle_saved_story(&saved, saved_path.as_deref(), story);
                 let app = weak.unwrap();
                 if app.get_news_page() == 2 {
-                    show_saved_stories(&app, &store);
+                    show_saved_stories(&app, &saved.lock().unwrap());
                 }
             }
         });
@@ -1449,10 +1486,20 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let weak = app.as_weak();
+        let normal_geometry = normal_geometry.clone();
+        let persist_view = persist_view.clone();
         app.on_maximize_window_requested(move || {
             let app = weak.unwrap();
             let window = app.window();
-            window.set_maximized(!window.is_maximized());
+            let maximizing = !window.is_maximized();
+            if maximizing {
+                let size = window.size().to_logical(window.scale_factor());
+                let position = window.position();
+                *normal_geometry.lock().unwrap() =
+                    Some(((size.width, size.height), (position.x, position.y)));
+            }
+            window.set_maximized(maximizing);
+            persist_view(&app);
         });
     }
 
@@ -1689,10 +1736,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let weak = app.as_weak();
         let tx = tx.clone();
         app.on_refresh(move || {
-            let selected = weak.upgrade().map(|app| app.get_selected_symbol()).unwrap_or_default();
+            let Some(app) = weak.upgrade() else { return };
+            let selected = app.get_selected_symbol();
+            reload_watchlist(&app, &store, &snapshots, &change_mode, &sort);
             let symbols = refresh_symbols_with_selected(store_ref_symbols(&store), &selected);
             tx.send(Request::Refresh(symbols)).ok();
         });
@@ -1962,6 +2014,18 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             if created {
+                // A Manage or Add-to-Watchlist dialog may still be open behind
+                // the New Watchlist sheet; show the new list there too.
+                if app.get_manage_open() {
+                    let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
+                        manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
+                    ));
+                    app.set_manageable_list_names(names);
+                }
+                if app.get_add_symbol_open() {
+                    let target = app.get_add_symbol_target();
+                    sync_membership_checks(&app, &store, &target);
+                }
                 let symbols = refresh_symbols_with_selected(symbols, &app.get_selected_symbol());
                 tx.send(Request::Refresh(symbols)).ok();
             }
@@ -2165,8 +2229,21 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // if selection changed while this request was queued.
                         let selected = focus_w.lock().unwrap().symbol.clone();
                         let symbols = refresh_symbols_with_selected(symbols, &selected);
-                        let fetched = client.fetch_snapshots(&symbols);
-                        let (mut snaps, _failed) = fetched.unwrap_or_default();
+                        let (mut snaps, _failed) = match client.fetch_snapshots(&symbols) {
+                            Ok(fetched) => fetched,
+                            // A network failure says nothing about the market
+                            // session; keep the last known status and retry soon
+                            // instead of showing "Market Closed" for five minutes.
+                            Err(_) => {
+                                *last_refresh_w.lock().unwrap() = (now_ms(), RETRY_REFRESH_MS);
+                                continue;
+                            }
+                        };
+                        if snaps.is_empty() && !symbols.is_empty() {
+                            // Empty data is throttling, not a closed market.
+                            *last_refresh_w.lock().unwrap() = (now_ms(), RETRY_REFRESH_MS);
+                            continue;
+                        }
                         let any_regular = snaps
                             .iter()
                             .any(|s| s.session == MarketSession::Regular);
@@ -2540,6 +2617,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let timer = Timer::default();
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let last_refresh = last_refresh.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
@@ -2551,10 +2631,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let now = now_ms();
                 if now - last >= interval as i64 {
                     *last_refresh.lock().unwrap() = (now, interval);
-                    let selected = weak
-                        .upgrade()
-                        .map(|app| app.get_selected_symbol())
-                        .unwrap_or_default();
+                    let Some(app) = weak.upgrade() else { return };
+                    reload_watchlist(&app, &store, &snapshots, &change_mode, &sort);
+                    let selected = app.get_selected_symbol();
                     let symbols =
                         refresh_symbols_with_selected(store_ref_symbols(&store), &selected);
                     tx.send(Request::Refresh(symbols)).ok();
@@ -2639,6 +2718,38 @@ fn show_saved_stories(app: &MainWindow, saved: &crate::data::saved::SavedStories
         ..Default::default()
     }).collect();
     app.set_page_news(ModelRc::new(VecModel::from(items)));
+}
+
+/// Toggle a saved story against the latest on-disk file under a
+/// cross-process lock. Two windows therefore merge their saves instead of the
+/// last writer replacing the other's entries. Returns whether the story is now
+/// saved (None when the file could not be updated).
+fn toggle_saved_story(
+    saved: &Shared<crate::data::saved::SavedStories>,
+    path: Option<&Path>,
+    story: crate::data::saved::SavedStory,
+) -> Option<bool> {
+    let Some(path) = path else {
+        return Some(saved.lock().unwrap().toggle(story));
+    };
+    let lock_path = path.with_extension("lock");
+    if let Some(dir) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    lock.lock().ok()?;
+    let mut latest = crate::data::saved::SavedStories::load(path);
+    let is_saved = latest.toggle(story);
+    let saved_ok = latest.save(path).ok();
+    *saved.lock().unwrap() = latest;
+    let _ = lock.unlock();
+    saved_ok.map(|()| is_saved)
 }
 
 fn quote_url(symbol: &str) -> String {
@@ -2997,5 +3108,37 @@ mod tests {
         assert_eq!(series_display_offset(None, None), 0);
         // A reported UTC+0 exchange offset must not fall back to the quote.
         assert_eq!(series_display_offset(Some(0), Some(-18_000)), 0);
+    }
+
+    #[test]
+    fn saved_story_toggles_merge_across_stale_windows() {
+        use crate::data::saved::{SavedStories, SavedStory};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stocks-saved-merge-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("stocks").join("saved-stories.json");
+        let story = |url: &str, saved_at: i64| SavedStory {
+            title: url.to_uppercase(),
+            url: url.to_string(),
+            publisher: "Test".into(),
+            saved_at,
+        };
+        // Two windows each loaded the (empty) file before either saved.
+        let window_a: Shared<SavedStories> = Arc::new(Mutex::new(SavedStories::load(&path)));
+        let window_b: Shared<SavedStories> = Arc::new(Mutex::new(SavedStories::load(&path)));
+
+        assert_eq!(toggle_saved_story(&window_a, Some(&path), story("https://a", 1)), Some(true));
+        assert_eq!(toggle_saved_story(&window_b, Some(&path), story("https://b", 2)), Some(true));
+        // Toggling an already-saved URL removes it; the other window's entry stays.
+        assert_eq!(toggle_saved_story(&window_b, Some(&path), story("https://a", 1)), Some(false));
+
+        let disk = SavedStories::load(&path);
+        assert!(!disk.contains("https://a"));
+        assert!(disk.contains("https://b"));
+        assert_eq!(window_b.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

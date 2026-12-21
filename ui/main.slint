@@ -75,6 +75,8 @@ export component MainWindow inherits Window {
     in-out property <[NewsItem]> page-news;
     in-out property <string> pending-removal;
     private property <string> share-symbol;
+    private property <length> share-x: root.width - 200px;
+    private property <length> share-y: 90px;
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <bool> search-has-query;
@@ -266,7 +268,11 @@ export component MainWindow inherits Window {
             story-action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
             more-data => { root.more-data(); }
             add-earnings-event => { root.add-earnings-event(); }
-            share-clicked => { root.share-symbol = root.selected-symbol; }
+            share-clicked => {
+                root.share-x = root.width - 200px;
+                root.share-y = 90px;
+                root.share-symbol = root.selected-symbol;
+            }
             more-clicked => { root.window-menu-x = root.width - 220px; root.window-menu-y = 90px; root.window-menu-open = !root.window-menu-open; }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
@@ -390,7 +396,9 @@ export component MainWindow inherits Window {
     if root.add-symbol-open : AddSymbolDialog {
         symbol: root.add-symbol-target;
         checks: root.add-symbol-checks;
-        covered: root.new-list-open;
+        // Both the New Watchlist sheet and the global remove confirmation can
+        // open above this dialog; take focus back when either closes.
+        covered: root.new-list-open || !root.pending-removal.is-empty;
         membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
         new-list-clicked => { root.new-list-open = true; }
         close => { root.add-symbol-open = false; }
@@ -420,6 +428,8 @@ export component MainWindow inherits Window {
         }
         share(sym) => {
             root.row-menu-open = false;
+            root.share-x = root.row-menu-x;
+            root.share-y = root.row-menu-y;
             root.share-symbol = sym;
         }
         copy-link(sym) => {
@@ -444,7 +454,12 @@ export component MainWindow inherits Window {
         new-watchlist => { root.window-menu-open = false; root.new-list-open = true; }
         manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
         saved-stories => { root.window-menu-open = false; root.news-page-requested(2); }
-        share => { root.window-menu-open = false; root.share-symbol = root.selected-symbol; }
+        share => {
+            root.window-menu-open = false;
+            root.share-x = root.window-menu-x;
+            root.share-y = root.window-menu-y + 40px;
+            root.share-symbol = root.selected-symbol;
+        }
         add-to-watchlist => {
             root.window-menu-open = false;
             root.add-symbol-requested(root.selected-symbol);
@@ -453,6 +468,8 @@ export component MainWindow inherits Window {
         close => { root.window-menu-open = false; root.close-window-requested(); }
     }
     if !root.share-symbol.is-empty : ShareMenu {
+        anchor-x: root.share-x;
+        anchor-y: root.share-y;
         copy-link => { root.copy-link-requested(root.share-symbol); root.share-symbol = ""; }
         open-browser => { root.open-quote(root.share-symbol); root.share-symbol = ""; }
         dismissed => { root.share-symbol = ""; }

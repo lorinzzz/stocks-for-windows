@@ -18,6 +18,7 @@ pub struct ViewState {
     pub show_currency: bool,
     pub size: Option<(f32, f32)>,
     pub position: Option<(i32, i32)>,
+    pub maximized: bool,
 }
 
 impl ViewState {
@@ -89,6 +90,7 @@ mod tests {
             sort_ascending: Some(false),
             change_mode: ChangeMode::PercentageChange,
             show_currency: true,
+            maximized: true,
             tabs: vec!["AAPL".into(), "NVDA".into()],
             active_tab: 1,
             ..Default::default()
@@ -99,6 +101,7 @@ mod tests {
         assert_eq!(restored.sort_ascending, Some(false));
         assert_eq!(restored.change_mode, ChangeMode::PercentageChange);
         assert!(restored.show_currency);
+        assert!(restored.maximized);
         assert_eq!(restored.tabs[restored.active_tab], "NVDA");
     }
 
@@ -112,6 +115,7 @@ mod tests {
             assert_eq!(restored.change_mode, ChangeMode::PriceChange);
             assert_eq!(restored.sort_key, 4);
             assert!(restored.show_currency);
+            assert!(!restored.maximized);
         }
     }
 }
