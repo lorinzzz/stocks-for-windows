@@ -169,10 +169,83 @@ struct SeriesPrepared {
     axis_labels: Vec<String>,
     axis_x_labels: Vec<String>,
     volume_bars: Vec<f32>,
+    /// Formatted signed percent from the first to the last candle of the
+    /// selected period (empty on 1D, where the quote's daily change rules).
+    period_change: String,
+    /// `None` when the period move is unavailable (single/empty series); the
+    /// chart then keeps the regular-session trend.
+    period_gain: Option<bool>,
+    /// The real previous regular close mapped into the path's inverted
+    /// 0..100 viewbox Y. `None` means unknown or outside the visible scale.
+    baseline_y: Option<f32>,
 }
 
-fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
+/// Context needed for the chart, read from the live quote snapshot on the
+/// worker: exchange UTC offset for labels and the previous REGULAR close for
+/// the 1D dotted baseline. A missing/zero/non-finite close becomes `None`.
+fn series_context(
+    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    symbol: &str,
+) -> (i32, Option<f64>) {
+    let map = snapshots.lock().unwrap();
+    map.get(symbol)
+        .map(|q| {
+            let prev = q.regular_prev_close;
+            (q.gmtoffset_sec, prev.is_finite().then_some(prev).filter(|p| *p > 0.0))
+        })
+        .unwrap_or((0, None))
+}
+
+/// Map a real previous close into the same padded bounds as `path_commands`
+/// (inverted Y: 0 = plot top, 100 = plot bottom). Return `None` when the
+/// price is unknown or falls outside the visible scale, so the UI omits the
+/// dotted baseline instead of drawing a fake one at the bottom edge.
+fn previous_close_y(prices: &[f64], prev_close: Option<f64>) -> Option<f32> {
+    let prev = prev_close?;
+    if !prev.is_finite() || prev <= 0.0 || prices.is_empty() {
+        return None;
+    }
+    let (low, high) = padded_bounds(prices, DETAIL_TOP_PADDING)?;
+    if prev < low || prev > high || high <= low {
+        return None;
+    }
+    let y = 100.0 * (high - prev) / (high - low);
+    // Match path_commands' 2-decimal coordinates so the dots align with the
+    // drawn line when the previous close equals one of its points.
+    let y = (y * 100.0).round() / 100.0;
+    (0.0..=100.0).contains(&y).then_some(y as f32)
+}
+
+/// Chart trend: 1D follows the quote's regular-session move; longer ranges
+/// follow the selected period, falling back to the quote when unavailable.
+fn chart_gain(range: ChartRange, period_gain: Option<bool>, regular_gain: bool) -> bool {
+    if range == ChartRange::D1 {
+        regular_gain
+    } else {
+        period_gain.unwrap_or(regular_gain)
+    }
+}
+
+fn prepare_series(
+    series: &types::Series,
+    offset_sec: i32,
+    prev_close: Option<f64>,
+) -> SeriesPrepared {
     let prices: Vec<f64> = series.candles.iter().map(|c| c.price).collect();
+    // Period move is computed from the selected series, never from the
+    // quote's daily change. The quote still supplies the primary change line
+    // and the separate extended-hours line in the header.
+    let (period_change, period_gain) = if prices.len() < 2 || series.range == ChartRange::D1 {
+        (String::new(), None)
+    } else {
+        let move_ = session::custom_range_display(prices.first().copied(), prices.last().copied());
+        (move_.change, Some(move_.gain))
+    };
+    let baseline_y = if series.range == ChartRange::D1 {
+        previous_close_y(&prices, prev_close)
+    } else {
+        None
+    };
     // Hover labels: legacy full readout plus the FW2-B two-line split
     // (bold date line / blue price line).
     let hover_dates: Vec<String> = series
@@ -217,6 +290,9 @@ fn prepare_series(series: &types::Series, offset_sec: i32) -> SeriesPrepared {
         axis_labels: axis_labels(&prices),
         axis_x_labels: axis_x_labels(series, offset_sec),
         volume_bars,
+        period_change,
+        period_gain,
+        baseline_y,
     }
 }
 
@@ -517,6 +593,13 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
         s.axis_x_labels.iter().map(Into::into).collect::<Vec<_>>(),
     ));
     app.set_detail_axis_x_labels(axis_x);
+    app.set_detail_baseline_y(s.baseline_y.unwrap_or(-1.0));
+    app.set_detail_period_change(s.period_change.clone().into());
+    app.set_detail_chart_gain(chart_gain(
+        range,
+        s.period_gain,
+        app.get_detail_gain(),
+    ));
     // NOTE: detail-stats are per-SYMBOL quote data — they are applied by the
     // refresh closure / row selection (apply_cached_stats), NOT here; setting
     // them from series data would clobber real values with placeholders.
@@ -531,6 +614,9 @@ fn clear_chart(app: &MainWindow) {
     app.set_detail_hover_prices(ModelRc::default());
     app.set_detail_volume_bars(ModelRc::default());
     app.set_detail_custom_range_text("".into());
+    app.set_detail_baseline_y(-1.0);
+    app.set_detail_period_change("".into());
+    app.set_detail_chart_gain(app.get_detail_gain());
 }
 
 fn show_symbol(
@@ -1998,13 +2084,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 }
                 Request::Series(symbol, range) => {
                     if let Ok(series) = client.fetch_series(&symbol, range) {
-                        let offset = snapshots_w
-                            .lock()
-                            .unwrap()
-                            .get(&symbol)
-                            .map(|q| q.gmtoffset_sec)
-                            .unwrap_or(0);
-                        let prepared = prepare_series(&series, offset);
+                        let (offset, prev_close) = series_context(&snapshots_w, &symbol);
+                        let prepared = prepare_series(&series, offset, prev_close);
                         let weak_chart = weak.clone();
                         let chart_symbol = symbol.clone();
                         let _ = invoke_from_event_loop(move || {
@@ -2401,5 +2482,138 @@ mod tests {
         let (low, high) = padded_bounds(&[50.0, 50.0], DETAIL_TOP_PADDING).unwrap();
         assert!(low < 50.0 && high > 50.0);
         assert!(path_commands(&[50.0], DETAIL_TOP_PADDING).contains("50.00"));
+    }
+
+    #[test]
+    fn detail_padding_stays_13_percent_above_and_8_percent_below() {
+        assert!((DETAIL_TOP_PADDING - 0.13).abs() < 1e-12);
+        assert!((BASE_PADDING - 0.08).abs() < 1e-12);
+        let prices = [100.0, 120.0];
+        let (low, high) = padded_bounds(&prices, DETAIL_TOP_PADDING).unwrap();
+        assert!((low - 98.4).abs() < 1e-8, "low={low}");
+        assert!((high - 122.6).abs() < 1e-8, "high={high}");
+    }
+
+    #[test]
+    fn previous_close_maps_into_the_visible_scale() {
+        let prices = [100.0, 110.0, 120.0];
+        // low=98.4, high=122.6, span=24.2 — the same bounds as the path.
+        let y = previous_close_y(&prices, Some(115.0)).unwrap();
+        assert!((y - 31.40).abs() < 0.01, "y={y}");
+        let y = previous_close_y(&prices, Some(110.0)).unwrap();
+        assert!((y - 52.07).abs() < 0.01, "y={y}");
+        // A value at the visible edge maps to the plot edge, not past it.
+        assert_eq!(previous_close_y(&prices, Some(98.4)), Some(100.0));
+        assert_eq!(previous_close_y(&prices, Some(122.6)), Some(0.0));
+        // Flat series sit centered in their 0.1% fallback pad.
+        assert_eq!(previous_close_y(&[50.0, 50.0], Some(50.0)), Some(50.0));
+    }
+
+    #[test]
+    fn previous_close_is_omitted_when_unknown_or_out_of_scale() {
+        let prices = [100.0, 110.0, 120.0];
+        assert_eq!(previous_close_y(&prices, None), None);
+        assert_eq!(previous_close_y(&prices, Some(0.0)), None);
+        assert_eq!(previous_close_y(&prices, Some(f64::NAN)), None);
+        assert_eq!(previous_close_y(&prices, Some(f64::INFINITY)), None);
+        // Below the 8%-padded low / above the 13%-padded high: no fake baseline.
+        assert_eq!(previous_close_y(&prices, Some(98.3)), None);
+        assert_eq!(previous_close_y(&prices, Some(122.7)), None);
+        assert_eq!(previous_close_y(&[], Some(110.0)), None);
+    }
+
+    #[test]
+    fn series_context_reads_offset_and_usable_previous_close() {
+        let mut snapshots = HashMap::new();
+        let mut quote = QuoteSnapshot {
+            gmtoffset_sec: -14_400,
+            regular_prev_close: 326.57,
+            ..Default::default()
+        };
+        snapshots.insert("AAPL".to_string(), quote.clone());
+        let shared: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(snapshots));
+        assert_eq!(series_context(&shared, "AAPL"), (-14_400, Some(326.57)));
+        assert_eq!(series_context(&shared, "MSFT"), (0, None));
+        quote.regular_prev_close = 0.0;
+        shared.lock().unwrap().insert("AAPL".to_string(), quote);
+        assert_eq!(series_context(&shared, "AAPL"), (-14_400, None));
+    }
+
+    #[test]
+    fn period_change_uses_the_selected_series_not_the_daily_quote() {
+        let candles = vec![
+            types::Candle { t_ms: 1, price: 100.0, volume: None },
+            types::Candle { t_ms: 2, price: 110.0, volume: None },
+            types::Candle { t_ms: 3, price: 120.0, volume: None },
+        ];
+        let series = types::Series {
+            range: ChartRange::M1,
+            candles,
+            ..Default::default()
+        };
+        let prepared = prepare_series(&series, 0, Some(115.0));
+        assert_eq!(prepared.period_change, "+20.00%");
+        assert_eq!(prepared.period_gain, Some(true));
+        assert_eq!(prepared.baseline_y, None); // no 1D dotted line on long ranges
+
+        let down = types::Series {
+            range: ChartRange::Y1,
+            candles: vec![
+                types::Candle { t_ms: 1, price: 120.0, volume: None },
+                types::Candle { t_ms: 2, price: 100.0, volume: None },
+            ],
+            ..Default::default()
+        };
+        let prepared = prepare_series(&down, 0, None);
+        assert_eq!(prepared.period_change, "-16.67%");
+        assert_eq!(prepared.period_gain, Some(false));
+
+        // 1D keeps the quote's daily change: no period text, real baseline.
+        let intraday = types::Series { range: ChartRange::D1, ..down };
+        let prepared = prepare_series(&intraday, 0, Some(110.0));
+        assert_eq!(prepared.period_change, "");
+        assert_eq!(prepared.period_gain, None);
+        assert!(prepared.baseline_y.is_some());
+    }
+
+    #[test]
+    fn chart_trend_follows_the_period_only_beyond_one_day() {
+        assert!(chart_gain(ChartRange::D1, Some(false), true));
+        assert!(!chart_gain(ChartRange::W1, Some(false), true));
+        assert!(chart_gain(ChartRange::M1, Some(true), false));
+        // Missing period data falls back to the regular-session trend.
+        assert!(!chart_gain(ChartRange::Y5, None, false));
+        assert!(chart_gain(ChartRange::All, None, true));
+    }
+
+    #[test]
+    fn regular_change_and_extended_line_survive_period_chart() {
+        let quote = QuoteSnapshot {
+            symbol: "AAPL".into(),
+            regular_price: 102.4,
+            regular_prev_close: 100.0,
+            extended_price: Some(103.0),
+            extended_prev_close: Some(102.4),
+            session: MarketSession::PostMarket,
+            ..Default::default()
+        };
+        let row = prepare_row(&quote, ChangeMode::default());
+        assert_eq!(row.change, "+2.40"); // visible regular-session change
+        assert!(row.gain);
+        assert_eq!(row.secondary, "After hours +0.59%"); // separate line
+
+        let series = types::Series {
+            range: ChartRange::M1,
+            candles: vec![
+                types::Candle { t_ms: 1, price: 98.0, volume: None },
+                types::Candle { t_ms: 2, price: 110.0, volume: None },
+            ],
+            ..Default::default()
+        };
+        let prepared = prepare_series(&series, 0, None);
+        assert_eq!(prepared.period_change, "+12.24%");
+        // Computing period performance never rewrites the quote's numbers.
+        assert_eq!(row.change, "+2.40");
+        assert_eq!(row.secondary, "After hours +0.59%");
     }
 }

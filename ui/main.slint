@@ -62,6 +62,10 @@ export component MainWindow inherits Window {
     in-out property <bool> show-currency;
     in-out property <string> detail-change;
     in-out property <bool> detail-gain: true;
+    // Selected-period performance (ranges beyond 1D) and the trend that
+    // colors the chart. The regular-session change above stays visible.
+    in-out property <string> detail-period-change;
+    in-out property <bool> detail-chart-gain: true;
     in-out property <string> detail-secondary;
     in-out property <bool> detail-secondary-gain: true;   // colors detail-secondary per spec §6
     in-out property <string> detail-earnings;              // "Earnings Report <date>" (empty hides banner)
@@ -79,6 +83,9 @@ export component MainWindow inherits Window {
     in-out property <string> search-status;
     in-out property <[PointData]> detail-series;
     in-out property <string> detail-series-commands;
+    // 1D previous close mapped into the chart's inverted 0..100 viewbox Y;
+    // -1 means unknown / outside the visible scale (no dotted baseline).
+    in-out property <float> detail-baseline-y: -1;
     in-out property <[string]> detail-axis-labels;       // 5 y-axis labels, bottom→top
     in-out property <[string]> detail-axis-x-labels;   // up to 5 x-axis ticks, left→right
     // FW2-B contracts (volume band + stats grid + two-line hover readout)
@@ -236,6 +243,8 @@ export component MainWindow inherits Window {
                 : root.detail-price;
             change: root.detail-change;
             gain: root.detail-gain;
+            period-change: root.detail-period-change;
+            chart-gain: root.detail-chart-gain;
             secondary: root.detail-secondary;
             secondary-gain: root.detail-secondary-gain;
             earnings-text: root.detail-earnings;
@@ -257,7 +266,16 @@ export component MainWindow inherits Window {
             range-index: root.selected-range;
             series: root.detail-series;
             series-commands: root.detail-series-commands;
-            range-selected(i) => { root.selected-range = i; root.range-selected(i); }
+            baseline-y: root.detail-baseline-y;
+            range-selected(i) => {
+                root.selected-range = i;
+                // Clear the old range's performance immediately; the bridge
+                // repopulates it (and the chart trend) with the new series.
+                root.detail-period-change = "";
+                root.detail-chart-gain = root.detail-gain;
+                root.detail-baseline-y = -1;
+                root.range-selected(i);
+            }
         }
             if root.news-page != 0 : VerticalLayout {
                 HorizontalLayout {

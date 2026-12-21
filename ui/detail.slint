@@ -235,6 +235,11 @@ export component DetailPane inherits Rectangle {
     in property <string> price;
     in property <string> change;
     in property <bool> gain;
+    // Period performance is supplied for ranges beyond 1D; it is shown in the
+    // caption line and colors the chart. The quote's regular-session change
+    // above stays visible and the extended-hours line stays separate.
+    in property <string> period-change;
+    in property <bool> chart-gain;
     in property <string> secondary;
     in property <bool> secondary-gain;
     // Earnings banner above the chart (empty string hides it).
@@ -246,6 +251,9 @@ export component DetailPane inherits Rectangle {
     in property <int> range-index;
     in property <[PointData]> series;
     in property <string> series-commands;
+    // 1D previous close mapped into the path's 0..100 viewbox Y (inverted).
+    // Negative means "unknown / outside the visible scale" — omit the dots.
+    in property <float> baseline-y: -1;
     in property <[string]> axis-x-labels;
     in property <[string]> hover-dates;
     in property <[string]> hover-prices;
@@ -267,7 +275,10 @@ export component DetailPane inherits Rectangle {
         "", "Past Week", "Past Month", "Past 3 Months", "Past 6 Months", "Year to Date",
         "Past Year", "Past 2 Years", "Past 5 Years", "Past 10 Years", "All History"
     ];
-    private property <color> trend: root.gain ? Theme.gain : Theme.loss;
+    // Chart line/area and period caption follow the selected period; the
+    // quote's primary change keeps its own regular-session color.
+    private property <color> trend: root.chart-gain ? Theme.gain : Theme.loss;
+    private property <color> change-trend: root.gain ? Theme.gain : Theme.loss;
     private property <color> grid-color: Theme.separator.with-alpha(0.55);
     private property <length> inset: 16px;
     private property <length> gutter: 74px;
@@ -424,16 +435,29 @@ export component DetailPane inherits Rectangle {
                             font-family: Theme.font-text;
                             font-size: 15px;
                             font-weight: 600;
-                            color: root.trend;
+                            color: root.change-trend;
                             vertical-alignment: center;
                             horizontal-alignment: right;
                         }
                     }
-                    if root.range-index > 0 && root.range-index < root.range-captions.length : Text {
-                        text: root.range-captions[root.range-index];
-                        color: Theme.text-secondary;
-                        font-family: Theme.font-text;
-                        font-size: 12px;
+                    if root.range-index > 0 && root.range-index < root.range-captions.length : HorizontalLayout {
+                        height: 16px;
+                        spacing: 6px;
+                        if !root.period-change.is-empty : Text {
+                            text: root.period-change;
+                            font-family: Theme.font-text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: root.trend;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.range-captions[root.range-index];
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-text;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -555,12 +579,18 @@ export component DetailPane inherits Rectangle {
                 }
                 // Previous-close baseline: dotted on 1D only (Apple's
                 // convention); longer ranges use the plain bottom axis line.
+                // The bridge maps the REAL previous regular close into the
+                // same padded 0..100 viewbox as the path; -1 means unknown or
+                // outside the visible scale, so no fake bottom-line dots.
                 for i in floor(plot.width / 6px) : Rectangle {
                     x: i * 6px;
-                    y: plot.height - 1px;
+                    y: root.snap(plot.absolute-position.y + 1px
+                        + (plot.height - 2px) * root.baseline-y / 100)
+                        - plot.absolute-position.y;
                     width: 2px;
                     height: 1px;
-                    visible: root.range-index == 0;
+                    visible: root.range-index == 0 && root.baseline-y >= 0
+                        && root.baseline-y <= 100;
                     background: Theme.text-secondary.with-alpha(0.65);
                 }
                 line := Path {
