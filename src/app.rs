@@ -966,10 +966,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let Some(target_symbol) = target_symbol else { return };
             {
                 let mut st = store.lock().unwrap();
-                let list = st.current_index();
-                if st.move_symbol_to(list, symbol.as_str(), &target_symbol) {
-                    let _ = st.save();
-                }
+                let active_name = st.current().name.clone();
+                let _ = st.transact(|latest| {
+                    if latest.list_index_by_name(&active_name).is_none() {
+                        return false;
+                    }
+                    let list = latest.current_index();
+                    latest.move_symbol_to(list, symbol.as_str(), &target_symbol)
+                });
             }
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
@@ -1220,9 +1224,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         app.on_favorite_requested(move || {
             let mut st = store.lock().unwrap();
-            let idx = st.current_index();
-            st.toggle_favorite(idx);
-            let _ = st.save();
+            let active_name = st.current().name.clone();
+            let _ = st.transact(|latest| {
+                if latest.list_index_by_name(&active_name).is_none() {
+                    return false;
+                }
+                let idx = latest.current_index();
+                latest.toggle_favorite(idx)
+            });
         });
     }
 
@@ -1326,15 +1335,23 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if sym.is_empty() {
                 return;
             }
-            let symbols = {
+            let (added, symbols) = {
                 let mut st = store.lock().unwrap();
-                let idx = st.current_index();
-                if !st.add_symbol(idx, &sym) {
-                    return;
-                }
-                let _ = st.save();
-                st.current().symbols.clone()
+                let active_name = st.current().name.clone();
+                let added = st
+                    .transact(|latest| {
+                        if latest.list_index_by_name(&active_name).is_none() {
+                            return false;
+                        }
+                        let idx = latest.current_index();
+                        latest.add_symbol(idx, &sym)
+                    })
+                    .unwrap_or(false);
+                (added, st.current().symbols.clone())
             };
+            if !added {
+                return;
+            }
             let rows = weak.unwrap().get_search_results();
             if let Some((i, mut row)) = rows.iter().enumerate().find(|(_, row)| row.symbol == symbol) {
                 row.added = true;
@@ -1397,9 +1414,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let previous_index = app.get_selected_index().max(0) as usize;
             let symbols = {
                 let mut st = store.lock().unwrap();
-                let list = st.current_index();
-                st.remove_symbol(list, &symbol);
-                let _ = st.save();
+                let active_name = st.current().name.clone();
+                let _ = st.transact(|latest| {
+                    if latest.list_index_by_name(&active_name).is_none() {
+                        return false;
+                    }
+                    let list = latest.current_index();
+                    latest.remove_symbol(list, &symbol)
+                });
                 st.current().symbols.clone()
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
@@ -1631,10 +1653,23 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_select_list(move |i| {
             let app = weak.unwrap();
+            let selected_name = {
+                let st = store.lock().unwrap();
+                st.lists()
+                    .get(i.max(0) as usize)
+                    .map(|list| list.name.clone())
+            };
             let symbols = {
                 let mut st = store.lock().unwrap();
-                st.set_current(i.max(0) as usize);
-                let _ = st.save();
+                let _ = st.transact(|latest| {
+                    let Some(idx) = selected_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
+                        return false;
+                    };
+                    latest.set_current(idx)
+                });
                 st.current().symbols.clone()
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
@@ -1653,14 +1688,18 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             let (created, symbols) = {
                 let mut st = store.lock().unwrap();
-                let created = st.new_list(&name);
-                if created {
-                    // Switch to the newly created (last user) list only when
-                    // creation actually succeeded (empty/duplicate names fail).
-                    let new_idx = st.lists().len().saturating_sub(1);
-                    st.set_current(new_idx);
-                    let _ = st.save();
-                }
+                let created = st
+                    .transact(|latest| {
+                        let created = latest.new_list(&name);
+                        if created {
+                            // Switch to the newly created (last user) list only when
+                            // creation actually succeeded (empty/duplicate names fail).
+                            let new_idx = latest.lists().len().saturating_sub(1);
+                            latest.set_current(new_idx);
+                        }
+                        created
+                    })
+                    .unwrap_or(false);
                 (created, st.current().symbols.clone())
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
@@ -1680,10 +1719,21 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             // `i` is in Manage-dialog space (user lists) -> store index + 1.
             let store_idx = i.max(0) as usize + 1;
+            let target_name = {
+                let st = store.lock().unwrap();
+                st.lists().get(store_idx).map(|list| list.name.clone())
+            };
             {
                 let mut st = store.lock().unwrap();
-                st.rename_list(store_idx, &name);
-                let _ = st.save();
+                let _ = st.transact(|latest| {
+                    let Some(idx) = target_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
+                        return false;
+                    };
+                    latest.rename_list(idx, &name)
+                });
             }
             let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
                 manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
@@ -1703,10 +1753,21 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         app.on_list_deleted(move |i| {
             let app = weak.unwrap();
             let store_idx = i.max(0) as usize + 1;
+            let target_name = {
+                let st = store.lock().unwrap();
+                st.lists().get(store_idx).map(|list| list.name.clone())
+            };
             let symbols = {
                 let mut st = store.lock().unwrap();
-                st.remove_list(store_idx);
-                let _ = st.save();
+                let _ = st.transact(|latest| {
+                    let Some(idx) = target_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
+                        return false;
+                    };
+                    latest.remove_list(idx)
+                });
                 st.current().symbols.clone()
             };
             let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
@@ -1726,10 +1787,28 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             let from_idx = from.max(0) as usize + 1;
             let to_idx = to.max(0) as usize + 1;
+            let (from_name, to_name) = {
+                let st = store.lock().unwrap();
+                (
+                    st.lists().get(from_idx).map(|list| list.name.clone()),
+                    st.lists().get(to_idx).map(|list| list.name.clone()),
+                )
+            };
             {
                 let mut st = store.lock().unwrap();
-                st.move_list(from_idx, to_idx);
-                let _ = st.save();
+                let _ = st.transact(|latest| {
+                    let Some(from_cur) = from_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
+                        return false;
+                    };
+                    let to_cur = to_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                        .unwrap_or_else(|| to_idx.min(latest.lists().len().saturating_sub(1)));
+                    latest.move_list(from_cur, to_cur)
+                });
             }
             let names: ModelRc<SharedString> = ModelRc::new(VecModel::from(
                 manageable_names(&store).iter().map(Into::into).collect::<Vec<_>>(),
@@ -1748,14 +1827,27 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_membership_toggled(move |list_idx, symbol, on| {
             let app = weak.unwrap();
+            let target_name = {
+                let st = store.lock().unwrap();
+                st.lists()
+                    .get(list_idx.max(0) as usize)
+                    .map(|list| list.name.clone())
+            };
             let symbols = {
                 let mut st = store.lock().unwrap();
-                if on {
-                    st.add_symbol(list_idx.max(0) as usize, &symbol);
-                } else {
-                    st.remove_symbol(list_idx.max(0) as usize, &symbol);
-                }
-                let _ = st.save();
+                let _ = st.transact(|latest| {
+                    let Some(idx) = target_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
+                        return false;
+                    };
+                    if on {
+                        latest.add_symbol(idx, &symbol)
+                    } else {
+                        latest.remove_symbol(idx, &symbol)
+                    }
+                });
                 st.current().symbols.clone()
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);

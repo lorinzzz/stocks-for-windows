@@ -32,9 +32,49 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Serializes watchlist writes inside this process. An OS file lock handles
+/// other processes; this also covers two `WatchlistStore` instances (or
+/// tests) in the same process targeting the same file.
+static PROCESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusive cross-process lock backed by an OS file lock.
+///
+/// The OS releases the lock if a process exits or crashes, so there is no
+/// stale-lock file to clean up. The lock file itself stays next to the
+/// watchlist file and is reopened for each transaction.
+struct WatchlistLock {
+    file: File,
+}
+
+impl Drop for WatchlistLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_write_lock(path: &Path) -> io::Result<WatchlistLock> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let lock_path = lock_path_for(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(WatchlistLock { file })
+}
 
 /// Name of the undeletable default list (always index 0).
 pub const DEFAULT_LIST_NAME: &str = "My Symbols";
@@ -153,6 +193,16 @@ impl WatchlistStore {
 
     pub fn current_index(&self) -> usize {
         self.current
+    }
+
+    /// Look up a list by its unique name (trimmed, ASCII case-insensitive).
+    /// Names are the stable identity used when a stale window's index has
+    /// shifted underneath it.
+    pub fn list_index_by_name(&self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        self.lists
+            .iter()
+            .position(|list| list.name.eq_ignore_ascii_case(name))
     }
 
     /// Select a list by index (sidebar / Ctrl+Shift+Left-Right).
@@ -359,9 +409,60 @@ impl WatchlistStore {
         self.lists[0].symbols.clone()
     }
 
+    /// Run a mutation against the latest on-disk state under the write lock,
+    /// then persist atomically and refresh `self` with the result.
+    ///
+    /// Before reloading, this window's active list is remembered by NAME.
+    /// The freshly loaded store's `current` index is re-pointed at that same
+    /// list, so a stale index from before another window inserted, deleted,
+    /// or reordered lists cannot send the mutation to the wrong list. If the
+    /// active list no longer exists, selection falls back to "My Symbols".
+    ///
+    /// Mutations should target `latest.current_index()` or a list resolved via
+    /// [`Self::list_index_by_name`]. The file is written only when the lists
+    /// or selection actually changed. On a write error `self` is left in sync
+    /// with the latest pre-mutation snapshot rather than keeping unpersisted
+    /// changes.
+    pub fn transact<T>(&mut self, mutate: impl FnOnce(&mut WatchlistStore) -> T) -> io::Result<T> {
+        let _process_guard = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_write_lock(&self.path)?;
+
+        let active_name = self.current().name.clone();
+        let mut latest = WatchlistStore::with_path(self.path.clone());
+        latest.restore_current_identity(Some(&active_name));
+
+        let before_lists = latest.lists.clone();
+        let before_current = latest.current;
+        let value = mutate(&mut latest);
+        let changed = latest.lists != before_lists || latest.current != before_current;
+        if changed {
+            if let Err(err) = latest.write_unlocked() {
+                latest.lists = before_lists;
+                latest.current = before_current;
+                *self = latest;
+                return Err(err);
+            }
+        }
+        *self = latest;
+        Ok(value)
+    }
+
     /// Persist atomically: write a temp file in the same directory, then rename
     /// it over the target so a crash never leaves a half-written watchlist.
+    ///
+    /// Prefer [`Self::transact`] for mutations: a raw `save` persists this
+    /// in-memory snapshot as-is and can overwrite another window's edits.
     pub fn save(&self) -> io::Result<()> {
+        let _process_guard = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_write_lock(&self.path)?;
+        self.write_unlocked()
+    }
+
+    fn write_unlocked(&self) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
             if !dir.as_os_str().is_empty() {
                 fs::create_dir_all(dir)?;
@@ -395,6 +496,14 @@ impl WatchlistStore {
                 Err(err)
             }
         }
+    }
+
+    /// Point `current` at the list named `name` when it still exists; fall
+    /// back to "My Symbols" when the list was deleted elsewhere.
+    fn restore_current_identity(&mut self, name: Option<&str>) {
+        self.current = name
+            .and_then(|name| self.list_index_by_name(name))
+            .unwrap_or(0);
     }
 
     /// Restore the invariants after loading from disk:
@@ -451,10 +560,26 @@ fn temp_path_for(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "watchlists.json".to_string());
-    let tmp_name = format!("{name}.{}.tmp", std::process::id());
+    let tmp_name = format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
         _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "watchlists.json".to_string());
+    let lock_name = format!("{name}.lock");
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(lock_name),
+        _ => PathBuf::from(lock_name),
     }
 }
 
@@ -1019,5 +1144,302 @@ mod tests {
             vec!["Gamma".to_string(), "Alpha".to_string()]
         );
         assert_eq!(reloaded.favorites().len(), 2);
+    }
+
+    #[test]
+    fn stale_windows_do_not_lose_symbol_updates() {
+        let dir = TempDir::new("stale-lost-update");
+        let path = dir.watchlist_file();
+        WatchlistStore::with_path(&path)
+            .save()
+            .expect("seed save succeeds");
+
+        // Each window loaded its own snapshot before either edit happened.
+        let mut window_a = WatchlistStore::with_path(&path);
+        let mut window_b = WatchlistStore::with_path(&path);
+
+        window_a
+            .transact(|latest| latest.add_symbol(0, "AMD"))
+            .expect("window A transaction");
+        window_b
+            .transact(|latest| latest.add_symbol(0, "NBIS"))
+            .expect("window B transaction");
+
+        let disk = WatchlistStore::with_path(&path);
+        assert!(disk.lists()[0].contains("AMD"), "window A update survived");
+        assert!(disk.lists()[0].contains("NBIS"), "window B update survived");
+        assert_eq!(
+            disk.lists()[0]
+                .symbols
+                .iter()
+                .filter(|s| *s == "AMD")
+                .count(),
+            1,
+            "no duplicate after reloading latest"
+        );
+    }
+
+    #[test]
+    fn stale_windows_do_not_lose_list_creations_and_renames() {
+        let dir = TempDir::new("stale-list-lost-update");
+        let path = dir.watchlist_file();
+        WatchlistStore::with_path(&path)
+            .save()
+            .expect("seed save");
+
+        let mut window_a = WatchlistStore::with_path(&path);
+        let mut window_b = WatchlistStore::with_path(&path);
+        window_a
+            .transact(|latest| latest.new_list("Energy"))
+            .expect("window A creates Energy");
+        window_b
+            .transact(|latest| latest.new_list("Banks"))
+            .expect("window B creates Banks");
+
+        // B's transaction reloaded Energy, so a rename by identity sees it.
+        window_b
+            .transact(|latest| {
+                let idx = latest.list_index_by_name("Energy").expect("Energy survived");
+                latest.rename_list(idx, "Utilities")
+            })
+            .expect("window B renames Energy");
+
+        let disk = WatchlistStore::with_path(&path);
+        assert_eq!(
+            names(&disk),
+            vec![DEFAULT_LIST_NAME, "Utilities", "Banks"]
+        );
+    }
+
+    #[test]
+    fn transaction_preserves_active_list_identity_when_other_window_deletes_list() {
+        let dir = TempDir::new("stale-active-delete");
+        let path = dir.watchlist_file();
+        let mut seed = WatchlistStore::with_path(&path);
+        assert!(seed.new_list("Tech"));
+        assert!(seed.new_list("Energy"));
+        assert!(seed.add_symbol(2, "XOM"));
+        assert!(seed.set_current(2), "Energy is active");
+        seed.save().expect("seed save");
+
+        let mut window = WatchlistStore::with_path(&path);
+        let mut other = WatchlistStore::with_path(&path);
+        assert_eq!(window.current().name, "Energy");
+        assert_eq!(window.current_index(), 2);
+
+        // The other window deletes Tech: Energy shifts from index 2 to 1.
+        other
+            .transact(|latest| latest.remove_list(1))
+            .expect("other delete");
+        let disk = WatchlistStore::with_path(&path);
+        assert_eq!(disk.lists()[1].name, "Energy");
+
+        // This window is stale (index 2 would now be out of range / wrong).
+        assert_eq!(window.current_index(), 2);
+        window
+            .transact(|latest| {
+                let idx = latest.current_index();
+                assert_eq!(
+                    latest.lists()[idx].name, "Energy",
+                    "reloaded current must be re-pointed by identity"
+                );
+                latest.add_symbol(idx, "XOM")
+            })
+            .expect("stale window transaction");
+
+        let reloaded = WatchlistStore::with_path(&path);
+        assert_eq!(names(&reloaded), vec![DEFAULT_LIST_NAME, "Energy"]);
+        let energy = reloaded
+            .lists()
+            .iter()
+            .find(|l| l.name == "Energy")
+            .unwrap();
+        assert!(energy.contains("XOM"), "edit landed on Energy");
+        assert!(reloaded.lists()[0].contains("XOM"));
+        assert_eq!(reloaded.current().name, "Energy");
+    }
+
+    #[test]
+    fn transaction_preserves_active_list_identity_when_other_window_reorders_lists() {
+        let dir = TempDir::new("stale-active-reorder");
+        let path = dir.watchlist_file();
+        let mut seed = WatchlistStore::with_path(&path);
+        assert!(seed.new_list("Alpha"));
+        assert!(seed.new_list("Beta"));
+        assert!(seed.set_current(2), "Beta is active");
+        seed.save().expect("seed save");
+
+        let mut window = WatchlistStore::with_path(&path);
+        let mut other = WatchlistStore::with_path(&path);
+        assert_eq!(window.current().name, "Beta");
+
+        // Swap Alpha and Beta on disk: stale index 2 now names Alpha.
+        other
+            .transact(|latest| latest.move_list(1, 2))
+            .expect("other move");
+        let disk = WatchlistStore::with_path(&path);
+        assert_eq!(names(&disk), vec![DEFAULT_LIST_NAME, "Beta", "Alpha"]);
+
+        assert_eq!(window.current().name, "Beta");
+        window
+            .transact(|latest| {
+                let idx = latest.current_index();
+                assert_eq!(latest.lists()[idx].name, "Beta");
+                latest.add_symbol(idx, "MSFT")
+            })
+            .expect("window transaction");
+
+        let reloaded = WatchlistStore::with_path(&path);
+        let beta = reloaded.lists().iter().find(|l| l.name == "Beta").unwrap();
+        let alpha = reloaded.lists().iter().find(|l| l.name == "Alpha").unwrap();
+        assert!(beta.contains("MSFT"), "edit landed on Beta");
+        assert!(!alpha.contains("MSFT"), "Alpha was not the target");
+        assert!(reloaded.lists()[0].contains("MSFT"));
+    }
+
+    #[test]
+    fn stale_list_target_is_resolved_by_name() {
+        let dir = TempDir::new("stale-list-target");
+        let path = dir.watchlist_file();
+        let mut seed = WatchlistStore::with_path(&path);
+        assert!(seed.new_list("Alpha"));
+        assert!(seed.new_list("Beta"));
+        assert!(seed.new_list("Gamma"));
+        seed.save().expect("seed save");
+
+        let stale = WatchlistStore::with_path(&path);
+        let mut other = WatchlistStore::with_path(&path);
+        other
+            .transact(|latest| latest.remove_list(1))
+            .expect("other deletes Alpha");
+        // Stale index 2 was Beta; in the latest file index 2 is Gamma.
+        assert_eq!(stale.lists()[2].name, "Beta");
+        let disk = WatchlistStore::with_path(&path);
+        assert_eq!(disk.lists()[2].name, "Gamma");
+
+        let target_name = stale.lists()[2].name.clone();
+        let mut window = stale;
+        window
+            .transact(|latest| {
+                let idx = latest
+                    .list_index_by_name(&target_name)
+                    .expect("Beta still exists");
+                assert_eq!(latest.lists()[idx].name, "Beta");
+                latest.rename_list(idx, "Beta Renamed")
+            })
+            .expect("window rename");
+
+        let reloaded = WatchlistStore::with_path(&path);
+        assert_eq!(
+            names(&reloaded),
+            vec![DEFAULT_LIST_NAME, "Beta Renamed", "Gamma"],
+            "Beta was targeted by name, Gamma untouched"
+        );
+    }
+
+    #[test]
+    fn noop_transaction_keeps_persisted_selection_and_file_bytes() {
+        let dir = TempDir::new("noop-transaction");
+        let path = dir.watchlist_file();
+        let mut seed = WatchlistStore::with_path(&path);
+        assert!(seed.new_list("Tech"));
+        assert!(seed.set_current(1));
+        seed.save().expect("seed save");
+        let before = fs::read(&path).unwrap();
+
+        let mut window = WatchlistStore::with_path(&path);
+        // This window is looking at My Symbols (0) while disk says Tech (1).
+        assert!(window.set_current(0));
+        let changed = window
+            .transact(|latest| latest.toggle_favorite(0))
+            .expect("no-op transaction");
+        assert!(!changed, "index 0 cannot be favorited");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "a no-op must not rewrite the file or clobber the persisted selection"
+        );
+        let disk = WatchlistStore::with_path(&path);
+        assert_eq!(disk.current().name, "Tech");
+        assert_eq!(window.current().name, DEFAULT_LIST_NAME);
+    }
+
+    #[test]
+    fn transaction_reads_old_file_without_favorite_field() {
+        let dir = TempDir::new("old-file-transaction");
+        let file = dir.watchlist_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"version":1,"current":1,"lists":[
+                 {"name":"My Symbols","symbols":["AAPL","AMD"]},
+                 {"name":"Tech","symbols":["AMD"]}
+               ]}"#,
+        )
+        .unwrap();
+
+        let mut store = WatchlistStore::with_path(&file);
+        let persisted = store.transact(|latest| {
+            let idx = latest.list_index_by_name("Tech").unwrap();
+            latest.add_symbol(idx, "ORCL");
+            latest.add_symbol(idx, "CRM")
+        });
+        persisted.expect("transaction over old file");
+        // The old file's lists survive and the old bare fields gain the
+        // current schema defaults when rewritten.
+        let reloaded = WatchlistStore::with_path(&file);
+        assert_eq!(names(&reloaded), vec![DEFAULT_LIST_NAME, "Tech"]);
+        assert!(!reloaded.lists()[0].favorite);
+        assert!(!reloaded.lists()[1].favorite);
+        assert!(reloaded.lists()[1].contains("AMD"));
+        assert!(reloaded.lists()[1].contains("ORCL"));
+        assert!(reloaded.lists()[1].contains("CRM"));
+        assert!(reloaded.lists()[0].contains("AAPL"));
+        assert!(reloaded.lists()[0].contains("CRM"));
+    }
+
+    #[test]
+    fn concurrent_transactions_from_threads_preserve_every_update() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir::new("concurrent-threads");
+        let path = dir.watchlist_file();
+        WatchlistStore::with_path(&path)
+            .save()
+            .expect("seed save");
+
+        const THREADS: usize = 6;
+        const ADDS_PER_THREAD: usize = 5;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = WatchlistStore::with_path(&path);
+                barrier.wait();
+                for i in 0..ADDS_PER_THREAD {
+                    let symbol = format!("T{t}S{i}");
+                    store
+                        .transact(|latest| latest.add_symbol(0, &symbol))
+                        .expect("thread transaction");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread joined");
+        }
+
+        let reloaded = WatchlistStore::with_path(&path);
+        for t in 0..THREADS {
+            for i in 0..ADDS_PER_THREAD {
+                let symbol = format!("T{t}S{i}");
+                assert!(
+                    reloaded.lists()[0].contains(&symbol),
+                    "missing concurrent update {symbol}"
+                );
+            }
+        }
+        assert_eq!(reloaded.lists()[0].symbols.len(), DEFAULT_SYMBOLS.len() + THREADS * ADDS_PER_THREAD);
     }
 }
