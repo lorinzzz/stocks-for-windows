@@ -1,183 +1,192 @@
 # macOS Stocks (desktop) — consolidated fidelity reference
 
-Compiled 2026-12-18 from every official source that exists: the Apple
-Stocks User Guide (macOS 27), 19 official screenshots, and the only
-desktop tutorial video in existence (macOS 13 Ventura, "How To Create
-Stock Watchlists on a Mac", analyzed frame-by-frame). All three vision
-analyses are merged below. Light-mode sources: colors need dark-mode
-translation per Theme tokens. Documentation callouts in screenshots are
-NOT app UI.
+Compiled 2026-12-18 from the Apple Stocks User Guide (macOS 27), official
+screenshots and the macOS 13 Ventura tutorial video. **Updated 2026-12-20:** the
+Windows clone has shipped, so this revision records how the open questions were
+resolved and what the app actually renders. Checked against `ui/*.slint` and
+`src/*.rs` at commit `a44a881` on branch `docs/fidelity-sync`. Where the Mac
+reference and the shipped app differ, the shipped behavior is stated.
+Documentation callouts in the screenshots are NOT app UI.
 
-Sources: temp refs at `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs`
-(main-window/range-selector/hover-point/custom-range + watchlists-guide-1..5 +
-symbols-guide-1..10), video frames at `...\stocks-video\frames\f001-151.png`.
+Sources: reference stills and video frames analyzed at
+`C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs`.
 
 ## 1. Sidebar
 
-- Structure top→bottom: window controls (Windows: adapt) · `⋯⌄` capsule
-  (window options) · search capsule (placeholder **"Stocks"**; search mode:
-  placeholder "Search Stocks", blue focus ring, `Done` button, ⊗ clear,
-  gray hint `Add symbols to "ListName".`, Business News hidden) ·
-  **Business News** section header (`Business News` bold + `From  News`
-  with News glyph) · **list header**: current watchlist name bold +
-  **stacked ⌃⌄ chevron** (opens popup) · rows · footer: `yahoo!finance`
-  wordmark left, `Market Closed` / live status right, ~11px gray.
-- Rows (macOS 27 ref): pitch ≈ **90px** (Ventura video measured 66px at
-  older version — treat 66–90 as the band, target ~90 for current).
-  Left→right: **sparkline at the LEFT with a dashed baseline** (absent for
-  some symbols — blank area) · two-line right column: bold price ~15px,
-  **solid green/red pill badge with WHITE text**, radius ~5px, signed
-  value (default mode = **price delta**, e.g. `+145.55`; `–` when hidden).
-  Ticker/name block: symbol bold ~15–16px over gray name ~12px.
-  **No separators between rows.** Selection = rounded blue-tint pill
-  (radius ~10px, inset ~14px), no border.
-- Row hover-reveal ✕ exists in macOS 27 assets (gray circle, white ✕);
-  the Ventura video showed none — keep ✕ AND the membership dialog.
+- Structure top→bottom: **⋯⌄ capsule row** (38 px; 44 × 24 capsule right-aligned)
+  · **search capsule** (34 px field, placeholder **"Stocks"**; search mode:
+  placeholder "Search Stocks", accent focus ring, `Done` button, ✕ clear, hint
+  `Add symbols to "ListName".`, Business News hidden) · **Business News**
+  section (`Business News` 17/700 + `From CNBC` 12 gray) · **list header**
+  (current watchlist 15/700 + stacked **⌃⌄** chevron that opens the popup) ·
+  rows · **footer** (`yahoo!finance` wordmark left, `Market Closed` / live
+  status right, 11 px gray).
+- Rows: pitch **90 px** (the Ventura video measured 66 px on an older version;
+  the current design settled at 90).
+  Left→right: **symbol 15/700 over company name 12 gray** · **sparkline RIGHT
+  of the text** (max 56 px wide, 30 px tall, 1.5 px stroke, dashed baseline at
+  32% of the trend color; blank when no series) · right column: **price
+  15/700** · **capsule change badge** (height 20, radius = height/2, near-white
+  bold 12 text on the solid gain/loss fill, signed value; `—` on gray when
+  unavailable; clicking cycles Price → Percentage → Market Cap) · optional
+  **extended-hours line** (11 px, right-aligned, e.g. `After hours -0.60%`).
+- **Inset hairline separators between rows** (16 px inset each side,
+  separator at 55% alpha).
+- Selection = rounded pill (radius 10, 8 px inset, fill `#0E2A45`, no border).
+  Hover = `#1C1C1E` pill. Rows are 90 px with an animated background (120 ms).
+- Row hover-reveal **✕** exists inside the row pill (24 px hit target, 16 px
+  gray disc with dark ✕). Actions otherwise live in the right-click menu.
+- Drag a row ≥ 6 px to reorder in Manual sort: lifted card (elevated fill,
+  accent outline, shadow) plus a 2 px accent insertion line with a dot. The
+  gesture is ignored while a display sort is active.
 
 ## 2. Watchlist popup (header name/chevron)
 
-- ~180px wide, dark translucent, ~10px radius, shadow, items ~27px, ~13px.
-- Order: current-checked list ✓ + every list (defaults first, user lists
-  in creation order) · ~12px GAP (no separator line in video; macOS 27
-  stills show a hairline — use hairline) · Manage Watchlists ·
-  New Watchlist. Non-checked items align with checked text (✓ gutter ~24px).
-- Hover = full-width system-blue selection bar. Fade-out ~120–160ms.
+- 185 px wide, `elevated-card` at 97% with 10 px radius, border and shadow;
+  items ~27 px at 13 px.
+- Order: every list with a ✓ on the active one · 13 px gap with hairline ·
+  Manage Watchlists · New Watchlist · separator · **`Sort Watchlist By`**
+  caption + Manual / Price Change / Percentage Change / Market Cap / Symbol /
+  Name (checked) · separator · Ascending / Descending · separator ·
+  Show Currency.
+- Hover = full-width accent selection bar. The popup fades out over 140 ms
+  before an action is applied.
 
-## 3. Search mode (inline, not a full-window overlay)
+## 3. Search mode (inline in the sidebar, NOT a full-window overlay)
 
-- Replaces the row list under the persistent list header; hint text under
-  field: `Add symbols to "ListName".` Business News hidden. Done exits.
-- Result rows ~66px, two lines: line 1: **circled + add control** (blue +
-  in light circle; blue ✓ circle when already added) · bold ticker ·
-  gray small-caps `EXCHANGE · CURRENCY` (can be a country, e.g. `Mexico · MXN`)
-  · right-aligned bold price + **plain colored change text (no pill)**;
-  line 2: gray company name. Highlighted row = gray rounded rect; the
-  detail pane live-shows the highlighted result. Query NOT cleared on
-  add; rows append at list bottom in add order. Results lag ~1 frame
-  (async fetch), acceptable.
-- Cross-list: adding to any list also adds to My Symbols (store already does).
+- Replaces the row list under the persistent search row; hint text under the
+  field: `Add symbols to "ListName".` Business News is hidden; `Done` exits.
+- Result rows are 66 px, radius 8: line 1: **circled + add control** (28 px;
+  blue + on the card; blue ✓ disc when already added) · bold 15 px ticker ·
+  11 px gray `EXCHANGE · CURRENCY` · right-aligned 15 px bold price + plain
+  colored 12 px change (no pill); line 2: 12 px gray company name. Hovered
+  row = `#0E2A45` fill; clicking a result previews it in the detail pane.
+- Query is NOT cleared on add; the row keeps its ✓.
+- Adding to any list also adds to My Symbols.
+- Latency model: local matches paint instantly (up to 8). Uncached remote
+  queries run on a dedicated search worker after a **160 ms** typing debounce
+  and are cached for **5 minutes** (32 queries max); superseded requests are
+  dropped. Remote rows paint before quotes are enriched in place by a second
+  worker, so results never wait on the quote endpoint.
 
 ## 4. Detail pane
 
-- Header: **giant ~40px heavy symbol** · inline gray ~20px company name ·
-  own line: `EXCHANGE · CURRENCY` ~13px gray (uppercase exchange) ·
-  right column: bold ~18px price + signed green/red change BESIDE it
-  (~15px semibold) · under price: gray ~12px range sublabel
-  (`Past 10 Years` on long ranges; absent on 1D) · full-width hairline ·
-  top-right: two circular ~40px bordered buttons (share, `⋯⌄`).
-- Range selector: 11 options spread edge-to-edge; selected = **light-gray
-  filled pill, bold black text** (no accent color); unselected plain.
-- Chart: 1.5–2px line, NO markers · **area gradient fill** under line
-  (green ~20–25% fading to transparent) · horizontal gridlines at every
-  y-tick + vertical at x-ticks (light gray) · y-labels RIGHT, outside
-  plot, bold ~14px, data-derived "nice" values, uneven count · x-labels
-  below plot, bold ~14px (years on long ranges, day-of-month numbers on
-  1D) · baseline thin gray, **dotted in 1D** · volume band BELOW x-labels:
-  ~18px, 1–2px gray bars, plot-width aligned, no axis.
-- Hover: **full-height accent-blue crosshair** (~2-3px, top border to
-  baseline, through the dot; dot ~21-26px with a bg-colored ring) ·
-  two-line readout centered ABOVE the point: bold date / **blue price**
-  · the line itself may recolor blue on hover (verify live).
-  (CORRECTED 2026-12-18 by pixel-level re-analysis: the earlier "gray
-  1px dot-to-baseline" deep-mine reading was wrong — the hover line is
-  blue, full height, through the dot.)
-- Custom range (v2): opacity emphasis — saturated inside span, faded
-  outside; green 1px boundary lines + ~16px dots; readout: date span en-dash
-  + green `+delta` + `+pct`.
-- Stats grid below volume band: **12 fields, 4 cols × 3 rows,
-  column-major**: col1 Open/High/Low · col2 Vol/P-E/Mkt Cap ·
-  col3 52W H/52W L/Avg Vol · col4 Yield/Beta/EPS. Gray ~14px labels
-  left-aligned per column; black semibold tabular values RIGHT-aligned to
-  per-column right edge; 1px vertical separator between columns; en dash
-  for missing; row pitch ~27px; NO card/header/rules. Formats: comma
-  thousands, 2dp prices/ratios, K/M/B volumes/cap, `%` yield.
-  Under it: `See More Data from Yahoo Finance ›` blue link (v2).
-- News (v1 placeholder styling target): white rounded card ~12px radius,
-  News+ masthead red, publisher bold small-caps ~11px, 1–2-line bold
-  headline ~17px, **thumbnail right ~150px rounded ~10px**, footer gray
-  `1h ago · Author`, ellipsis bottom-right.
+- Header: **symbol 40 px / weight 800** · inline 19 px gray company name ·
+  own line: `EXCHANGE · CURRENCY` 13 px gray uppercase · right column: two
+  34 px circular bordered buttons (share, ⋯) above the quote · bold 18 px
+  price + 15 px semibold signed gain/loss change BESIDE it · 12 px gray range
+  sublabel under the price (`Past 10 Years` on long ranges; absent on 1D) ·
+  full-width hairline. Header height 94 px, or 114 px with an extended-hours
+  line.
+- Range selector: 11 options spread edge-to-edge (percent positions, 14 px).
+  Selected = **28 px rounded pill** (`elevated-card` brightened 55%, bold
+  primary text); unselected show a plain hover pill. Selection is global and
+  persisted.
+- Chart: 2 px trend-colored line with round caps, no markers · **area gradient
+  fill** under the line (trend at 22% fading to 0) · up to 5 horizontal + 5 vertical
+  gridlines at separator 55% · y-labels RIGHT outside the plot, 14/600 primary,
+  clamped inside; x-labels below, 14/600 · baseline **dotted only on 1D** ·
+  volume band below the x-labels (18 px, 1 px bars, text-secondary at 40%).
+- Headroom: **13% of the observed span above and 8% below** (sidebar
+  sparklines keep 8% on both sides; flat series get a 0.1% fallback pad and sit
+  centered).
+- Hover: **2 px accent crosshair spanning the plot height** through a **21 px
+  accent dot** with a window-background ring · two-line readout in the range
+  strip slot: date 14/700 primary / price 14/600 accent. The line itself does
+  NOT recolor on hover.
+- Custom range (drag across the plot): 18% accent wash inside the span, 1 px
+  accent boundary lines, floating chip readout `start → end ±%` (prices
+  formatted without a currency symbol). The overlay is input-transparent; the
+  plot keeps the pointer, and the overlay is visible only while dragging.
+- Stats grid below the volume band: **12 fields, 4 columns × 3 rows**, 27 px
+  rows, 1 px vertical separators. Reading down the columns: Open/High/Low ·
+  Vol/P-E/Mkt Cap · 52W H/52W L/Avg Vol · Yield/Beta/EPS (the bridge fills them
+  row-major). Labels 12 px gray left, values 13/600 right-aligned; en dash for
+  missing; comma thousands, 2 dp prices/ratios, K/M/B/T compact volumes and
+  cap, `%` yield.
+- Below the grid: `See More Data from Yahoo Finance ›` (accent 13 px) opens
+  the Yahoo quote page in the browser.
+- Earnings banner (28 px, accent-tinted) sits directly above the range strip:
+  `Earnings Report <date>` + `Add to Calendar` (writes an `.ics` and opens it).
+  It appears only from today through 14 days before the report
+  (`EARNINGS_LOOKAHEAD_DAYS` in `src/data/quote.rs`); past or farther dates are
+  hidden.
+- News cards: `#1C1C1E` rounded 12 px; publisher 11/600 uppercase tracked;
+  headline 17/700, max 3 lines; meta 12 gray; thumbnail 108 px rounded 10 px
+  **only when the feed supplies an image**; `…` expands `Save / Unsave` and
+  `Copy Link`.
 
-## 5. Watchlist management (video-verified)
+## 5. Watchlist management and menus
 
-- **Manage Watchlists dialog**: centered on the DETAIL pane (~400px, radius
-  ~12, dimmed backdrop ~35–40%, no blur). Title centered bold; subtitle
-  left gray: `Create, rename, reorder, and delete watchlists.`; bordered
-  inset list (~6px radius) with ONLY user lists (My Symbols excluded);
-  blue selection bar; bottom-left `+`/`−` (~22px rounded squares);
-  bottom-right gray `Done`. **Inline rename**: click selected row → edit
-  field in place, Enter commits. Delete via − (no confirmation observed).
-  Reorder promised but not shown — standard lift+gap drag is safe.
-- **New Watchlist dialog**: centered on detail pane (~350px), title
-  `New Watchlist`, subtitle `Enter a name for this watchlist.`, `Name:`
-  label + full-width field (placeholder `New Watchlist`, blue focus ring),
-  bottom-right Cancel + Save (**Save disabled until text**, then blue).
-  Saving switches the sidebar to the new (empty) list immediately.
-- **Empty list state**: centered gray `Add symbols to see stock quotes.`
-  + gray rounded `Add Symbol` button (~130px) → enters search mode.
-- **Add to Watchlist dialog** (from Manage Symbol): title + copy
-  `Choose which watchlists SYMBOL appears in.`; checkbox rows (~28px,
-  ~15px rounded-square boxes, blue+white check when on) of every list;
-  `New Watchlist` button bottom-right; toggles apply LIVE (row behind
-  dialog dims/removes when unchecked from the active list).
-- **Row context menu**: `Open in New Tab` · `Open in New Window` · gap ·
-  `Share…` · `Copy Link` · gap · `Manage Symbol`. Dark rounded ~8px,
-  ~26px items, blue hover, fade-out. No Remove item (removal via
-  membership dialog).
-- **File menu** (v2, tab/window work): New Window ⌘N · New Tab ⌘T ·
-  New Watchlist ⇧⌘N · Manage Watchlists ⇧⌘L · Share… · Add to Watchlist ·
-  Add to Favorite Watchlists… · Close ⌘W.
+- **Manage Watchlists dialog**: centered over the DETAIL pane, 400 px, panel
+  radius 12, backdrop 40% black (no blur). Title centered bold; subtitle
+  `Create, rename, reorder, and delete watchlists.`; bordered inset list of
+  ONLY user lists (My Symbols excluded); blue selection bar; `+`/`−` controls;
+  bottom-right `Done`. **Inline rename** (click the selected row, Enter
+  commits) and drag reorder.
+- **New Watchlist dialog**: 350 px, `Name:` field, Cancel + Save (Save enabled
+  once text exists). Saving switches to the new list.
+- **Add to Watchlist dialog** (360 px, from Manage Symbol / Add to Watchlist /
+  the row menu): checkbox rows for every list; toggles apply live.
+- **Remove Symbol confirmation** (only when the current list is My Symbols):
+  `This removes the symbol from My Symbols and every other watchlist.`
+  Cancel / Remove. Other lists remove immediately.
+- **Empty list state**: centered gray `Add symbols to see stock quotes.` +
+  `Add Symbol` capsule that enters search.
+- **Row context menu** (190 px, radius 8, anchored at the pointer and clamped
+  inside the window): `Open in New Tab` · `Open in New Window` · gap ·
+  `Share…` · `Copy Link` · `Manage Symbol` · gap · `Add to Watchlist…` ·
+  `Remove from Watchlist`.
+- **Window menu** (230 px, from the sidebar ⋯⌄ or the detail ⋯): New Window ·
+  New Tab · New Watchlist · Manage Watchlists · gap · Share… · Add to
+  Watchlist · Add to Favorite Watchlist… · gap · Saved Stories · Close
+  Window.
+- **Share menu**: Copy Link · Open in Browser.
+- **Tab strip** (over the detail pane only, 38 px): rounded segmented track
+  (`elevated-card` 55%), evenly distributed segments, capsule active pill,
+  hover close disc, circular `+`.
 
 ## 6. Menus, dialogs, animation
 
-- Popups/menus: dark translucent, radius 8–10, soft shadow, blue
-  selection bars, fade-out 120–160ms (1 frame @ 60fps in video).
-- Modals: centered on the detail pane, dimmed backdrop (no blur), radius
-  ~12, fade-out 1 frame.
-- Focus rings: system blue. Accent: #0A84FF family (selection bars,
-  focus, checked boxes, enabled Save).
-- The Ventura sidebar showed a red-brown tint — vibrancy/wallpaper
-  artifact, NOT an Apple color. Keep neutral dark.
+- Surfaces: `elevated-card` at 97%, 1 px border (text-primary 14%), radius 8–12,
+  soft drop shadow.
+- Modals: centered over the detail pane, dimmed backdrop (40% black; the
+  remove dialog uses `#00000080`), no blur.
+- Motion: watchlist popup fades out 140 ms; hover/pill/background transitions
+  120–130 ms; other popups and dialogs dismiss immediately.
+- Focus rings and links use the accent `#0A84FF` family.
+- The Ventura sidebar's red-brown tint was vibrancy/wallpaper, NOT an Apple
+  color. The shipped sidebar is neutral `#0A0A0B`.
 
 ## 7. Icon glossary
 
-⋯/⋯⌄ window options · ⌃⌄ watchlist popup · circled blue + add · blue ✓
-circle (already added) · gray ✕ circle (row remove / search clear) ·
-gray − bar (placeholder) · share glyph · list glyph (blue pill) ·
-trash (red pill) · app icon: dark squircle, white waveform, cyan marker.
+⋯/⋯⌄ window options · ⌃⌄ watchlist popup · circled + add · ✓ circle (already
+added) · gray ✕ disc (row remove / search clear / tab close) · − bar · share
+glyph · list glyph · trash · app icon: dark squircle, white waveform, cyan
+marker (`assets/stocks.ico`).
 
-## 8. Discrepancies to resolve (user's Mac, when available)
+## 8. Resolved discrepancies
 
-1. Row pitch 66 (Ventura video) vs ~90 (macOS 27 stills) — target ~90.
-2. Whether hover ✕ exists on macOS 27 rows (asset says yes, video no).
-3. Whether the chart line recolors blue during hover.
-4. Dark-mode colors of badges/pills (light refs only).
-5. Sort menu location/contents (⌃⌄ header chevron suspected; never shown).
-6. Default change mode: price delta (both refs) — v1 currently defaults
-   to percentage. FIX: `ChangeMode::default()` → PriceChange.
+| # | Old open question | Resolution in the shipped app |
+| --- | --- | --- |
+| 1 | Row pitch 66 (Ventura) vs ~90 (macOS 27) | 90 px rows |
+| 2 | Hover ✕ on rows? | Yes — 16 px disc inside the row pill |
+| 3 | Chart line recolors blue on hover? | No; crosshair and dot are accent blue, the line keeps its trend color |
+| 4 | Dark-mode badge colors | Solid gain/loss capsule (radius = height/2, not ~5 px), near-white text; rows use inset hairlines, not "no separators" |
+| 5 | Sort menu location/contents | Watchlist-name popup → `Sort Watchlist By`: six keys + Ascending/Descending; display-only |
+| 6 | Default change mode | `ChangeMode::default()` = PriceChange (both references agreed) |
+| 7 | Sparkline side | Right of the symbol/name text in the shipped layout |
 
-## 9. Implementation backlog (Fidelity Wave 2, ranked)
+## 9. Implementation status
 
-- FW2-A Sidebar redesign: 90px rows, sparkline LEFT + dashed baseline,
-  price + solid badge (white text, radius 5), no separators, blue-tint
-  selection pill, footer attribution + live/closed status, search capsule
-  ("Stocks"), Business News section header, ⌃⌄ header. (sidebar.slint +
-  common.slint badge contract + bridge)
-- FW2-B Detail restyle: 40px symbol header layout, right-aligned price +
-  change, range sublabel, gray range pills, chart area-gradient fill +
-  gridlines + volume band (candle volumes already in fetch), bold axis
-  labels, hover blue-dot + two-line readout, news card restyle.
-  (detail.slint + bridge: volume model, gradient)
-- FW2-C Search redesign: inline sidebar search mode (Done, hint, add-state
-  controls, exchange·currency, plain change, live detail of highlight,
-  append-at-bottom). (sidebar/theme/bridge — replaces the overlay)
-- FW2-D Change-mode: default PriceChange + badge click cycles
-  Price → Percent → MarketCap (needs quote endpoint for cap, see FW2-F).
-- FW2-E Watchlist management: popup, Manage dialog (+/−, inline rename,
-  reorder, excludes My Symbols), New Watchlist dialog, Add-to-Watchlist
-  checkbox dialog, row context menu. (store already supports most ops)
-- FW2-F Stats grid: 12-field grid; Open/High/Low/Vol/52W from chart
-  meta+candles; P-E/MktCap/AvgVol/Yield/Beta/EPS require the
-  crumb/cookie-auth quote endpoint — NEW DATA-LAYER RISK, prototype first.
-- v2 (deferred): tabs (white selected pill, + button — design confirmed),
-  custom-range drag, See-More-Data link, share flows, File menu,
-  Favorite Watchlists, news source/thumbnails.
+Shipped: sidebar redesign (rows, badge, sparkline, hairlines, footer, search
+mode) · detail restyle (header, range pills, gradient chart, gridlines, volume
+band, hover readout) · change-mode default and cycling · watchlist popup and
+Manage/New/Add/Remove dialogs · row context menu · display sorting · search
+worker with debounce/cache/two-phase results · stats grid from the crumb quote
+endpoint · earnings banner with calendar export · tabs, window menu, share,
+saved stories, favorites flag · view-state persistence · drag reorder.
+
+Remaining or deliberately out of scope: sidebar show/hide · extra Mac shortcut
+mappings (see design-spec §5) · light theme · iCloud sync · Apple News+ content
+and in-app reader · tab reorder/overflow menu · visible favorite marker.
