@@ -697,11 +697,18 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let session_path = WatchlistStore::path().with_file_name("view-state.json");
     let session_owner = launch.symbol.is_none()
         .then(|| crate::view_state::claim(&session_path)).flatten();
-    let session = if session_owner.is_some() {
-        crate::view_state::ViewState::load(&session_path)
-    } else {
-        crate::view_state::ViewState::default()
-    };
+    let mut session = crate::view_state::ViewState::load(&session_path);
+    if session_owner.is_none() {
+        // Other windows inherit the watchlist display preferences without
+        // restoring or overwriting the primary window's tabs and geometry.
+        session = crate::view_state::ViewState {
+            sort_key: session.sort_key,
+            sort_ascending: session.sort_ascending,
+            change_mode: session.change_mode,
+            show_currency: session.show_currency,
+            ..Default::default()
+        };
+    }
     if let Some((w, h)) = session.size {
         app.window().set_size(slint::LogicalSize::new(w, h));
     }
@@ -720,7 +727,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let quote_stats: Shared<HashMap<String, crate::data::quote::QuoteStats>> =
         Arc::new(Mutex::new(HashMap::new()));
     // Global watchlist change display mode (FW2-D: cycles on badge click).
-    let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
+    let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(session.change_mode));
     // Display sort for the current watchlist ("View > Sort Watchlist By").
     // Sort preference is stored separately from the manual watchlist order.
     let sort: Shared<SortState> = Arc::new(Mutex::new(SortState {
@@ -731,6 +738,35 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     app.set_sort_ascending(sort.lock().unwrap().ascending);
     // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
     let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
+    let persist_view = {
+        let writable = session_owner.is_some();
+        let tabs = tabs.clone();
+        let sort = sort.clone();
+        let change_mode = change_mode.clone();
+        move |app: &MainWindow| {
+            if !writable {
+                return;
+            }
+            let sort = *sort.lock().unwrap();
+            let window = app.window();
+            let size = window.size().to_logical(window.scale_factor());
+            let position = window.position();
+            let state = crate::view_state::ViewState {
+                tabs: tabs.lock().unwrap().clone(),
+                active_tab: app.get_active_tab().max(0) as usize,
+                sort_key: sort.key.index(),
+                sort_ascending: Some(sort.ascending),
+                change_mode: *change_mode.lock().unwrap(),
+                range: app.get_selected_range().max(0) as usize,
+                show_currency: app.get_show_currency(),
+                size: Some((size.width, size.height)),
+                position: Some((position.x, position.y)),
+            };
+            if let Err(error) = state.save(&session_path) {
+                eprintln!("Couldn't save Stocks view state: {error}");
+            }
+        }
+    };
     // Saved stories (our local equivalent of Apple's Save-to-News) and the
     // most recently opened headline, used by Ctrl+S.
     let saved_path = crate::data::saved::default_path();
@@ -791,22 +827,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Seed the sidebar with placeholders in store order (row i == symbol i).
-    // The display sort starts at Manual, so store order == display order
-    // here. `--symbol` only changes what this window shows: the persisted
-    // list selection in the store is left untouched.
+    // Apply the restored sort to placeholders before quotes arrive. A symbol
+    // opened with `--symbol` does not change the persisted list selection.
     {
         let st = store.lock().unwrap();
         app.set_watchlist_name(st.current().name.clone().into());
         if let Some(sym) = st.current().symbols.first() {
             app.set_selected_symbol(sym.as_str().into());
         }
-        let prepared: Vec<RowPrepared> = st
-            .current()
-            .symbols
-            .iter()
-            .map(|s| placeholder_row(s))
-            .collect();
+        let prepared = build_rows(&st, &HashMap::new(), session.change_mode, *sort.lock().unwrap());
         set_rows(&app, prepared);
         let initial = launch
             .symbol
@@ -817,11 +846,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             app.set_selected_symbol(sym.as_str().into());
             // Highlight the matching row; a symbol outside this watchlist
             // still opens in the detail pane, just without a row highlight.
-            let index = st
-                .current()
-                .symbols
+            let index = app
+                .get_rows()
                 .iter()
-                .position(|s| s.eq_ignore_ascii_case(&sym));
+                .position(|row| row.symbol.eq_ignore_ascii_case(&sym));
             app.set_selected_index(index.map(|i| i as i32).unwrap_or(-1));
         }
     }
@@ -1510,6 +1538,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let change_mode = change_mode.clone();
         let sort = sort.clone();
         let weak = app.as_weak();
+        let persist_view = persist_view.clone();
         app.on_change_mode_clicked(move || {
             let app = weak.unwrap();
             {
@@ -1517,7 +1546,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 *mode = mode.next();
             }
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+            persist_view(&app);
         });
+    }
+
+    {
+        let weak = app.as_weak();
+        let persist_view = persist_view.clone();
+        app.on_currency_display_changed(move || persist_view(&weak.unwrap()));
     }
 
     // ---- Display sorting (View > Sort Watchlist By) ------------------------
@@ -1531,6 +1567,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let change_mode = change_mode.clone();
         let sort = sort.clone();
         let weak = app.as_weak();
+        let persist_view = persist_view.clone();
         app.on_sort_key_selected(move |i| {
             let app = weak.unwrap();
             let (key, ascending) = {
@@ -1546,6 +1583,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             app.set_sort_key(key.index() as i32);
             app.set_sort_ascending(ascending);
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+            persist_view(&app);
         });
     }
 
@@ -1555,11 +1593,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let change_mode = change_mode.clone();
         let sort = sort.clone();
         let weak = app.as_weak();
+        let persist_view = persist_view.clone();
         app.on_sort_direction_selected(move |ascending| {
             let app = weak.unwrap();
             sort.lock().unwrap().ascending = ascending;
             app.set_sort_ascending(ascending);
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+            persist_view(&app);
         });
     }
 
@@ -2064,25 +2104,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     if let Ok(mut cache) = search_cache.lock() {
         let _ = cache.save_if_dirty();
     }
-    if session_owner.is_some() {
-        let sort = *sort.lock().unwrap();
-        let window = app.window();
-        let size = window.size().to_logical(window.scale_factor());
-        let position = window.position();
-        let state = crate::view_state::ViewState {
-            tabs: tabs.lock().unwrap().clone(),
-            active_tab: app.get_active_tab().max(0) as usize,
-            sort_key: sort.key.index(),
-            sort_ascending: Some(sort.ascending),
-            range: app.get_selected_range().max(0) as usize,
-            show_currency: app.get_show_currency(),
-            size: Some((size.width, size.height)),
-            position: Some((position.x, position.y)),
-        };
-        if let Err(error) = state.save(&session_path) {
-            eprintln!("Couldn't save Stocks view state: {error}");
-        }
-    }
+    persist_view(&app);
     drop(timer);
     Ok(())
 }

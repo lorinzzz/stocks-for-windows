@@ -37,12 +37,14 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 /// Apple Stocks' cycling order for the watchlist change column.
 /// Default is the PRICE DELTA (`+145.55`), per both official references
 /// (macOS 27 guide stills and the Ventura video) — not the percentage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChangeMode {
-    #[default]
-    PriceChange,
     PercentageChange,
     MarketCap,
+    #[default]
+    #[serde(other)]
+    PriceChange,
 }
 
 impl ChangeMode {

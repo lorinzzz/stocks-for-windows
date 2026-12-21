@@ -1,3 +1,4 @@
+use crate::data::session::ChangeMode;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -12,6 +13,7 @@ pub struct ViewState {
     pub active_tab: usize,
     pub sort_key: usize,
     pub sort_ascending: Option<bool>,
+    pub change_mode: ChangeMode,
     pub range: usize,
     pub show_currency: bool,
     pub size: Option<(f32, f32)>,
@@ -20,7 +22,8 @@ pub struct ViewState {
 
 impl ViewState {
     pub fn load(path: &Path) -> Self {
-        let mut state: Self = fs::read(path).ok()
+        let mut state: Self = fs::read(path)
+            .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         state.tabs.truncate(64);
@@ -73,4 +76,42 @@ pub fn position_is_visible(x: i32, y: i32) -> bool {
 #[cfg(not(windows))]
 pub fn position_is_visible(_: i32, _: i32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchlist_preferences_round_trip_with_the_session() {
+        let state = ViewState {
+            sort_key: 2,
+            sort_ascending: Some(false),
+            change_mode: ChangeMode::PercentageChange,
+            show_currency: true,
+            tabs: vec!["AAPL".into(), "NVDA".into()],
+            active_tab: 1,
+            ..Default::default()
+        };
+        let restored: ViewState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(restored.sort_key, 2);
+        assert_eq!(restored.sort_ascending, Some(false));
+        assert_eq!(restored.change_mode, ChangeMode::PercentageChange);
+        assert!(restored.show_currency);
+        assert_eq!(restored.tabs[restored.active_tab], "NVDA");
+    }
+
+    #[test]
+    fn old_or_unknown_change_mode_keeps_other_settings() {
+        for json in [
+            r#"{"sort_key":4,"show_currency":true}"#,
+            r#"{"sort_key":4,"show_currency":true,"change_mode":"future_mode"}"#,
+        ] {
+            let restored: ViewState = serde_json::from_str(json).unwrap();
+            assert_eq!(restored.change_mode, ChangeMode::PriceChange);
+            assert_eq!(restored.sort_key, 4);
+            assert!(restored.show_currency);
+        }
+    }
 }

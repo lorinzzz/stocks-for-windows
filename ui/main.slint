@@ -148,6 +148,7 @@ export component MainWindow inherits Window {
     callback search-close();
     callback refresh();
     callback change-mode-clicked();          // cycles Price -> % -> Cap (global)
+    callback currency-display-changed();
     callback watchlist-menu-clicked();      // opens the watchlist popup
     callback sort-key-selected(int);        // 0 Manual .. 5 Name (display only)
     callback sort-direction-selected(bool); // true = ascending
@@ -309,6 +310,7 @@ export component MainWindow inherits Window {
         toggle-currency => {
             root.watchlist-menu-open = false;
             root.show-currency = !root.show-currency;
+            root.currency-display-changed();
             sidebar.restore-key-focus();
         }
         select-list(i) => {
