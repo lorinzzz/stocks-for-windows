@@ -21,3 +21,6 @@ pub mod news;
 
 /// Locally saved stories (Windows equivalent of Save-to-News).
 pub mod saved;
+
+/// Persisted search-query cache (survives restarts, TTL + size capped).
+pub mod search_cache;
