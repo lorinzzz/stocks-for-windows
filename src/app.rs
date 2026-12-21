@@ -38,10 +38,117 @@ const TIMER_TICK_MS: u64 = 30_000;
 
 type Shared<T> = Arc<Mutex<T>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Request {
     Refresh(Vec<String>),
+    /// Ensure the selected preview has a fresh quote and cached stats.
+    Preview(String),
     Series(String, ChartRange),
     News(String),
+}
+
+/// What the detail pane is currently showing. The UI updates this
+/// synchronously on selection/range changes so the worker can drop
+/// superseded queued requests before spending a network call on them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DetailFocus {
+    symbol: String,
+    range: ChartRange,
+}
+
+impl DetailFocus {
+    fn matches_symbol(&self, symbol: &str) -> bool {
+        self.symbol == symbol
+    }
+
+    fn matches_series(&self, symbol: &str, range: ChartRange) -> bool {
+        self.symbol == symbol && self.range == range
+    }
+}
+
+fn is_watchlist_symbol(symbols: &[String], symbol: &str) -> bool {
+    symbols.iter().any(|s| s.eq_ignore_ascii_case(symbol))
+}
+
+/// Add the currently selected symbol to a refresh batch when it is not
+/// already present. This only changes the request-local list: the watchlist
+/// store is never modified, so a preview outside the watchlist is refreshed
+/// without being added to it.
+fn refresh_symbols_with_selected(mut symbols: Vec<String>, selected: &str) -> Vec<String> {
+    let selected = selected.trim();
+    if !selected.is_empty() && !is_watchlist_symbol(&symbols, selected) {
+        symbols.push(selected.to_owned());
+    }
+    symbols
+}
+
+/// Collapse a burst of queued worker requests before any network call.
+///
+/// Keep only the newest request of each independent kind: the latest refresh
+/// batch, the latest Business News request (`News("")`), and the latest
+/// preview/series/symbol-news request that still matches the current detail
+/// focus. Superseded detail requests are dropped so rapid selection changes
+/// cannot make the worker fetch old symbols before the latest one.
+fn coalesce_requests(pending: Vec<Request>, focus: &DetailFocus) -> Vec<Request> {
+    let mut refresh = None;
+    let mut business_news = None;
+    let mut preview = None;
+    let mut series = None;
+    let mut symbol_news = None;
+    for (index, request) in pending.into_iter().enumerate() {
+        match &request {
+            Request::Refresh(_) => refresh = Some((index, request)),
+            Request::Preview(symbol) => {
+                if focus.matches_symbol(symbol) {
+                    preview = Some((index, request));
+                }
+            }
+            Request::Series(symbol, range) => {
+                if focus.matches_series(symbol, *range) {
+                    series = Some((index, request));
+                }
+            }
+            Request::News(symbol) if symbol.is_empty() => {
+                business_news = Some((index, request));
+            }
+            Request::News(symbol) => {
+                if focus.matches_symbol(symbol) {
+                    symbol_news = Some((index, request));
+                }
+            }
+        }
+    }
+    // A refresh that includes the selected symbol already fetches its
+    // snapshot and stats, and its completion requests a fresh Series for the
+    // current selection, so Preview/Series in the same batch would duplicate
+    // that work. A refresh queued before the selection moved on does not
+    // include it, so those detail requests are kept.
+    if let Some((_, Request::Refresh(symbols))) = &refresh {
+        if is_watchlist_symbol(symbols, &focus.symbol) {
+            preview = None;
+            series = None;
+        }
+    }
+    // Chart work goes first so a stats or news fetch can never delay the
+    // chart for the latest selection; stats follow before news.
+    let mut kept: Vec<(u8, usize, Request)> = [
+        refresh.map(|(i, r)| (0, i, r)),
+        series.map(|(i, r)| (1, i, r)),
+        preview.map(|(i, r)| (2, i, r)),
+        symbol_news.map(|(i, r)| (3, i, r)),
+        business_news.map(|(i, r)| (3, i, r)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    kept.sort_by_key(|(rank, index, _)| (*rank, *index));
+    kept.into_iter().map(|(_, _, request)| request).collect()
+}
+
+/// Exchange UTC offset for chart labels: prefer the chart response metadata,
+/// then the cached quote's offset, before falling back to UTC.
+fn series_display_offset(series_offset: Option<i32>, quote_offset: Option<i32>) -> i32 {
+    series_offset.or(quote_offset).unwrap_or(0)
 }
 
 /// One debounced search keystroke. `seq` identifies the newest query so
@@ -186,14 +293,17 @@ struct SeriesPrepared {
 fn series_context(
     snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
     symbol: &str,
-) -> (i32, Option<f64>) {
+) -> (Option<i32>, Option<f64>) {
     let map = snapshots.lock().unwrap();
     map.get(symbol)
         .map(|q| {
             let prev = q.regular_prev_close;
-            (q.gmtoffset_sec, prev.is_finite().then_some(prev).filter(|p| *p > 0.0))
+            (
+                Some(q.gmtoffset_sec),
+                prev.is_finite().then_some(prev).filter(|p| *p > 0.0),
+            )
         })
-        .unwrap_or((0, None))
+        .unwrap_or((None, None))
 }
 
 /// Map a real previous close into the same padded bounds as `path_commands`
@@ -623,9 +733,16 @@ fn show_symbol(
     app: &MainWindow,
     snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
     quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+    focus: &Shared<DetailFocus>,
     tx: &Sender<Request>,
     symbol: &str,
 ) {
+    let range = range_at(app.get_selected_range());
+    {
+        let mut current = focus.lock().unwrap();
+        current.symbol = symbol.to_owned();
+        current.range = range;
+    }
     app.set_news_page(0);
     if app.get_selected_symbol() != symbol {
         clear_chart(app);
@@ -646,7 +763,8 @@ fn show_symbol(
     let index = rows.iter().position(|row| row.symbol == symbol);
     app.set_selected_index(index.map_or(-1, |i| i as i32));
     if !symbol.is_empty() {
-        tx.send(Request::Series(symbol.to_owned(), range_at(app.get_selected_range()))).ok();
+        tx.send(Request::Preview(symbol.to_owned())).ok();
+        tx.send(Request::Series(symbol.to_owned(), range)).ok();
         tx.send(Request::News(symbol.to_owned())).ok();
     }
 }
@@ -1026,9 +1144,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         sync_tabs(&app, &tabs, active);
     }
 
+    // The detail focus is shared with the worker so queued requests for an
+    // older selection/range can be dropped before they hit the network.
+    let focus: Shared<DetailFocus> = Arc::new(Mutex::new(DetailFocus {
+        symbol: app.get_selected_symbol().to_string(),
+        range: range_at(app.get_selected_range()),
+    }));
+
     {
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tabs = tabs.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
@@ -1039,7 +1165,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let Some(row) = rows.row_data(index) else { return };
             let symbol = row.symbol.as_str();
             update_active_tab(&app, &tabs, symbol);
-            show_symbol(&app, &snapshots, &quote_stats, &tx, symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, symbol);
             if from_search && app.get_detail_price().is_empty() {
                 app.set_detail_name(row.name);
                 app.set_detail_price(row.price);
@@ -1100,6 +1226,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
+        let focus = focus.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_range_selected(move |i| {
@@ -1108,8 +1235,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if symbol.is_empty() {
                 return;
             }
+            let range = range_at(i);
+            {
+                let mut current = focus.lock().unwrap();
+                current.symbol = symbol.clone();
+                current.range = range;
+            }
             clear_chart(&app);
-            tx.send(Request::Series(symbol, range_at(i))).ok();
+            tx.send(Request::Series(symbol, range)).ok();
         });
     }
 
@@ -1461,11 +1594,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if !added {
                 return;
             }
-            let rows = weak.unwrap().get_search_results();
+            let app = weak.unwrap();
+            let rows = app.get_search_results();
             if let Some((i, mut row)) = rows.iter().enumerate().find(|(_, row)| row.symbol == symbol) {
                 row.added = true;
                 rows.set_row_data(i, row);
             }
+            let symbols = refresh_symbols_with_selected(symbols, &app.get_selected_symbol());
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1507,6 +1642,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let pending_removal_list = pending_removal_list.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tabs = tabs.clone();
         let change_mode = change_mode.clone();
         let sort = sort.clone();
@@ -1539,22 +1675,25 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let next = rows.row_data(previous_index.min(rows.row_count().saturating_sub(1)))
                     .map_or_else(String::new, |row| row.symbol.to_string());
                 update_active_tab(&app, &tabs, &next);
-                show_symbol(&app, &snapshots, &quote_stats, &tx, &next);
+                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &next);
             }
             // Keep the membership dialog honest if it is still open behind the
             // confirmation (a global removal unchecks every list).
             if app.get_add_symbol_target() == symbol {
                 sync_membership_checks(&app, &store, &symbol);
             }
+            let symbols = refresh_symbols_with_selected(symbols, &app.get_selected_symbol());
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
 
     {
         let store = store.clone();
+        let weak = app.as_weak();
         let tx = tx.clone();
         app.on_refresh(move || {
-            let symbols = store_ref_symbols(&store);
+            let selected = weak.upgrade().map(|app| app.get_selected_symbol()).unwrap_or_default();
+            let symbols = refresh_symbols_with_selected(store_ref_symbols(&store), &selected);
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1563,6 +1702,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_open_symbol_in_new_tab(move |symbol| {
@@ -1573,7 +1713,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let active = (t.len() - 1) as i32;
             drop(t);
             app.set_active_tab(active);
-            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
             sync_tabs(&app, &tabs, active);
         });
     }
@@ -1584,6 +1724,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_tab_selected(move |i| {
@@ -1592,7 +1733,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let idx = (i.max(0) as usize).min(t.len().saturating_sub(1));
             let symbol = t.get(idx).cloned().unwrap_or_default();
             drop(t);
-            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
         });
     }
 
@@ -1600,6 +1741,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_new_tab_opened(move || {
@@ -1608,7 +1750,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             t.push(String::new());
             let active = (t.len() - 1) as i32;
             drop(t);
-            show_symbol(&app, &snapshots, &quote_stats, &tx, "");
+            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, "");
             sync_tabs(&app, &tabs, active);
         });
     }
@@ -1617,6 +1759,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_tab_closed(move |i| {
@@ -1627,7 +1770,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 t[0] = String::new();
                 let active = 0;
                 drop(t);
-                show_symbol(&app, &snapshots, &quote_stats, &tx, "");
+                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, "");
                 sync_tabs(&app, &tabs, active);
                 return;
             }
@@ -1641,7 +1784,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let symbol = (idx == previous_active).then(|| t[active].clone());
             drop(t);
             if let Some(symbol) = symbol {
-                show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
+                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
             }
             sync_tabs(&app, &tabs, active as i32);
         });
@@ -1787,6 +1930,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 st.current().symbols.clone()
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+            let symbols = refresh_symbols_with_selected(symbols, &app.get_selected_symbol());
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1818,6 +1962,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             if created {
+                let symbols = refresh_symbols_with_selected(symbols, &app.get_selected_symbol());
                 tx.send(Request::Refresh(symbols)).ok();
             }
         });
@@ -1890,7 +2035,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             app.set_manageable_list_names(names);
             app.set_managed_selected_index(0);
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
-            tx.send(Request::Refresh(symbols)).ok();
+            tx.send(Request::Refresh(refresh_symbols_with_selected(
+                symbols,
+                &app.get_selected_symbol(),
+            ))).ok();
         });
     }
 
@@ -1978,7 +2126,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             // Toggles apply live: re-derive every checkbox from real membership.
             sync_membership_checks(&app, &store, &symbol);
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
-            tx.send(Request::Refresh(symbols)).ok();
+            tx.send(Request::Refresh(refresh_symbols_with_selected(
+                symbols,
+                &app.get_selected_symbol(),
+            ))).ok();
         });
     }
 
@@ -1995,159 +2146,258 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let quote_stats_w = quote_stats.clone();
     let tx_w = tx.clone();
     let thumb_tx_w = thumb_tx.clone();
+    let focus_w = focus.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         while let Ok(req) = rx.recv() {
-            match req {
-                Request::Refresh(symbols) => {
-                    let fetched = client.fetch_snapshots(&symbols);
-                    let (mut snaps, _failed) = fetched.unwrap_or_default();
-                    let any_regular = snaps
-                        .iter()
-                        .any(|s| s.session == MarketSession::Regular);
-                    let interval = if any_regular {
-                        REGULAR_REFRESH_MS
-                    } else {
-                        CLOSED_REFRESH_MS
-                    };
-                    *last_refresh_w.lock().unwrap() = (now_ms(), interval);
+            // Drain everything already queued and drop superseded detail work
+            // before spending any network calls on it.
+            let mut pending = vec![req];
+            while let Ok(next) = rx.try_recv() {
+                pending.push(next);
+            }
+            let current_focus = focus_w.lock().unwrap().clone();
+            let batch = coalesce_requests(pending, &current_focus);
+            for req in batch {
+                match req {
+                    Request::Refresh(symbols) => {
+                        // Keep the selected preview in the refresh batch even
+                        // if selection changed while this request was queued.
+                        let selected = focus_w.lock().unwrap().symbol.clone();
+                        let symbols = refresh_symbols_with_selected(symbols, &selected);
+                        let fetched = client.fetch_snapshots(&symbols);
+                        let (mut snaps, _failed) = fetched.unwrap_or_default();
+                        let any_regular = snaps
+                            .iter()
+                            .any(|s| s.session == MarketSession::Regular);
+                        let interval = if any_regular {
+                            REGULAR_REFRESH_MS
+                        } else {
+                            CLOSED_REFRESH_MS
+                        };
+                        *last_refresh_w.lock().unwrap() = (now_ms(), interval);
 
-                    let weak = weak.clone();
-                    let snapshots_c = snapshots_w.clone();
-                    let store_c = store_w.clone();
-                    let mode_c = mode_w.clone();
-                    let sort_c = sort_w.clone();
-                    let quote_stats_c = quote_stats_w.clone();
-                    let tx_c = tx_w.clone();
-                    let any_pre = snaps.iter().any(|s| s.session == MarketSession::PreMarket);
-                    let any_post = snaps.iter().any(|s| s.session == MarketSession::PostMarket);
-                    let market_status = if any_regular {
-                        "Market Open"
-                    } else if any_pre {
-                        "Pre-Market"
-                    } else if any_post {
-                        "Post-Market"
-                    } else {
-                        "Market Closed"
-                    };
-                    // One batched crumb-auth quote call per refresh feeds the
-                    // stats grid (FW2-F). Failures are non-fatal.
-                    if let Ok(stats) =
-                        crate::data::quote::fetch_quote_stats(&search_client, &symbols)
-                    {
-                        let mut map = quote_stats_w.lock().unwrap();
-                        for s in stats {
-                            map.insert(s.symbol.clone(), s);
-                        }
-                    }
-                    {
-                        let stats = quote_stats_w.lock().unwrap();
-                        for snap in &mut snaps {
-                            snap.market_cap = stats.get(&snap.symbol).and_then(|q| q.market_cap);
-                        }
-                    }
-                    let _ = invoke_from_event_loop(move || {
-                        let app = weak.unwrap();
-                        app.set_market_status(market_status.into());
+                        let weak = weak.clone();
+                        let snapshots_c = snapshots_w.clone();
+                        let store_c = store_w.clone();
+                        let mode_c = mode_w.clone();
+                        let sort_c = sort_w.clone();
+                        let quote_stats_c = quote_stats_w.clone();
+                        let tx_c = tx_w.clone();
+                        let any_pre = snaps.iter().any(|s| s.session == MarketSession::PreMarket);
+                        let any_post = snaps.iter().any(|s| s.session == MarketSession::PostMarket);
+                        let market_status = if any_regular {
+                            "Market Open"
+                        } else if any_pre {
+                            "Pre-Market"
+                        } else if any_post {
+                            "Post-Market"
+                        } else {
+                            "Market Closed"
+                        };
+                        // One batched crumb-auth quote call per refresh feeds the
+                        // stats grid (FW2-F). Failures are non-fatal.
+                        if let Ok(stats) =
+                            crate::data::quote::fetch_quote_stats(&search_client, &symbols)
                         {
-                            let mut map = snapshots_c.lock().unwrap();
-                            for s in &snaps {
-                                map.insert(s.symbol.clone(), s.clone());
+                            let mut map = quote_stats_w.lock().unwrap();
+                            for s in stats {
+                                map.insert(s.symbol.clone(), s);
                             }
                         }
-                        // Rows follow the DISPLAY order (manual order plus the
-                        // active sort); selection is re-derived by symbol.
-                        let st = store_c.lock().unwrap();
-                        let map = snapshots_c.lock().unwrap();
-                        let mode = *mode_c.lock().unwrap();
-                        let sort_state = *sort_c.lock().unwrap();
-                        let prepared = build_rows(&st, &map, mode, sort_state);
-                        drop(map);
-                        drop(st);
-                        set_rows(&app, prepared);
-                        let selected = app.get_selected_symbol().to_string();
-                        if !selected.is_empty() {
-                            let map = snapshots_c.lock().unwrap();
-                            if let Some(q) = map.get(&selected) {
-                                let q = q.clone();
-                                drop(map);
-                                update_detail_header(&app, &q);
-                            } else {
-                                drop(map);
+                        {
+                            let stats = quote_stats_w.lock().unwrap();
+                            for snap in &mut snaps {
+                                snap.market_cap = stats.get(&snap.symbol).and_then(|q| q.market_cap);
                             }
-                            apply_cached_stats(&app, &selected, &quote_stats_c);
-                            let range = range_at(app.get_selected_range());
-                            // Keep the intraday chart live with the quotes.
-                            tx_c.send(Request::Series(selected, range)).ok();
                         }
-                    });
-                }
-                Request::Series(symbol, range) => {
-                    if let Ok(series) = client.fetch_series(&symbol, range) {
-                        let (offset, prev_close) = series_context(&snapshots_w, &symbol);
-                        let prepared = prepare_series(&series, offset, prev_close);
-                        let weak_chart = weak.clone();
-                        let chart_symbol = symbol.clone();
                         let _ = invoke_from_event_loop(move || {
-                            let app = weak_chart.unwrap();
-                            apply_detail_series(&app, &chart_symbol, range, &prepared);
+                            let app = weak.unwrap();
+                            app.set_market_status(market_status.into());
+                            {
+                                let mut map = snapshots_c.lock().unwrap();
+                                for s in &snaps {
+                                    map.insert(s.symbol.clone(), s.clone());
+                                }
+                            }
+                            // Rows follow the DISPLAY order (manual order plus the
+                            // active sort); selection is re-derived by symbol.
+                            let st = store_c.lock().unwrap();
+                            let map = snapshots_c.lock().unwrap();
+                            let mode = *mode_c.lock().unwrap();
+                            let sort_state = *sort_c.lock().unwrap();
+                            let prepared = build_rows(&st, &map, mode, sort_state);
+                            drop(map);
+                            drop(st);
+                            set_rows(&app, prepared);
+                            let selected = app.get_selected_symbol().to_string();
+                            if !selected.is_empty() {
+                                let map = snapshots_c.lock().unwrap();
+                                if let Some(q) = map.get(&selected) {
+                                    let q = q.clone();
+                                    drop(map);
+                                    update_detail_header(&app, &q);
+                                } else {
+                                    drop(map);
+                                }
+                                apply_cached_stats(&app, &selected, &quote_stats_c);
+                                let range = range_at(app.get_selected_range());
+                                // Keep the intraday chart live with the quotes.
+                                tx_c.send(Request::Series(selected, range)).ok();
+                            }
                         });
                     }
-                    // A search result need not be in the current watchlist.
-                    // Its chart can paint before the quote for its heading.
-                    if !snapshots_w.lock().unwrap().contains_key(&symbol) {
-                        if let Ok((quotes, _)) = client.fetch_snapshots(std::slice::from_ref(&symbol)) {
-                            if let Some(quote) = quotes.into_iter().next() {
-                                snapshots_w.lock().unwrap().insert(symbol.clone(), quote.clone());
-                                let weak = weak.clone();
-                                let _ = invoke_from_event_loop(move || {
-                                    let app = weak.unwrap();
-                                    if app.get_selected_symbol() == symbol.as_str() {
-                                        update_detail_header(&app, &quote);
-                                    }
-                                });
+                    Request::Preview(symbol) => {
+                        if !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
+                        }
+                        // Always refresh the selected symbol's stats: a preview
+                        // outside the watchlist must not keep stale values.
+                        let mut stats = None;
+                        if let Ok(fetched) = crate::data::quote::fetch_quote_stats(
+                            &search_client,
+                            std::slice::from_ref(&symbol),
+                        ) {
+                            if let Some(q) = fetched
+                                .into_iter()
+                                .find(|q| q.symbol.eq_ignore_ascii_case(&symbol))
+                            {
+                                let mut map = quote_stats_w.lock().unwrap();
+                                map.insert(symbol.clone(), q.clone());
+                                if q.symbol != symbol {
+                                    map.insert(q.symbol.clone(), q.clone());
+                                }
+                                drop(map);
+                                stats = Some(q);
+                            }
+                        }
+                        // Selection moved on while stats were in flight: don't
+                        // spend another request on an obsolete preview.
+                        if !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
+                        }
+                        // Reuse a cached snapshot when present (periodic refresh
+                        // keeps the selected preview current); fetch once otherwise.
+                        let mut quote = snapshots_w.lock().unwrap().get(&symbol).cloned();
+                        if quote.is_none() {
+                            if let Ok((quotes, _)) =
+                                client.fetch_snapshots(std::slice::from_ref(&symbol))
+                            {
+                                quote = quotes.into_iter().next();
+                            }
+                        }
+                        if let Some(q) = quote.as_mut() {
+                            if let Some(s) = stats.as_ref() {
+                                if s.market_cap.is_some() {
+                                    q.market_cap = s.market_cap;
+                                }
+                            }
+                            snapshots_w.lock().unwrap().insert(symbol.clone(), q.clone());
+                        }
+                        let quote_for_ui = quote.clone();
+                        let weak_p = weak.clone();
+                        let symbol_p = symbol.clone();
+                        let quote_stats_c = quote_stats_w.clone();
+                        let _ = invoke_from_event_loop(move || {
+                            let app = weak_p.unwrap();
+                            if app.get_selected_symbol() == symbol_p.as_str() {
+                                if let Some(q) = &quote_for_ui {
+                                    update_detail_header(&app, q);
+                                }
+                                apply_cached_stats(&app, &symbol_p, &quote_stats_c);
+                            }
+                        });
+                    }
+                    Request::Series(symbol, range) => {
+                        if !focus_w.lock().unwrap().matches_series(&symbol, range) {
+                            continue;
+                        }
+                        if let Ok((series, series_offset)) =
+                            client.fetch_series_with_offset(&symbol, range)
+                        {
+                            // Selection or range moved on while the request was
+                            // in flight: don't prepare stale labels.
+                            if !focus_w.lock().unwrap().matches_series(&symbol, range) {
+                                continue;
+                            }
+                            let (quote_offset, prev_close) =
+                                series_context(&snapshots_w, &symbol);
+                            let offset = series_display_offset(series_offset, quote_offset);
+                            let prepared = prepare_series(&series, offset, prev_close);
+                            let weak_chart = weak.clone();
+                            let chart_symbol = symbol.clone();
+                            let _ = invoke_from_event_loop(move || {
+                                let app = weak_chart.unwrap();
+                                apply_detail_series(&app, &chart_symbol, range, &prepared);
+                            });
+                        }
+                        // A search result need not be in the current watchlist.
+                        // Its chart can paint before the quote for its heading.
+                        if !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
+                        }
+                        if !snapshots_w.lock().unwrap().contains_key(&symbol) {
+                            if let Ok((quotes, _)) =
+                                client.fetch_snapshots(std::slice::from_ref(&symbol))
+                            {
+                                if let Some(quote) = quotes.into_iter().next() {
+                                    snapshots_w.lock().unwrap().insert(symbol.clone(), quote.clone());
+                                    let weak = weak.clone();
+                                    let _ = invoke_from_event_loop(move || {
+                                        let app = weak.unwrap();
+                                        if app.get_selected_symbol() == symbol.as_str() {
+                                            update_detail_header(&app, &quote);
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
-                }
-                Request::News(symbol) => {
-                    let business = symbol.is_empty();
-                    let items = if business {
-                        news::fetch_business_news(&search_client)
-                    } else {
-                        news::fetch_news(&search_client, &symbol)
-                    };
-                    let prepared: Vec<NewsPrepared> = items
-                        .into_iter()
-                        .map(|n| NewsPrepared {
-                            title: n.title,
-                            publisher: n.publisher,
-                            published: n.published,
-                            url: n.url,
-                            image_url: n.image,
-                            image_path: None,
-                        })
-                        .collect();
-
-                    // Text first (never waits on thumbnails)...
-                    let needs_thumbs = prepared.iter().any(|item| item.image_url.is_some());
-                    let weak = weak.clone();
-                    let ui_items = prepared.clone();
-                    let ui_symbol = symbol.clone();
-                    let _ = invoke_from_event_loop(move || {
-                        let app = weak.unwrap();
-                        // Ignore a late response for a symbol no longer shown.
-                        if business && app.get_news_page() == 1 {
-                            let items = ui_items.iter().map(into_news_item).collect::<Vec<_>>();
-                            app.set_page_news(ModelRc::new(VecModel::from(items)));
-                        } else if !business && app.get_selected_symbol() == ui_symbol.as_str() {
-                            apply_news(&app, &ui_items);
+                    Request::News(symbol) => {
+                        let business = symbol.is_empty();
+                        if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
                         }
-                    });
+                        let items = if business {
+                            news::fetch_business_news(&search_client)
+                        } else {
+                            news::fetch_news(&search_client, &symbol)
+                        };
+                        if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
+                        }
+                        let prepared: Vec<NewsPrepared> = items
+                            .into_iter()
+                            .map(|n| NewsPrepared {
+                                title: n.title,
+                                publisher: n.publisher,
+                                published: n.published,
+                                url: n.url,
+                                image_url: n.image,
+                                image_path: None,
+                            })
+                            .collect();
 
-                    // ...then let the thumbnail worker fill in images.
-                    if needs_thumbs {
-                        thumb_tx_w.send(ThumbJob { symbol, items: prepared }).ok();
+                        // Text first (never waits on thumbnails)...
+                        let needs_thumbs = prepared.iter().any(|item| item.image_url.is_some());
+                        let weak = weak.clone();
+                        let ui_items = prepared.clone();
+                        let ui_symbol = symbol.clone();
+                        let _ = invoke_from_event_loop(move || {
+                            let app = weak.unwrap();
+                            // Ignore a late response for a symbol no longer shown.
+                            if business && app.get_news_page() == 1 {
+                                let items = ui_items.iter().map(into_news_item).collect::<Vec<_>>();
+                                app.set_page_news(ModelRc::new(VecModel::from(items)));
+                            } else if !business && app.get_selected_symbol() == ui_symbol.as_str() {
+                                apply_news(&app, &ui_items);
+                            }
+                        });
+
+                        // ...then let the thumbnail worker fill in images.
+                        if needs_thumbs {
+                            thumb_tx_w.send(ThumbJob { symbol, items: prepared }).ok();
+                        }
                     }
                 }
             }
@@ -2243,6 +2493,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let missing: Vec<_> = symbols.into_iter().filter(|symbol| !quotes.contains_key(symbol)).collect();
                 if !missing.is_empty() {
                     if let Ok(stats) = crate::data::quote::fetch_quote_stats(&client, &missing) {
+                        {
+                            let mut cached = quote_stats.lock().unwrap();
+                            for q in &stats {
+                                cached.insert(q.symbol.clone(), q.clone());
+                            }
+                        }
                         quotes.extend(stats.into_iter().map(|q| (q.symbol.clone(), q)));
                     }
                 }
@@ -2279,6 +2535,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let last_refresh = last_refresh.clone();
         let tx = tx.clone();
+        let weak = app.as_weak();
         timer.start(
             TimerMode::Repeated,
             Duration::from_millis(TIMER_TICK_MS),
@@ -2287,7 +2544,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let now = now_ms();
                 if now - last >= interval as i64 {
                     *last_refresh.lock().unwrap() = (now, interval);
-                    let symbols = store_ref_symbols(&store);
+                    let selected = weak
+                        .upgrade()
+                        .map(|app| app.get_selected_symbol())
+                        .unwrap_or_default();
+                    let symbols =
+                        refresh_symbols_with_selected(store_ref_symbols(&store), &selected);
                     tx.send(Request::Refresh(symbols)).ok();
                 }
             },
@@ -2295,14 +2557,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     // Initial load + initial series for the preselected symbol. A `--symbol`
-    // outside the current watchlist is quoted too, without being persisted.
+    // (or restored tab) outside the current watchlist is quoted too, without
+    // being persisted or added to the watchlist.
     {
-        let mut symbols = store_ref_symbols(&store);
-        if let Some(sym) = &launch.symbol {
-            if !symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
-                symbols.push(sym.clone());
-            }
-        }
+        let symbols = refresh_symbols_with_selected(
+            store_ref_symbols(&store),
+            &app.get_selected_symbol(),
+        );
         tx.send(Request::Refresh(symbols)).ok();
         let selected = app.get_selected_symbol().to_string();
         if !selected.is_empty() {
@@ -2532,11 +2793,11 @@ mod tests {
         };
         snapshots.insert("AAPL".to_string(), quote.clone());
         let shared: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(snapshots));
-        assert_eq!(series_context(&shared, "AAPL"), (-14_400, Some(326.57)));
-        assert_eq!(series_context(&shared, "MSFT"), (0, None));
+        assert_eq!(series_context(&shared, "AAPL"), (Some(-14_400), Some(326.57)));
+        assert_eq!(series_context(&shared, "MSFT"), (None, None));
         quote.regular_prev_close = 0.0;
         shared.lock().unwrap().insert("AAPL".to_string(), quote);
-        assert_eq!(series_context(&shared, "AAPL"), (-14_400, None));
+        assert_eq!(series_context(&shared, "AAPL"), (Some(-14_400), None));
     }
 
     #[test]
@@ -2615,5 +2876,119 @@ mod tests {
         // Computing period performance never rewrites the quote's numbers.
         assert_eq!(row.change, "+2.40");
         assert_eq!(row.secondary, "After hours +0.59%");
+    }
+
+    fn syms(symbols: &[&str]) -> Vec<String> {
+        symbols.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn refresh_includes_selected_preview_without_duplicating_watchlist_symbols() {
+        let watchlist = syms(&["AAPL", "MSFT"]);
+        assert_eq!(
+            refresh_symbols_with_selected(watchlist.clone(), "NVDA"),
+            syms(&["AAPL", "MSFT", "NVDA"])
+        );
+        // Case-insensitive dedupe leaves the watchlist order untouched.
+        assert_eq!(
+            refresh_symbols_with_selected(watchlist.clone(), "msft"),
+            watchlist
+        );
+        // Empty selection adds nothing.
+        assert_eq!(
+            refresh_symbols_with_selected(watchlist.clone(), "  "),
+            watchlist
+        );
+        // Trims the selected symbol before appending it.
+        assert_eq!(
+            refresh_symbols_with_selected(watchlist, " NVDA "),
+            syms(&["AAPL", "MSFT", "NVDA"])
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_latest_focused_detail_requests() {
+        let focus = DetailFocus {
+            symbol: "NVDA".into(),
+            range: ChartRange::D1,
+        };
+        let pending = vec![
+            Request::Preview("AAPL".into()),
+            Request::Series("AAPL".into(), ChartRange::D1),
+            Request::News("AAPL".into()),
+            Request::Preview("NVDA".into()),
+            Request::Series("NVDA".into(), ChartRange::M1),
+            Request::News("NVDA".into()),
+            Request::Series("NVDA".into(), ChartRange::D1),
+            Request::News(String::new()),
+        ];
+        let kept = coalesce_requests(pending, &focus);
+        assert_eq!(
+            kept,
+            vec![
+                Request::Series("NVDA".into(), ChartRange::D1),
+                Request::Preview("NVDA".into()),
+                Request::News("NVDA".into()),
+                Request::News(String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_lets_refresh_cover_selected_preview_and_series() {
+        let focus = DetailFocus {
+            symbol: "NVDA".into(),
+            range: ChartRange::D1,
+        };
+        let pending = vec![
+            Request::Refresh(syms(&["AAPL"])),
+            Request::Preview("NVDA".into()),
+            Request::Series("NVDA".into(), ChartRange::D1),
+            Request::News("NVDA".into()),
+            Request::News(String::new()),
+            Request::Refresh(syms(&["MSFT", "NVDA"])),
+        ];
+        let kept = coalesce_requests(pending, &focus);
+        assert_eq!(
+            kept,
+            vec![
+                Request::Refresh(syms(&["MSFT", "NVDA"])),
+                Request::News("NVDA".into()),
+                Request::News(String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_detail_when_refresh_lacks_the_selection() {
+        let focus = DetailFocus {
+            symbol: "NVDA".into(),
+            range: ChartRange::D1,
+        };
+        let pending = vec![
+            Request::Refresh(syms(&["AAPL"])),
+            Request::Preview("NVDA".into()),
+            Request::Series("NVDA".into(), ChartRange::D1),
+            Request::News("NVDA".into()),
+        ];
+        let kept = coalesce_requests(pending, &focus);
+        assert_eq!(
+            kept,
+            vec![
+                Request::Refresh(syms(&["AAPL"])),
+                Request::Series("NVDA".into(), ChartRange::D1),
+                Request::Preview("NVDA".into()),
+                Request::News("NVDA".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn series_display_offset_prefers_chart_metadata_then_quote() {
+        assert_eq!(series_display_offset(Some(-18_000), Some(3_600)), -18_000);
+        assert_eq!(series_display_offset(None, Some(-18_000)), -18_000);
+        assert_eq!(series_display_offset(None, None), 0);
+        // A reported UTC+0 exchange offset must not fall back to the quote.
+        assert_eq!(series_display_offset(Some(0), Some(-18_000)), 0);
     }
 }

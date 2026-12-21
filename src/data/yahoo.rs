@@ -237,30 +237,25 @@ impl YahooClient {
 
     /// Fetch the price series for `symbol` at `range` (no caching).
     pub fn fetch_series(&self, symbol: &str, range: ChartRange) -> Result<Series, DataError> {
+        self.fetch_series_with_offset(symbol, range)
+            .map(|(series, _offset)| series)
+    }
+
+    /// Fetch the price series and the exchange UTC offset reported by the same
+    /// chart response (`meta.gmtoffset`). The offset is `None` when the
+    /// response did not include one, letting the caller fall back to a quote.
+    pub fn fetch_series_with_offset(
+        &self,
+        symbol: &str,
+        range: ChartRange,
+    ) -> Result<(Series, Option<i32>), DataError> {
         let symbol = symbol.trim();
         if symbol.is_empty() {
             return Err(DataError::NoData(String::new()));
         }
         let (range_param, interval_param) = range.yahoo_params();
         let payload = self.fetch_chart_value(symbol, range_param, interval_param)?;
-        let view = parse_chart_view(&payload)?;
-        let resolved_symbol = if view.symbol.is_empty() {
-            symbol.to_ascii_uppercase()
-        } else {
-            view.symbol.clone()
-        };
-        let candles = if range == ChartRange::D1 {
-            // D1 arrives as a 5d/5m window (see ChartRange::yahoo_params); slice it back to
-            // the anchor regular session's open through the latest candle.
-            d1_series_candles(&view, now_epoch_ms())
-        } else {
-            view.candles.clone()
-        };
-        Ok(Series {
-            symbol: resolved_symbol,
-            range,
-            candles,
-        })
+        parse_series_payload(&payload, symbol, range, now_epoch_ms())
     }
 
     // -- HTTP ---------------------------------------------------------------
@@ -570,6 +565,9 @@ struct ChartView {
     exchange: String,
     /// Exchange UTC offset (meta.gmtoffset), seconds.
     gmtoffset_sec: i32,
+    /// Whether the chart response actually reported `gmtoffset` (vs. the
+    /// default 0), so callers can fall back to a cached quote when absent.
+    gmtoffset_reported: bool,
     /// true when meta.instrumentType == "INDEX" — indices have no extended
     /// hours; skip post/pre extraction so rows never show an AH line.
     is_index: bool,
@@ -741,15 +739,16 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         .or_else(|| v_i64(meta_v.and_then(|m| v_get(m, "regularMarketTime"))));
 
     // Exchange UTC offset (seconds) — for local-time hover labels only.
-    let gmtoffset_sec = v_i64(meta_v.and_then(|m| v_get(m, "gmtoffset")))
-        .or_else(|| {
-            v_i64(
-                meta_v
-                    .and_then(|m| v_get(m, "currentTradingPeriod"))
-                    .and_then(|tp| v_get(tp, "regular"))
-                    .and_then(|r| v_get(r, "gmtoffset")),
-            )
-        })
+    let gmtoffset_raw = v_i64(meta_v.and_then(|m| v_get(m, "gmtoffset"))).or_else(|| {
+        v_i64(
+            meta_v
+                .and_then(|m| v_get(m, "currentTradingPeriod"))
+                .and_then(|tp| v_get(tp, "regular"))
+                .and_then(|r| v_get(r, "gmtoffset")),
+        )
+    });
+    let gmtoffset_reported = gmtoffset_raw.is_some();
+    let gmtoffset_sec = gmtoffset_raw
         .unwrap_or(0)
         .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     let is_index = pick_str(tmeta.and_then(|m| m.instrument_type.as_ref()), "instrumentType")
@@ -825,6 +824,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         currency,
         exchange,
         gmtoffset_sec,
+        gmtoffset_reported,
         is_index,
         regular_price,
         prev_close,
@@ -834,6 +834,38 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         windows,
         candles,
     })
+}
+
+/// Build a `Series` from a chart payload, also returning the reported
+/// exchange UTC offset when the response included `meta.gmtoffset`.
+fn parse_series_payload(
+    payload: &Value,
+    symbol: &str,
+    range: ChartRange,
+    now_ms: i64,
+) -> Result<(Series, Option<i32>), DataError> {
+    let view = parse_chart_view(payload)?;
+    let resolved_symbol = if view.symbol.is_empty() {
+        symbol.to_ascii_uppercase()
+    } else {
+        view.symbol.clone()
+    };
+    let candles = if range == ChartRange::D1 {
+        // D1 arrives as a 5d/5m window (see ChartRange::yahoo_params); slice it back to
+        // the anchor regular session's open through the latest candle.
+        d1_series_candles(&view, now_ms)
+    } else {
+        view.candles.clone()
+    };
+    let offset = view.gmtoffset_reported.then_some(view.gmtoffset_sec);
+    Ok((
+        Series {
+            symbol: resolved_symbol,
+            range,
+            candles,
+        },
+        offset,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,5 +2142,38 @@ mod tests {
             .remove("previousClose");
         let view2 = parse_chart_view(&p).unwrap();
         assert_eq!(view2.prev_close, Some(338.65));
+    }
+
+    #[test]
+    fn series_payload_reports_exchange_offset_and_distinguishes_missing_meta() {
+        let payload = aapl_payload();
+        let (series, offset) = parse_series_payload(&payload, "aapl", ChartRange::W1, 0).unwrap();
+        assert_eq!(offset, Some(ET_OFFSET_S));
+        assert_eq!(series.symbol, "AAPL");
+        assert_eq!(series.range, ChartRange::W1);
+        assert!(!series.candles.is_empty());
+
+        // An explicit UTC+0 offset is still reported metadata.
+        let mut utc = payload.clone();
+        utc["chart"]["result"][0]["meta"]["gmtoffset"] = json!(0);
+        let (_, offset) = parse_series_payload(&utc, "AAPL", ChartRange::W1, 0).unwrap();
+        assert_eq!(offset, Some(0));
+
+        // Missing gmtoffset in both meta and regular period -> None so the
+        // caller can fall back to the cached quote's offset.
+        let mut missing = payload.clone();
+        let meta = missing["chart"]["result"][0]["meta"]
+            .as_object_mut()
+            .unwrap();
+        meta.remove("gmtoffset");
+        if let Some(regular) = meta
+            .get_mut("currentTradingPeriod")
+            .and_then(|tp| tp.get_mut("regular"))
+            .and_then(|r| r.as_object_mut())
+        {
+            regular.remove("gmtoffset");
+        }
+        let (_, offset) = parse_series_payload(&missing, "AAPL", ChartRange::W1, 0).unwrap();
+        assert_eq!(offset, None);
     }
 }
