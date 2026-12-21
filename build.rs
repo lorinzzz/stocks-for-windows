@@ -6,7 +6,11 @@ fn main() {
     // (get_element_tree, find_elements_by_id, @testable properties).
     // Gated by SLINT_EMIT_DEBUG_INFO so normal release builds stay lean.
     let debug = std::env::var_os("SLINT_EMIT_DEBUG_INFO").is_some();
-    let config = slint_build::CompilerConfiguration::new().with_debug_info(debug);
+    // Cupertino matches the Mac-inspired look (overlay scrollbar, Apple-style
+    // controls) better than the default Fluent style.
+    let config = slint_build::CompilerConfiguration::new()
+        .with_debug_info(debug)
+        .with_style("cupertino".to_string());
     slint_build::compile_with_config("ui/main.slint", config).unwrap();
 
     embed_windows_icon();

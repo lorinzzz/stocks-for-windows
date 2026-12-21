@@ -36,6 +36,7 @@ import { DetailPane, NewsFeed } from "detail.slint";
 import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
 import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu, RemoveSymbolDialog, ShareMenu } from "menus.slint";
+import { Palette } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -159,9 +160,12 @@ export component MainWindow inherits Window {
     callback tab-closed(int);
     callback new-tab-opened();
 
+    // The app is dark-only; the built-in widgets (scrollbars, text fields)
+    // must use the dark palette instead of the system light one.
+    init => { Palette.color-scheme = dark; }
+
     HorizontalLayout {
-        Sidebar {
-            show-currency: root.show-currency;
+        Sidebar {            show-currency: root.show-currency;
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
             rows: root.rows;
