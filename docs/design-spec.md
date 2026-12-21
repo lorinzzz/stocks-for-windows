@@ -1,240 +1,291 @@
-# Stocks for Windows — Design Specification (v1)
+# Stocks for Windows — Design Specification
 
 A desktop clone of the macOS Stocks app (macOS 27 "Golden Gate"), **dark mode only**.
-Authored from Apple's official Stocks User Guide text (macOS 27). Target: a UI-building
-agent consuming this directly. All measurements are **logical pixels** (WinUI/WPF DIPs at
-100% scaling; declare `PerMonitorV2` DPI awareness so values stay consistent on scaled displays).
+Apple's Stocks User Guide is the behavioral reference; this document records what the
+Windows app actually ships.
 
-> Source-of-truth note: facts marked **[verified]** come from the brief; **[guide]** come
-> from the Apple Support pages in the Appendix; **[proposed]** are default values chosen here.
+> Status (2026-12-20): **shipped**. Verified against `ui/*.slint` and `src/*.rs` at
+> commit `a44a881` on branch `docs/fidelity-sync`. Where the original Apple-derived
+> brief and the implementation disagreed, the implementation is documented here.
+> All measurements are logical pixels.
 
 ---
 
 ## 1. Window Layout
 
-**Proposed defaults [proposed]:** window 1000 × 680; left sidebar 260 px; sidebar row
-height 56 px; right pane ≈ 740 px wide; chart occupies ≈ 45% of the right pane's height
-with the news feed taking the remainder. These are defaults, not hard constraints — the
-window is resizable and the sidebar is hideable (Ctrl+Shift+S, mapped from Control-Command-S).
+Default window **1000 × 680**, resizable, with the **native Windows title bar**
+(title "Stocks"; no custom window chrome). The sidebar is a fixed **260 px** column
+spanning the full content height; the tab strip and detail pane stack to its right.
 
 ```
-+----------------------------------------------------------------------------------+
-|  [ TABS STRIP + plus  — DEFERRED TO v2 (see §7) ]                                |
-+----------------------------------------------------------------------------------+
-| SIDEBAR (260px)          | RIGHT PANE (~740px)                                    |
-|--------------------------+---------------------------------------------------------|
-| [Watchlist name  v    ⋯] |  DETAIL HEADER                                          |
-|  (popup + More Options)  |   AAPL  Apple Inc.   USD · NASDAQ   [guide]             |
-| [ Search field      (x) ]|   231.45          +2.86 (+1.25%)                        |
-|--------------------------|  ------------------------------------------------------- |
-| > AAPL  Apple Inc.       |  RANGE SELECTOR                                        |
-|   ~~~~sparkline~~~~      |   1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL                  |
-|   231.45   +1.25%        |  [ Earnings banner — DEFERRED TO v2 ]                   |
-|--------------------------|                                                         |
-|   NVDA  NVIDIA Corp.     |  CHART (≈45% of right-pane height)                      |
-|   ~~~~sparkline~~~~      |   - crosshair + readout above chart on hover           |
-|   118.07   +0.84%        |   - gain/loss-colored line                             |
-|--------------------------|  ------------------------------------------------------- |
-|   MSFT  Microsoft ...    |  NEWS FEED (placeholder cards in v1)                    |
-|   ...                    |   [ headline — 13px semibold ]                          |
-|                          |     source · relative time — 11px                      |
-| [Business News]  [guide] |   [ headline ... / source · time ... ]                  |
-+----------------------------------------------------------------------------------+
++----------------------------------------------------------------------+
+| Native Windows title bar — "Stocks"                                  |
++-----------------------------+----------------------------------------+
+| SIDEBAR (260 px, full h)     | TAB STRIP (38 px)                      |
+|                             +----------------------------------------+
+|                    [⋯⌄]     | DETAIL PANE                            |
+| [ Search Stocks       ✕ ]   |  AAPL  Apple Inc.          (↗) (⋯)      |
+|                             |  USD · NASDAQ                          |
+| Business News               |  231.45  +2.86                         |
+| From CNBC                   |  Past Month                            |
+| My Symbols           ⌃⌄     |  ------------------------------------  |
+| ----------------------      |  [ Earnings Report … ] [Add to Cal.]   |
+| AAPL Apple Inc.  ╱╲  231.45 |  1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL     |
+|      (+1.25%)               |           CHART + x/y axis + volume    |
+|      After hours -0.60%     |  ------------------------------------  |
+| ----------------------      |  Open …  Vol …  52W H …  Yield …        |
+| NVDA ...                    |  See More Data from Yahoo Finance ›    |
+| ...                         |  NEWS FEED (Yahoo RSS for the symbol)   |
+| yahoo!finance     Closed    |                                        |
++-----------------------------+----------------------------------------+
 ```
 
-**Vertical rhythm (right pane, top→bottom) [proposed]:** detail header ~92 px, range
-selector ~36 px, chart ~280 px (≈45% of 620 px content height), news feed fills rest
-with a 1 px separator between each region. Sidebar header ~40 px, search field ~32 px,
-rows 56 px each in a scrollable list; a pinned "Business News" entry sits at the bottom
-of the sidebar above the list **[guide]**.
+Region metrics (top → bottom):
+
+| Region | Metric |
+| --- | --- |
+| Sidebar top row | 38 px; 44 × 24 `⋯⌄` capsule right-aligned (7 px from top) |
+| Search row | 56 px; 34 px capsule field (plus `Done` while searching) |
+| Search hint | 24 px, search mode only: `Add symbols to "ListName".` |
+| Business News entry | 70 px (hidden while searching) |
+| Watchlist header | 42 px |
+| Watchlist rows | 90 px each in a scrollable list |
+| Sidebar footer | 34 px below a 1 px hairline |
+| Tab strip | 38 px, detail column only |
+| Detail header | 94 px (114 px when an extended-hours line is present) |
+| Range strip / hover readout | 40 px |
+| Chart | Flexible; min 140 px, preferred 235 px |
+| X-axis labels | 30 px |
+| Volume band | 18 px |
+| Stats grid | 105 px |
+| Yahoo link | 28 px |
+| News feed | Fills the remainder |
+
+The sidebar is always visible (no show/hide control ships).
 
 ---
 
 ## 2. Component Inventory
 
-| Component | Layout role | Content / behavior |
+| Component | Location | Shipped behavior |
 | --- | --- | --- |
-| **Watchlist header** | Top of sidebar | Current watchlist name with chevron = popup menu (choose watchlist, Manage Watchlists) **[guide]**; "More Options" (⋯) button → New Watchlist **[guide]**. Labels use text-secondary. |
-| **Search field** | Below sidebar header | Placeholder "Search for a symbol". Typing shows a results overlay; each result shows symbol + company name + **exchange + currency code** **[guide]**. Add button (＋) adds to current **and** "My Symbols" **[guide]**. Clear (✕) button empties field and returns to list **[guide]**. |
-| **Watchlist row** | One per symbol in sidebar | Symbol, company name, price, change value, mini sparkline **[verified]/[guide]**. Change value is clickable: cycling Price Change → Percentage Change → Market Cap **[guide]**; dash "—" when no value **[guide]**. Primary number after close = **regular-session change %** **[verified]**. |
-| **Selection highlight** | On active row | Accent-tinted background (#0A84FF at low alpha) + accent left border; drives the detail pane. |
-| **Business News entry** | Pinned sidebar item | Switches right pane to the top-news feed **[guide]** (v1: placeholder cards). |
-| **Detail header** | Top of right pane | Large price, change (+/- and %) **[verified]**, and always-visible **currency code + exchange** at top of the feed **[guide]**. Optional currency symbol toggle is a global setting **[guide]**. |
-| **Earnings banner** | Above chart | DEFERRED — see §7. |
-| **Range selector** | Below detail header | Buttons: 1D, 1W, 1M, 3M, 6M, YTD, 1Y, 2Y, 5Y, 10Y, ALL **[verified]**; selection is **global** (applies to all symbols) **[verified]**. Selected = accent text + accent underline/pill. |
-| **Chart** | Main right-pane body | Line chart colored by period gain/loss; baseline dotted separator; y-axis price labels in axis-label color **[proposed]**. |
-| **Hover readout** | Overlay above chart | 1D/1W: date + time + price; all other ranges: date + price **[verified]**. Crosshair snaps to nearest data point. |
-| **News list** | Below chart | Feed of placeholder cards: headline + source + relative time **[verified]/[guide]**. Next/previous story navigation **[guide]**. |
-| **Placeholder news card** | News list item | Neutral skeleton card elevated surface; shows headline text, source, timestamp, no real article body in v1. |
-| **Refresh** | Toolbar/command | Command-R → Ctrl+R **[guide]** re-fetches values. |
-| **Back** | Toolbar | Command-[ → Ctrl+[ returns from a story to headlines **[guide]** (v2 when real news lands). |
+| **Sidebar** | 260 px column | `#0A0A0B`, 1 px separator on its right edge |
+| **Window-options capsule** | Sidebar top row | `⋯⌄` opens the Window menu |
+| **Search field** | Under the top row | 34 px capsule; placeholder "Stocks" (idle) / "Search Stocks" (searching); clear `✕` and `Done` while searching; typing enters search mode |
+| **Business News entry** | Under search | "Business News" 17/700 + "From CNBC" 12; opens the market-wide feed |
+| **Watchlist header** | Above the list | List name 15/700 + stacked `⌃⌄`; opens the watchlist popup |
+| **Watchlist row** | List | 90 px; see §5 |
+| **Sidebar footer** | Bottom | `yahoo!finance` wordmark left, market status right, 11 px secondary |
+| **Tab strip** | Detail column top | 38 px; segmented rounded track, evenly distributed segments, capsule active pill, `+` button; see §2.1 |
+| **Detail header** | Detail pane | Symbol 40/800, name 19, `EXCHANGE · CURRENCY` 13 uppercase; share and `⋯` circular buttons (34 px); price 18/700, change 15/600, range caption 12 |
+| **Earnings banner** | Above the range strip | 28 px accent-tinted banner: `Earnings Report <date>` + `Add to Calendar`; shown only within 14 days of the report |
+| **Range strip** | Under the header | 11 ranges `1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL`, 14 px, spread edge to edge; selection is global and persisted |
+| **Chart** | Main body | 2 px trend-colored line, 22% area gradient, up to 5 × 5 gridlines, dotted baseline on 1D only, volume band, axis labels; 13% headroom above and 8% below the observed span |
+| **Hover readout** | Replaces the range strip while hovering | Two lines: date 14/700 + price 14/600 in accent blue |
+| **Custom range** | Over the plot during a drag | 18% accent wash, 1 px accent boundary lines, floating `start → end ±%` readout (prices carry no currency symbol) |
+| **Stats grid** | Under the volume band | 12 cells in 4 columns × 3 rows, 27 px rows, vertical separators; labels 12 secondary, values 13/600 right-aligned |
+| **Yahoo link** | Under the stats | `See More Data from Yahoo Finance ›` opens the Yahoo quote page in the browser |
+| **News feed** | Rest of the detail pane | Live per-symbol Yahoo RSS cards; see §2.2 |
+| **Business News / Saved Stories pages** | Replace the detail pane | 28/700 page title with a `Back` action; the same news-card feed |
+
+### 2.1 Tab strip
+
+- 38 px tall on the window background with a bottom hairline; sits **only over the detail pane**, not over the sidebar.
+- Track: 26 px rounded capsule (`elevated-card` at 55% alpha), 6 px inset, horizontally flickable when tabs overflow.
+- Segments are evenly distributed across the track (`content width / tab count`; 112 px minimum per tab when the strip overflows and scrolls).
+- Active segment: capsule pill (`elevated-card` brightened 22%) with bold 13 px primary text; inactive tabs are 13 px secondary; hover shows a soft pill.
+- Each tab shows its symbol (an empty tab reads "New Tab"), a hover-revealed 16 px close disc, and a hairline divider before the next tab.
+- A 26 px circular `+` button at the right end opens an empty tab.
+
+### 2.2 News feed
+
+- Per-symbol headlines come from Yahoo's public RSS feed
+  (`feeds.finance.yahoo.com/rss/2.0/headline?s={SYMBOL}&region=US&lang=en-US`).
+- The market-wide Business News page uses CNBC's public top-news RSS feed.
+- Card: `#1C1C1E`, radius 12, 16/12 px padding; publisher 11/600 uppercase with tracking, headline 17/700 (max 3 lines), meta 12 secondary; a 108 px rounded thumbnail appears **only when the feed supplies an image**; `…` expands `Save / Unsave` and `Copy Link`.
+- The whole card opens the story in the default browser.
+- Saved stories persist locally (max 100, newest first) and are listed on the Saved Stories page.
 
 ---
 
-## 3. Dark-Mode Tokens (dark ONLY)
+## 3. Dark-Mode Tokens (dark only)
 
-Seed values are Apple dark-mode system colors. Do not add a light theme.
+Shipped values from `ui/theme.slint`:
 
-| Token | Hex | Used for |
+| Token (Slint name) | Hex | Used for |
 | --- | --- | --- |
-| `WindowBackground` | `#1E1E20` | App/window background, right-pane base |
-| `PanelBackground` | `#232326` | Sidebar and docked panels |
-| `ElevatedCard` | `#2A2A2D` | News cards, search-results overlay, popups |
-| `Separator` | `#38383A` | 1 px dividers, chart baseline, row separators |
-| `TextPrimary` | `#F5F5F7` | Prices, symbols, headlines |
-| `TextSecondary` | `#98989D` | Names, sources, timestamps, axis labels |
-| `GainGreen` | `#30D158` | Positive change, up chart line & sparkline |
-| `LossRed` | `#FF453A` | Negative change, down chart line & sparkline |
-| `Accent` | `#0A84FF` | Selection, selected range, focus ring |
-| `AxisLabel` | `#98989D` | Chart axis text (same as TextSecondary) |
-| `SelectionFill` | `#0A84FF` @ 18% alpha | Selected row / range pill fill |
+| `window-bg` | `#000000` | Window and detail-pane background |
+| `panel-bg` | `#0A0A0B` | Sidebar and docked panels |
+| `elevated-card` | `#1C1C1E` | News cards, rows, search field, popups, hover |
+| `separator` | `#262628` | Hairlines, gridlines (often at reduced alpha), tab dividers |
+| `text-primary` | `#F5F5F7` | Prices, symbols, headlines, axis labels |
+| `text-secondary` | `#98989D` | Names, sources, timestamps, hints |
+| `gain` | `#30D158` | Positive change, up line and sparkline |
+| `loss` | `#FF453A` | Negative change, down line and sparkline |
+| `accent` | `#0A84FF` | Focus, links, crosshair, add controls, insertion line |
+| `selection-fill` | `#0E2A45` | Selected watchlist row / highlighted (hovered) search result (accent at 18% over the sidebar) |
 
-Rules: chart line and sparkline always take `GainGreen`/`LossRed` based on the period's
-sign **[verified]**; flat/unchanged uses `TextSecondary`. No color may encode state without
-a text/sign companion (+/−) for accessibility.
+Rules: the chart line and sparkline take `gain`/`loss` from the period's sign; flat
+or unavailable values use `text-secondary` and the `—` dash. The change badge keeps
+near-white text on the gain/loss fill. There is no light theme.
 
 ---
 
 ## 4. Typography
 
-**Font:** Segoe UI Variable — the Windows substitute for SF Pro. Use **Display** optical
-size for large numbers, **Text** for labels. Fallback: "Segoe UI", system-ui.
+**Font:** Segoe UI Variable for everything (the Windows substitute for SF Pro).
+Slint cannot select optical sizes or OpenType features, so Display/Text instances
+and `tnum` tabular numerals are not selectable; both font tokens resolve to the
+same family.
 
 | Element | Size | Weight |
 | --- | --- | --- |
-| Chart/detail price | ~28 px | Semibold (Display) |
-| Detail change value | ~15 px | Regular, gain/loss color |
-| Range selector labels | 12 px | Regular / Semibold when selected |
-| Row symbol | 15 px | Semibold |
-| Row company name | 12 px | Regular, TextSecondary |
-| Row price / change | 15 px / 13 px | Regular / Medium |
-| News headline | 13 px | Semibold |
-| News source / time | 11 px | Regular, TextSecondary |
-| Watchlist header | 13 px | Semibold |
-
-Tabular numerals (`FontFeatureSettings="tnum"`) on all price/change fields so digits
-align while live values tick.
+| Detail symbol | 40 px | 800 |
+| Detail company name | 19 px | Regular |
+| Exchange · currency | 13 px | Regular, uppercase |
+| Detail price | 18 px | 700 |
+| Detail change | 15 px | 600 |
+| Range caption / stats labels | 12 px | Regular |
+| Range labels | 14 px | Regular (700 when selected) |
+| Hover readout | 14 px | 700 date, 600 price |
+| Axis labels | 14 px | 600 |
+| Stats values | 13 px | 600 |
+| News publisher | 11 px | 600, uppercase |
+| News headline | 17 px | 700 |
+| News meta | 12 px | Regular |
+| Sidebar symbol / price | 15 px | 700 |
+| Sidebar name / change badge | 12 px | Regular / 700 |
+| After-hours line | 11 px | Regular |
+| Watchlist header | 15 px | 700 |
+| Tab label | 13 px | Regular (bold when active) |
+| Footer | 11 px | Regular |
 
 ---
 
 ## 5. Interaction Spec
 
-**Selection & navigation**
-- Click a watchlist row → select symbol and populate detail pane/chart/news **[verified]**.
-- Up/Down Arrow move selection through the watchlist **[guide]**; selection change updates
-  detail pane live. Enter opens the selected item's full detail (proposed Windows
-  convention — Apple's list has no explicit "Enter opens" entry; opening is via click /
-  Command-click). **[proposed, note discrepancy]**
-- Tab / Shift-Tab cycle focus between sidebar, news feed, and search field **[guide]**.
-- Next/previous watchlist: Ctrl+Shift+Right/Left (mapped from Control-Command-Right/Left Arrow) **[guide]**.
+**Selection and navigation**
 
-**Hover states**
-- Row hover: `ElevatedCard` tint; reveal swipe/context actions (Lists, Share, Remove) **[guide]**.
-- Range button hover: `TextPrimary` text.
-- Chart hover: vertical crosshair + point marker; readout per the range rules below.
+- Click a watchlist row or search result → select the symbol; the active tab's symbol follows and the detail pane, chart and news reload.
+- Up/Down arrows move the selection through the visible list while search is closed.
+- Tabs: click to switch; hover `✕` or Ctrl+W closes the tab (the last tab never closes — it becomes an empty "New Tab"); `+` opens an empty tab; Ctrl+Tab / Ctrl+Shift+Tab cycle.
+- Delete removes the selected symbol: **My Symbols shows a confirmation dialog**; other lists remove immediately.
 
-**Chart hover readout [verified]**
-- 1D and 1W: show **date + time + price** above the chart.
-- All other ranges (1M…ALL): show **date + price**.
-- Selected range is global; hovering any symbol uses the active range.
+**Watchlist row**
 
-**Search flow**
-- Ctrl+Alt+F focuses search (real Mac shortcut is **Option-Command-F**, not plain
-  Command-F — mapped Option→Alt, Cmd→Ctrl) **[guide, corrects brief]**.
-- Type → results overlay with exchange + currency **[guide]**; ＋ adds to current list
-  and My Symbols **[guide]**; ✕ clears and restores the list **[guide]**; Esc dismisses.
+- Layout: symbol 15/700 + company name 12 on the left; sparkline (max 56 px wide) right of the text with a dashed baseline; price 15/700 right-aligned; capsule change badge (20 px tall, radius = height/2) under it; extended-hours line 11 px right-aligned beneath.
+- Clicking the badge cycles **Price Change → Percentage Change → Market Cap** (global mode, regular-session value stays primary).
+- Selection: rounded 10 px pill in `#0E2A45`, 8 px inset, no border. Hover: `#1C1C1E` pill. An inset 1 px hairline separates rows.
+- Hover `✕` (inside the row pill) removes the symbol.
+- Right-click opens the row menu **at the pointer**, clamped inside the window.
+- Drag a row by ≥ 6 px to reorder it in Manual sort: the row lifts (elevated fill, accent outline, shadow) and a 2 px accent insertion line with a leading dot marks the drop position. The gesture is ignored under any display sort.
 
-**Add / remove / reorder [guide]**
-- Add: via search ＋; context menu "Add to Watchlist" with checkboxes.
-- Remove: select row + Delete key + confirm Remove **[guide]**; or context/swipe action.
-  Removing from "My Symbols" removes everywhere; from a custom list removes only there.
-- Reorder: drag rows (manual order) **[guide]**. Sort via menu: Price Change, Percentage
-  Change, Market Cap, Symbol, Name; Ascending/Descending; Manual **[guide]**.
-- Watchlists: default "My Symbols" is undeletable and auto-contains all symbols **[guide]**;
-  New/Rename/Reorder/Delete via name popup + Manage Watchlists **[guide]**.
+**Menus and dialogs**
 
-**Full shortcut map (Mac → Windows)** — Cmd→Ctrl, Option→Alt, Shift→Shift:
+- Watchlist popup (`⌃⌄`): all watchlists with the active one checked · Manage Watchlists · New Watchlist · **Sort Watchlist By** (Manual, Price Change, Percentage Change, Market Cap, Symbol, Name) · Ascending / Descending · Show Currency.
+- Window menu (`⋯⌄`): New Window · New Tab · New Watchlist · Manage Watchlists · Share… · Add to Watchlist · Add to Favorite Watchlist… · Saved Stories · Close Window.
+- Row menu: Open in New Tab · Open in New Window · Share… · Copy Link · Manage Symbol · Add to Watchlist… · Remove from Watchlist.
+- Share menu: Copy Link · Open in Browser.
+- Manage Watchlists dialog: user lists only (My Symbols excluded), `+` / `−`, inline rename, drag reorder, Done.
+- New Watchlist dialog; Add to Watchlist membership dialog (checkbox toggles apply live).
+- The favorite flag is persisted per list but has no visible marker in the UI yet.
 
-| Action | Mac **[guide]** | Windows |
-| --- | --- | --- |
-| Search for symbols | Option-Command-F | Ctrl+Alt+F |
-| Next / previous item | Down / Up Arrow | Down / Up Arrow |
-| Remove selected symbol | Delete | Delete |
-| Add selected to Watchlists | Shift-Command-L | Ctrl+Shift+L |
-| Manage Watchlists | Option-Command-L | Ctrl+Alt+L |
-| New Watchlist | Option-Command-N | Ctrl+Alt+N |
-| Next / previous watchlist | Control-Command-Right/Left | Ctrl+Shift+Right/Left |
-| Refresh | Command-R | Ctrl+R |
-| Show/hide sidebar | Control-Command-S | Ctrl+Shift+S |
-| Move focus (sidebar/news/search) | Tab / Shift-Tab | Tab / Shift-Tab |
-| Back (from story) | Command-[ | Ctrl+[ |
-| Next / previous story | Command-Right/Left | Ctrl+Right/Left |
-| Close window | Command-W | Ctrl+W |
-| New window / tab | Command-N / Command-T | Ctrl+N / Ctrl+T |
-| Quit | Command-Q | Alt+F4 (Windows convention) |
+**Display sorting** (View ▸ Sort Watchlist By, surfaced in the watchlist popup)
 
-Text size (Option-Command-Plus/Minus → Ctrl+Alt+Plus/Minus) and zoom
-(Command-Plus/Minus → Ctrl+Plus/Minus) are stretch items, not v1 blockers.
+- Keys: Manual, Price Change, Percentage Change, Market Cap, Symbol, Name; each with Ascending or Descending.
+- Display-only: the persisted manual order is never rewritten; Manual renders the stored order again.
+- Rows without a value sort last in both directions; ties keep the manual order; Symbol/Name compare case-insensitively.
+- Drag-to-reorder is disabled while a display sort is active.
 
----
+**Search** (inline in the sidebar, replacing the row list)
 
-## 6. State Spec
+- Click the field, press Ctrl+F or just type → search mode; the field gets the accent focus ring and a `Done` button appears.
+- Local matches (symbols already in the watchlist) paint instantly, up to 8.
+- Uncached queries go to a dedicated search worker after a **160 ms** typing debounce; results are cached for **5 minutes**, up to **32 queries**; superseded requests are dropped.
+- Remote results paint first (symbol, name, exchange), then a separate enrichment worker fills price/change in place.
+- Result row: circled `+` (turns into a `✓` when added) · symbol 15/700 · `EXCHANGE · CURRENCY` 11 · price/change right · company name 12 below. Clicking a result selects it and previews it in the detail pane.
+- `+` adds to the current list **and** My Symbols; the query is not cleared. `✕` clears it; Escape or Done exits search.
 
-| State | Visual & data behavior |
+**Chart**
+
+- Range is global across symbols and persisted.
+- Hover: full-height 2 px accent crosshair through a 21 px accent dot (window-colored ring); the two-line readout replaces the range strip (date on line 1, blue price on line 2). The line itself keeps its trend color.
+- Drag across the plot: the custom-range overlay and readout are visible only during the drag (18% accent wash, boundary lines, `start → end ±%` chip).
+
+**Keyboard shortcuts (implemented)**
+
+| Shortcut | Action |
 | --- | --- |
-| **Market closed** **[verified]** | Row's **primary number stays the REGULAR-SESSION change %**. Freeze that value; dim any live-ticking elements (no pulsing dot). Extended-hours movement is shown separately, smaller/secondary (see next row). |
-| **Pre-market / post-market** **[verified]** | Keep regular-session % primary on the row; show extended-hours price and its +/- move as a **secondary, smaller line** beneath, in the gain/loss color. Detail header may label "After hours"/"Pre-market". |
-| **Stale data** | Show last-updated timestamp in TextSecondary plus a subtle dot/icon next to the price. Values remain readable; not treated as an error. |
-| **Network error** | Keep last-known values on screen (never blank rows); render a dismissible **error strip** above the chart: "Unable to refresh — showing last available data." with a Retry action (Ctrl+R). Distinguish from stale by explicit error wording. |
-| **Empty watchlist** | Sidebar shows centered secondary text: "No symbols in this watchlist. Use search to add one." Detail pane shows a neutral placeholder ("Select a symbol to view its chart"). |
-| **No value available** **[guide]** | Render "—" in the change cell (Apple's dash convention). |
+| Ctrl+F | Focus search |
+| Ctrl+R | Refresh quotes |
+| Ctrl+T | New tab |
+| Ctrl+W | Close active tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+S | Save/unsave the most recently opened story |
+| Up / Down | Move watchlist selection |
+| Delete | Remove selected symbol (confirmation in My Symbols) |
+| Escape | Exit search; dismiss menus and dialogs |
 
-Change-value cycling (Price Change / Percentage Change / Market Cap) **[guide]** and the
-currency-symbol toggle **[guide]** are global view settings that must not alter the
-closed-market primary-% rule.
+macOS-only shortcuts from Apple's guide (next/previous watchlist, add to watchlists,
+manage/new watchlist, sidebar toggle, back from story, text size and zoom) are **not
+mapped** in the shipped app; see §7.
 
 ---
 
-## 7. Deferred to v2 (explicitly out of scope for v1)
+## 6. State and Persistence
 
-> UPDATE 2026-12-19: the custom-range drag, earnings-date banner, row context
-> menu, live per-symbol news (Yahoo RSS), the share/copy-link button, and a
-> distributable package with an app icon are IMPLEMENTED (commit 065ca6b).
-> Now also implemented: Window menu (New Window/Tab/Watchlist, Manage,
-> Share, Add to Watchlist/Favorite, Close), Apple-style row context menu,
-> local saved stories (Ctrl+S replaces Apple News save), and favorite
-> watchlists. Hover-row controls follow Apple: only a small ✕ inside the
-> row pill — actions are Control-click / right-click; there is no hover ⋯.
-> Detail charts reserve 13% of the observed price span above and 8% below.
-> Sidebar sparklines keep 8% on both sides; flat series stay centered.
+| State | Shipped behavior |
+| --- | --- |
+| **Market closed** | Primary number stays the **regular-session** change (price delta by default); footer reads "Market Closed"; any extended-hours move stays on the secondary line |
+| **Pre-market** | Primary regular value; secondary `Pre-market +0.31%`; footer "Pre-Market" |
+| **Post-market** | Primary regular value; secondary `After hours -0.60%`; footer "Post-Market" |
+| **Refresh failure** | Last-known quotes stay on screen; no error strip or last-updated timestamp is rendered; the timer retries (60 s while any symbol trades regularly, otherwise 300 s) |
+| **Empty watchlist** | Centered "Add symbols to see stock quotes." plus an `Add Symbol` capsule that enters search |
+| **Empty detail** | "Select a symbol to view its chart" |
+| **No value available** | `—` dash in the change cell and stats cells |
+| **Search feedback** | "Searching…", "No matching symbols." or "Couldn't reach Yahoo Finance. Try again." |
 
-- **Ticker-symbol tabs strip across the top + plus button** **[verified]** — reserve space
-  in the layout but render nothing; a later work package owns it.
-- **Custom-range drag on the chart** showing start/end price + % change **[verified]**.
-- **Earnings-date banner above the chart.** Apple's guide: the date is listed
-  "shortly before" the report is expected. Implemented with a 14-day
-  look-ahead (`EARNINGS_LOOKAHEAD_DAYS` in `src/data/quote.rs`); past or
-  further-out dates stay hidden.
-- **Real news content** — v1 uses placeholder cards only; article bodies, share, and save
-  are future work.
-- **Share menus** (symbol share button top-right **[guide]**, story share button **[guide]**)
-  and Save-to-News (Command-S → Ctrl+S **[guide]**).
-- Tab/window commands (New tab, Close others, Show all tabs), Command-click-to-open-new-tab,
-  and text-size/zoom shortcuts **[guide]** are lower priority.
+Storage (all local JSON, `%APPDATA%\stocks\` unless `STOCKS_CONFIG_DIR` overrides):
+
+- `watchlists.json` — lists, symbols, manual order, current list, favorite flags.
+- `view-state.json` — tabs, active tab, sort key and direction, range, currency display, window size and position. Written on exit by the **primary window only** (a lock file excludes secondary windows); writes are atomic (temp file + rename). Size restores only within 450–3840 × 400–2160 and position only when it lands on a monitor.
+- `saved-stories.json` — up to 100 saved stories, newest first.
+
+---
+
+## 7. Platform Deviations and Deferred Work
+
+Deliberate Windows differences:
+
+- Native Windows title bar and window chrome instead of macOS traffic lights.
+- News stories open in the default browser; there is no in-app reader or back stack.
+- Local JSON storage instead of iCloud sync.
+- Yahoo Finance and CNBC feeds instead of Apple News / News+; there is no paywalled content.
+- `Add to Calendar` writes an `.ics` file and hands it to the OS instead of using EventKit.
+- Sharing is Copy Link / Open in Browser; there is no system share sheet.
+
+Not shipped (deferred):
+
+- Sidebar show/hide (Ctrl+Shift+S) — the sidebar is always visible.
+- Next/previous watchlist, add-to-watchlists, manage/new-watchlist shortcuts.
+- Back from story / next-previous story shortcuts (stories leave the app).
+- Ctrl+N for a new window (available from the Window menu instead).
+- Text-size and zoom shortcuts.
+- Tab reordering and a tab overflow menu (the strip scrolls instead).
+- A visible marker for favorite watchlists.
+- A light theme.
 
 ---
 
 ## 8. Appendix — References
 
-**Reference screenshots (downloaded, for visual cross-check):**
-- `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs\main-window.png`
-- `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs\range-selector.png`
-- `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs\hover-point.png`
-- `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs\custom-range.png`
-
 **Apple Support guide pages used (macOS 27 Golden Gate):**
+
 - Change the ticker symbol display — https://support.apple.com/guide/stocks/change-the-ticker-symbol-display-st7e0b19a267/mac
 - Create and manage watchlists — https://support.apple.com/guide/stocks/create-and-manage-watchlists-std47222cd79/mac
 - Add, share, sort, and remove ticker symbols — https://support.apple.com/guide/stocks/add-share-sort-and-remove-ticker-symbols-st9b6d0fb213/mac
 - Read and share business news — https://support.apple.com/guide/stocks/read-and-share-business-news-st220531654a/mac
 - Keyboard shortcuts and gestures — https://support.apple.com/guide/stocks/keyboard-shortcuts-and-gestures-stcdfbb99e90/mac
+
+Reference screenshots used during the build (main window, range selector, hover
+point, custom range) were analyzed at `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs`.
