@@ -358,6 +358,10 @@ export component Sidebar inherits Rectangle {
     // manual order; we ignore the gesture rather than silently switching
     // back to Manual (that would surprise the user mid-click).
     in property <bool> drag-enabled: true;
+    // A menu or dialog is open above the app. The sidebar owns the global
+    // keyboard shortcuts, so while a modal is up it must not act on keys or
+    // take part in tab traversal; main.slint restores focus when it closes.
+    in property <bool> overlay-open: false;
     private property <int> drag-index: -1;
     private property <int> drag-target: -1;
     // WatchRow height (90px above) is the row pitch used to translate the
@@ -421,7 +425,12 @@ export component Sidebar inherits Rectangle {
         // delivery. capture-key-pressed runs BEFORE the focused input, so
         // the shortcuts below work in and out of search mode.
         forward-focus: input;
+        // While a menu/dialog is open it owns the keyboard: keep the
+        // background out of tab traversal and swallow any key that still
+        // reaches this scope (defense in depth for Ctrl+F/R/Tab etc.).
+        focus-on-tab-navigation: !root.overlay-open;
         capture-key-pressed(ev) => {
+            if root.overlay-open { return accept; }
             if ev.modifiers.control && ev.text == Key.Tab {
                 root.cycle-tab(ev.modifiers.shift);
                 return accept;
@@ -616,6 +625,10 @@ export component Sidebar inherits Rectangle {
                             // Always enabled: this input is the sidebar's
                             // focus anchor (see key-scope forward-focus) so
                             // arrow-key navigation works outside search mode.
+                            // A disabled input is skipped by tab traversal and
+                            // ignores typing, so an open menu/dialog can never
+                            // edit the query behind it.
+                            enabled: !root.overlay-open;
                             accessible-label: "Search Stocks";
                             width: max(parent.width, self.preferred-width);
                             height: 100%;

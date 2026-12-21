@@ -295,6 +295,15 @@ export component RowContextMenu inherits Rectangle {
     callback dismissed();
 
     visible: root.open;
+    // The menu owns the keyboard while it is up (focus returns to the
+    // sidebar from main.slint when it closes); Escape dismisses it.
+    init => { keys.focus(); }
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
+            return reject;
+        }
+    }
 
     // Full-window backdrop: root fills its parent (the window content), so
     // 100% here is the whole window and -root.x/-root.y undoes the anchor
@@ -371,6 +380,15 @@ export component WindowMenu inherits Rectangle {
     callback dismissed();
 
     visible: root.open;
+    // Same keyboard contract as RowContextMenu: own focus while open,
+    // Escape dismisses, focus returns to the sidebar afterwards.
+    init => { keys.focus(); }
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
+            return reject;
+        }
+    }
 
     // Full-window backdrop: root fills the window content, so 100% is the
     // whole window and -root.x/-root.y undoes the anchor offset.
@@ -449,6 +467,13 @@ export component ShareMenu inherits Rectangle {
     callback copy-link();
     callback open-browser();
     callback dismissed();
+    init => { keys.focus(); }
+    keys := FocusScope {
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
+            return reject;
+        }
+    }
     TouchArea { clicked => { root.dismissed(); } }
     Surface {
         width: 174px;
@@ -500,6 +525,9 @@ export component ManageDialog inherits Rectangle {
     in property <[string]> list-names; // user lists only (no My Symbols)
     in property <int> selected-index;
     in property <string> rename-target; // non-empty -> inline rename field on selected row
+    // A layered dialog (New Watchlist) is open above this one; when it
+    // closes, this dialog takes keyboard focus back.
+    in property <bool> covered: false;
     callback selected(int);
     callback add-clicked();
     callback remove-clicked();
@@ -517,6 +545,7 @@ export component ManageDialog inherits Rectangle {
     background: DialogColors.backdrop;
     init => { keys.focus(); }
     changed rename-target => { root.editing = root.rename-target != ""; }
+    changed covered => { if (!root.covered) { keys.focus(); } }
 
     function end-edit() {
         root.editing = false;
@@ -744,12 +773,16 @@ component MembershipRow inherits Rectangle {
 export component AddSymbolDialog inherits Rectangle {
     in property <string> symbol;
     in property <[ListCheck]> checks;
+    // A layered dialog (New Watchlist) is open above this one; when it
+    // closes, this dialog takes keyboard focus back.
+    in property <bool> covered: false;
     callback membership-toggled(int, bool);
     callback new-list-clicked();
     callback close();
 
     background: DialogColors.backdrop;
     init => { keys.focus(); }
+    changed covered => { if (!root.covered) { keys.focus(); } }
     keys := FocusScope {
         capture-key-pressed(ev) => {
             if (ev.text == Key.Escape) {

@@ -153,7 +153,13 @@ export component Tabs inherits Rectangle {
             content-width: max(self.width, 112px * root.tabs.length);
             content-height: self.height;
             for tab[i] in root.tabs : TabItem {
-                width: min(200px, tab-scroll.content-width / max(1, root.tabs.length));
+                // Evenly distribute segments across the track, as Apple's
+                // segmented tab bar does (main-window.png: three tabs split
+                // the whole track); the 200px cap stays only for a lone tab
+                // so a single tab does not span the strip.
+                width: root.tabs.length <= 1
+                    ? min(200px, tab-scroll.content-width)
+                    : tab-scroll.content-width / root.tabs.length;
                 x: self.width * i;
                 tab-data: tab;
                 is-active: i == root.active-tab;

@@ -125,6 +125,16 @@ export component MainWindow inherits Window {
     in-out property <[TabData]> tabs;
     in-out property <int> active-tab;
 
+    // Any menu or dialog is up. The overlays own the keyboard while open;
+    // the sidebar's global shortcuts (Ctrl+F/R/Tab, arrows, Delete) are
+    // blocked, and focus returns to the sidebar when the last one closes.
+    // Layered dialogs (Manage/Add Symbol + New Watchlist) hand focus back
+    // through their `covered` contract instead.
+    private property <bool> overlay-open:
+        root.watchlist-menu-open || root.manage-open || root.add-symbol-open
+        || root.row-menu-open || root.window-menu-open || root.new-list-open
+        || !root.share-symbol.is-empty || !root.pending-removal.is-empty;
+
     // --- UI -> Rust ---
     callback row-selected(int, bool);
     callback row-reordered(string, int);    // drag a watchlist row (symbol, target display index)
@@ -179,6 +189,7 @@ export component MainWindow inherits Window {
 
     HorizontalLayout {
         sidebar := Sidebar {
+            overlay-open: root.overlay-open;
             show-currency: root.show-currency;
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
@@ -318,6 +329,15 @@ export component MainWindow inherits Window {
         ResizeHandle { dir: 3; x: root.width - 12px; y: root.height - 12px; width: 12px; height: 12px; resize(d, p) => { root.resize-window(d, p); } }
     }
 
+    // Deferred on purpose: when one overlay closes and another opens in the
+    // same callback (menu -> dialog), the queued handler sees the final
+    // overlay-open value and does not steal the new overlay's focus.
+    changed overlay-open => {
+        if (!root.overlay-open) {
+            sidebar.restore-key-focus();
+        }
+    }
+
     // --- FW2-E overlays ---
 
     if root.watchlist-menu-open : WatchlistMenu {
@@ -357,6 +377,7 @@ export component MainWindow inherits Window {
         list-names: root.manageable-list-names;
         selected-index: root.managed-selected-index;
         rename-target: root.managed-rename-target;
+        covered: root.new-list-open;
         selected(i) => { root.managed-selected-index = i; root.managed-rename-target = ""; }
         add-clicked => { root.new-list-open = true; }
         remove-clicked => { root.list-deleted(root.managed-selected-index); }
@@ -369,6 +390,7 @@ export component MainWindow inherits Window {
     if root.add-symbol-open : AddSymbolDialog {
         symbol: root.add-symbol-target;
         checks: root.add-symbol-checks;
+        covered: root.new-list-open;
         membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
         new-list-clicked => { root.new-list-open = true; }
         close => { root.add-symbol-open = false; }
