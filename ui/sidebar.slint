@@ -726,6 +726,7 @@ export component Sidebar inherits Rectangle {
                 clip: true;
                 list := ListView {
                     visible: !root.search-open;
+                    vertical-scrollbar-policy: always-off;
                     for row[i] in root.rows : WatchRow {
                         row-data: row;
                         show-currency: root.show-currency;
@@ -750,6 +751,45 @@ export component Sidebar inherits Rectangle {
                         drag-moved(delta) => { root.update-drag(delta); }
                         drag-finished => { root.finish-drag(); }
                         drag-cancelled => { root.cancel-drag(); }
+                    }
+                }
+
+                // Thin Mac-style overlay scrollbar. The Cupertino built-in
+                // one widens on hover; this one stays 4px (6px while in use).
+                if list.content-height > list.height : Rectangle {
+                    x: parent.width - 12px;
+                    width: 12px;
+                    height: parent.height;
+                    background: transparent;
+
+                    track := TouchArea {
+                        mouse-cursor: default;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                || (ev.kind == PointerEventKind.move && self.pressed)) {
+                                let ratio = (self.mouse-y - thumb.height / 2)
+                                    / max(1px, track.height - thumb.height);
+                                list.content-y = -clamp(ratio, 0, 1)
+                                    * (list.content-height - list.height);
+                            }
+                        }
+                        scroll-event(ev) => {
+                            list.content-y = clamp(list.content-y + ev.delta-y,
+                                -(list.content-height - list.height), 0px);
+                            return accept;
+                        }
+                    }
+
+                    thumb := Rectangle {
+                        x: parent.width - self.width - 3px;
+                        width: track.has-hover || track.pressed ? 6px : 4px;
+                        height: max(28px, list.height / max(1px, list.content-height) * parent.height);
+                        y: clamp(-list.content-y / max(1px, list.content-height - list.height), 0, 1)
+                            * (parent.height - self.height);
+                        border-radius: self.width / 2;
+                        background: Theme.text-secondary.with-alpha(
+                            track.has-hover || track.pressed ? 0.85 : 0.55);
+                        animate width { duration: 120ms; }
                     }
                 }
                 if !root.search-open && root.rows.length == 0 : VerticalLayout {
