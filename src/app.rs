@@ -1098,6 +1098,79 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
+        let weak = app.as_weak();
+        let drag: Shared<Option<((i32, i32), (i32, i32))>> = Arc::new(Mutex::new(None));
+        app.on_drag_window(move |phase| {
+            let cursor = cursor_position();
+            let mut state = drag.lock().unwrap();
+            match phase {
+                0 => {
+                    let app = weak.unwrap();
+                    let position = app.window().position();
+                    *state = Some(((cursor.0, cursor.1), (position.x, position.y)));
+                }
+                1 => {
+                    if let Some(((cx, cy), (wx, wy))) = *state {
+                        let position = slint::PhysicalPosition::new(
+                            wx + cursor.0 - cx,
+                            wy + cursor.1 - cy,
+                        );
+                        weak.unwrap().window().set_position(position);
+                    }
+                }
+                _ => *state = None,
+            }
+        });
+    }
+
+    {
+        let weak = app.as_weak();
+        let resize: Shared<Option<((i32, i32), (u32, u32))>> = Arc::new(Mutex::new(None));
+        app.on_resize_window(move |dir, phase| {
+            let cursor = cursor_position();
+            let mut state = resize.lock().unwrap();
+            match phase {
+                0 => {
+                    let app = weak.unwrap();
+                    let size = app.window().size();
+                    *state = Some(((cursor.0, cursor.1), (size.width, size.height)));
+                }
+                1 => {
+                    if let Some(((cx, cy), (w, h))) = *state {
+                        let app = weak.unwrap();
+                        let scale = app.window().scale_factor().max(0.1);
+                        let dx = if dir & 1 != 0 { cursor.0 - cx } else { 0 };
+                        let dy = if dir & 2 != 0 { cursor.1 - cy } else { 0 };
+                        // size() is in the same units set_size() takes
+                        // (physical pixels on this backend).
+                        app.window().set_size(slint::PhysicalSize::new(
+                            (w as i32 + dx).max((450.0 * scale) as i32) as u32,
+                            (h as i32 + dy).max((400.0 * scale) as i32) as u32,
+                        ));
+                    }
+                }
+                _ => *state = None,
+            }
+        });
+    }
+
+    {
+        let weak = app.as_weak();
+        app.on_minimize_window_requested(move || {
+            weak.unwrap().window().set_minimized(true);
+        });
+    }
+
+    {
+        let weak = app.as_weak();
+        app.on_maximize_window_requested(move || {
+            let app = weak.unwrap();
+            let window = app.window();
+            window.set_maximized(!window.is_maximized());
+        });
+    }
+
+    {
         let store = store.clone();
         let weak = app.as_weak();
         app.on_manage_requested(move || {
@@ -1127,7 +1200,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     {
         let weak = app.as_weak();
         app.on_close_window_requested(move || {
-            let _ = weak.unwrap().hide();
+            // Ends the event loop; view state is saved after run() returns.
+            let _ = slint::quit_event_loop();
         });
     }
 
@@ -2009,8 +2083,31 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
-fn open_web_url(url: &str) {
-    if url.starts_with("https://") || url.starts_with("http://") {
+fn cursor_position() -> (i32, i32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(point: *mut Point) -> i32;
+        }
+        let mut point = Point { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut point);
+        }
+        (point.x, point.y)
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
+}
+
+fn open_web_url(url: &str) {    if url.starts_with("https://") || url.starts_with("http://") {
         let _ = Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", url])
             .spawn();

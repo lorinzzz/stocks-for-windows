@@ -4,6 +4,35 @@ import { ControlMark } from "control-mark.slint";
 import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
 
+// Mac traffic light. Hovering the group reveals the glyph, as on macOS.
+component TrafficLight inherits TouchArea {
+    in property <color> light;
+    in property <string> glyph;
+    in property <bool> reveal: root.has-hover;
+    width: 14px;
+    height: 14px;
+    accessible-role: button;
+    Rectangle {
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.reveal ? root.light.brighter(0.08) : root.light;
+        border-width: 1px;
+        border-color: black.with-alpha(0.18);
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.reveal ? root.glyph : "";
+            font-family: Theme.font-text;
+            font-size: 9px;
+            font-weight: 800;
+            color: root.light.darker(0.62);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // Where the insertion indicator is drawn while a watchlist row is dragged.
 enum DropSide { none, above, below }
 
@@ -297,6 +326,10 @@ export component Sidebar inherits Rectangle {
     callback business-news-clicked();
     callback cycle-tab(bool);
     callback refresh-requested();
+    callback window-close-requested();
+    callback window-minimize-requested();
+    callback window-maximize-requested();
+    callback window-drag(int); // 0 press, 1 move, 2 release
     // Drag-to-reorder finished: (dragged symbol, target DISPLAY index).
     // Rust resolves the target index to a symbol again before touching the
     // store, because a quote refresh can reorder rows mid-gesture.
@@ -422,6 +455,49 @@ export component Sidebar inherits Rectangle {
             // capsule lives here on the Mac, not beside the watchlist title.
             Rectangle {
                 height: 38px;
+                // Dragging this strip moves the window; double-click maximizes.
+                TouchArea {
+                    mouse-cursor: default;
+                    private property <bool> dragging: false;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            self.dragging = true;
+                            root.window-drag(0);
+                        } else if (ev.kind == PointerEventKind.move && self.dragging) {
+                            root.window-drag(1);
+                        } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                            if (self.dragging) { self.dragging = false; root.window-drag(2); }
+                        }
+                    }
+                    double-clicked => { root.window-maximize-requested(); }
+                }
+                lights := HorizontalLayout {
+                    x: 16px;
+                    y: 12px;
+                    height: 14px;
+                    width: 58px;
+                    spacing: 8px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    TrafficLight {
+                        light: #FF5F57;
+                        glyph: "×";
+                        accessible-label: "Close window";
+                        clicked => { root.window-close-requested(); }
+                    }
+                    TrafficLight {
+                        light: #FEBC2E;
+                        glyph: "−";
+                        accessible-label: "Minimize window";
+                        clicked => { root.window-minimize-requested(); }
+                    }
+                    TrafficLight {
+                        light: #28C840;
+                        glyph: "+";
+                        accessible-label: "Maximize window";
+                        clicked => { root.window-maximize-requested(); }
+                    }
+                }
                 Rectangle {
                     x: parent.width - self.width - 14px;
                     y: 7px;
