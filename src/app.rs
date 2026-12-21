@@ -2343,12 +2343,19 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 if let Some(quote) = quotes.into_iter().next() {
                                     snapshots_w.lock().unwrap().insert(symbol.clone(), quote.clone());
                                     let weak = weak.clone();
+                                    let ui_symbol = symbol.clone();
                                     let _ = invoke_from_event_loop(move || {
                                         let app = weak.unwrap();
-                                        if app.get_selected_symbol() == symbol.as_str() {
+                                        if app.get_selected_symbol() == ui_symbol.as_str() {
                                             update_detail_header(&app, &quote);
                                         }
                                     });
+                                    // The chart prepared before this quote had no
+                                    // previous close for its 1D baseline; redraw
+                                    // once now that the snapshot is cached.
+                                    if range == ChartRange::D1 {
+                                        tx_w.send(Request::Series(symbol.clone(), range)).ok();
+                                    }
                                 }
                             }
                         }
