@@ -4,31 +4,39 @@ import { ControlMark } from "control-mark.slint";
 import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
 
-// Mac traffic light. Hovering the group reveals the glyph, as on macOS.
+// Mac traffic light. Hovering any light reveals all three glyphs, as on macOS.
 component TrafficLight inherits TouchArea {
     in property <color> light;
-    in property <string> glyph;
-    in property <bool> reveal: root.has-hover;
+    in property <int> kind; // 0 close, 1 minimize, 2 zoom
+    in property <bool> reveal;
     width: 18px;
     height: 18px;
     accessible-role: button;
-    Rectangle {
-        width: 15px;
-        height: 15px;
-        border-radius: 7.5px;
-        background: root.reveal ? root.light.brighter(0.08) : root.light;
+    // Even 16px diameter with an integer radius keeps the edge crisp at any
+    // DPI; the disc is centered in the 18px hit target.
+    disc := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: @linear-gradient(180deg,
+            root.light.brighter(0.10) 0%, root.light 55%, root.light.darker(0.06) 100%);
         border-width: 1px;
-        border-color: black.with-alpha(0.18);
-        Text {
-            width: 100%;
-            height: 100%;
-            text: root.reveal ? root.glyph : "";
-            font-family: Theme.font-text;
-            font-size: 12px;
-            font-weight: 700;
-            color: root.light.darker(0.62);
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        border-color: black.with-alpha(0.16);
+        Path {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            commands: root.kind == 0 ? "M 2 2 L 8 8 M 8 2 L 2 8"
+                : root.kind == 1 ? "M 2 5 L 8 5"
+                : "M 2 5 L 8 5 M 5 2 L 5 8";
+            stroke: root.light.darker(0.60).with-alpha(root.reveal ? 0.95 : 0);
+            stroke-width: 1.8px;
+            stroke-line-cap: round;
         }
     }
 }
@@ -479,21 +487,24 @@ export component Sidebar inherits Rectangle {
                     spacing: 9px;
                     alignment: center;
                     cross-axis-alignment: center;
-                    TrafficLight {
+                    close-light := TrafficLight {
                         light: #FF5F57;
-                        glyph: "×";
+                        kind: 0;
+                        reveal: close-light.has-hover || min-light.has-hover || max-light.has-hover;
                         accessible-label: "Close window";
                         clicked => { root.window-close-requested(); }
                     }
-                    TrafficLight {
+                    min-light := TrafficLight {
                         light: #FEBC2E;
-                        glyph: "−";
+                        kind: 1;
+                        reveal: close-light.has-hover || min-light.has-hover || max-light.has-hover;
                         accessible-label: "Minimize window";
                         clicked => { root.window-minimize-requested(); }
                     }
-                    TrafficLight {
+                    max-light := TrafficLight {
                         light: #28C840;
-                        glyph: "+";
+                        kind: 2;
+                        reveal: close-light.has-hover || min-light.has-hover || max-light.has-hover;
                         accessible-label: "Maximize window";
                         clicked => { root.window-maximize-requested(); }
                     }
