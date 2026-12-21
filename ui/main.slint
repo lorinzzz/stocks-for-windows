@@ -45,6 +45,10 @@ export component MainWindow inherits Window {
     no-frame: true;
     preferred-width: 1000px;
     preferred-height: 680px;
+    in property <length> window-width-limit;
+    in property <length> window-height-limit;
+    max-width: root.window-width-limit;
+    max-height: root.window-height-limit;
     background: Theme.window-bg;
 
     // --- app state (Rust writes; UI reads) ---
@@ -69,6 +73,7 @@ export component MainWindow inherits Window {
     private property <string> share-symbol;
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
+    in-out property <bool> search-has-query;
     in-out property <[RowData]> rows;
     in-out property <[RowData]> search-results;
     in-out property <string> search-status;
@@ -114,7 +119,7 @@ export component MainWindow inherits Window {
     in-out property <int> active-tab;
 
     // --- UI -> Rust ---
-    callback row-selected(int);
+    callback row-selected(int, bool);
     callback row-reordered(string, int);    // drag a watchlist row (symbol, target display index)
     callback remove-requested(int);
     callback range-selected(int);
@@ -165,7 +170,8 @@ export component MainWindow inherits Window {
     init => { Palette.color-scheme = dark; }
 
     HorizontalLayout {
-        Sidebar {            show-currency: root.show-currency;
+        sidebar := Sidebar {
+            show-currency: root.show-currency;
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
             rows: root.rows;
@@ -174,6 +180,7 @@ export component MainWindow inherits Window {
             // display sort active the rows don't reflect the persisted order.
             drag-enabled: root.sort-key == 0;
             search-open: root.search-open;
+            search-has-query: root.search-has-query;
             search-results: root.search-results;
             search-status: root.search-status;
             business-news-clicked => { root.news-page-requested(1); }
@@ -184,7 +191,7 @@ export component MainWindow inherits Window {
                     root.tab-selected(root.active-tab);
                 }
             }
-            row-selected(i) => { root.row-selected(i); }
+            row-selected(i, from-search) => { root.row-selected(i, from-search); }
             row-reordered(symbol, target) => { root.row-reordered(symbol, target); }
             remove-requested(i) => { root.remove-requested(i); }
             search-clicked => { root.search-open = true; }
@@ -299,16 +306,31 @@ export component MainWindow inherits Window {
         sort-key: root.sort-key;
         sort-ascending: root.sort-ascending;
         show-currency: root.show-currency;
-        toggle-currency => { root.show-currency = !root.show-currency; }
-        select-list(i) => { root.watchlist-menu-open = false; root.select-list(i); }
-        sort-key-selected(i) => { root.sort-key = i; root.sort-key-selected(i); }
+        toggle-currency => {
+            root.watchlist-menu-open = false;
+            root.show-currency = !root.show-currency;
+            sidebar.restore-key-focus();
+        }
+        select-list(i) => {
+            root.watchlist-menu-open = false;
+            root.select-list(i);
+            sidebar.restore-key-focus();
+        }
+        sort-key-selected(i) => {
+            root.watchlist-menu-open = false;
+            root.sort-key = i;
+            root.sort-key-selected(i);
+            sidebar.restore-key-focus();
+        }
         sort-direction-selected(asc) => {
+            root.watchlist-menu-open = false;
             root.sort-ascending = asc;
             root.sort-direction-selected(asc);
+            sidebar.restore-key-focus();
         }
         manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }
         new-list-clicked => { root.watchlist-menu-open = false; root.new-list-open = true; }
-        close => { root.watchlist-menu-open = false; }
+        close => { root.watchlist-menu-open = false; sidebar.restore-key-focus(); }
     }
 
     if root.manage-open : ManageDialog {

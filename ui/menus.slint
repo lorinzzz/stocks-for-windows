@@ -211,9 +211,7 @@ export component WatchlistMenu inherits Rectangle {
                 MenuRow { label: "Manage Watchlists"; clicked => { root.pending = MenuAction.manage; } }
                 MenuRow { label: "New Watchlist"; clicked => { root.pending = MenuAction.create; } }
 
-                // Display sorting. Unlike the actions above, these keep the
-                // popup open so the field and the direction can be set in one
-                // visit; the backdrop dismisses it.
+                // Display sorting applies and dismisses the popup immediately.
                 MenuSeparator { }
                 Rectangle {
                     height: 20px;

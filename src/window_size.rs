@@ -1,0 +1,57 @@
+use crate::view_state::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING},
+    },
+};
+
+pub(crate) fn install(window: &slint::Window) {
+    // The first event runs on the owning thread with the native window ready.
+    let mut pending = true;
+    window.on_winit_window_event(move |window, _| {
+        if pending {
+            let hwnd = window.with_winit_window(|window| {
+                let handle = window.window_handle().ok()?;
+                let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                    return None;
+                };
+                Some(handle.hwnd.get() as HWND)
+            });
+            if let Some(Some(hwnd)) = hwnd {
+                pending = false;
+                if unsafe { SetWindowSubclass(hwnd, Some(limit_resize), 1, 0) } == 0 {
+                    eprintln!("Couldn't install the Stocks window size limit.");
+                }
+            }
+        }
+        EventResult::Propagate
+    });
+}
+
+unsafe extern "system" fn limit_resize(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_WINDOWPOSCHANGING && lparam != 0 {
+        // Windows permits adjusting the proposed size before it reaches the
+        // renderer. External SetWindowPos calls can bypass track-size limits.
+        let proposed = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+        if proposed.flags & SWP_NOSIZE == 0 {
+            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            proposed.cx = proposed.cx.min((MAX_WINDOW_WIDTH * scale).round() as i32);
+            proposed.cy = proposed.cy.min((MAX_WINDOW_HEIGHT * scale).round() as i32);
+        }
+    } else if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(limit_resize), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}

@@ -100,8 +100,11 @@ component WatchRow inherits Rectangle {
     private property <length> spark-width: min(56px, max(24px, root.width - 213px));
     private property <length> spark-x: root.right-edge - 82px - 7px - root.spark-width;
     private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
+    private property <color> hover-fill: row-touch.has-hover ? Theme.elevated-card : transparent;
+    animate hover-fill { duration: 120ms; }
 
-    // Selection/hover pill: symmetric 8px margins, leaving room inside the
+    // Selection switches immediately between symbols; only hover fades.
+    // Symmetric 12px margins leave room inside the
     // right edge for the small circular remove control (Apple keeps it in
     // the row, not floating outside the bubble). While dragging, the pill
     // turns into a lifted card: elevated fill, accent outline and a drop
@@ -113,13 +116,12 @@ component WatchRow inherits Rectangle {
         border-radius: 10px;
         background: root.dragging ? Theme.elevated-card
             : root.is-selected ? Theme.selection-fill
-            : row-touch.has-hover ? Theme.elevated-card : transparent;
+            : root.hover-fill;
         border-width: root.dragging ? 1px : 0px;
         border-color: Theme.accent;
         drop-shadow-blur: root.dragging ? 14px : 0px;
         drop-shadow-color: root.dragging ? #000000B0 : transparent;
         drop-shadow-offset-y: root.dragging ? 5px : 0px;
-        animate background { duration: 120ms; }
     }
 
     // Inset hairline between rows, like Apple's watchlist rows.
@@ -319,9 +321,11 @@ export component Sidebar inherits Rectangle {
     in property <int> selected-index;
     in property <string> market-status;
     in property <bool> search-open;
+    in property <bool> search-has-query;
     in property <[RowData]> search-results;
     in property <string> search-status;
-    callback row-selected(int);
+    private property <bool> showing-search-results: root.search-open && root.search-has-query;
+    callback row-selected(int, bool); // index, from search results
     callback remove-requested(int);
     callback search-clicked();
     callback search-exited();
@@ -394,6 +398,9 @@ export component Sidebar inherits Rectangle {
     changed rows => { root.cancel-drag(); }
 
     init => { key-scope.focus(); }
+    public function restore-key-focus() {
+        key-scope.focus();
+    }
     changed search-open => {
         if root.search-open {
             input.focus();
@@ -404,7 +411,7 @@ export component Sidebar inherits Rectangle {
     }
 
     function navigate(index: int) {
-        root.row-selected(index);
+        root.row-selected(index, false);
         list.ensure-row-visible(index, ScrollBehavior.smooth);
     }
 
@@ -736,7 +743,7 @@ export component Sidebar inherits Rectangle {
                 vertical-stretch: 1;
                 clip: true;
                 list := ListView {
-                    visible: !root.search-open;
+                    visible: !root.showing-search-results;
                     vertical-scrollbar-policy: always-off;
                     for row[i] in root.rows : WatchRow {
                         row-data: row;
@@ -750,7 +757,7 @@ export component Sidebar inherits Rectangle {
                             : DropSide.none;
                         select => {
                             key-scope.focus();
-                            root.row-selected(i);
+                            root.row-selected(i, false);
                         }
                         remove => { root.remove-requested(i); }
                         change-mode => { root.change-mode-clicked(); }
@@ -767,7 +774,7 @@ export component Sidebar inherits Rectangle {
 
                 // Thin Mac-style overlay scrollbar. The Cupertino built-in
                 // one widens on hover; this one stays 4px (6px while in use).
-                if list.content-height > list.height : Rectangle {
+                if !root.showing-search-results && list.content-height > list.height : Rectangle {
                     x: parent.width - 12px;
                     width: 12px;
                     height: parent.height;
@@ -803,7 +810,7 @@ export component Sidebar inherits Rectangle {
                         animate width { duration: 120ms; }
                     }
                 }
-                if !root.search-open && root.rows.length == 0 : VerticalLayout {
+                if !root.showing-search-results && root.rows.length == 0 : VerticalLayout {
                     width: parent.width - 36px;
                     alignment: center;
                     cross-axis-alignment: center;
@@ -830,7 +837,7 @@ export component Sidebar inherits Rectangle {
                         }
                     }
                 }
-                if root.search-open : ListView {
+                if root.showing-search-results : ListView {
                     for result[i] in root.search-results : TouchArea {
                         height: 66px;
                         SearchResultRow {
@@ -843,11 +850,11 @@ export component Sidebar inherits Rectangle {
                                 root.search-add-requested(sym);
                                 input.focus();
                             }
-                            selected => { root.row-selected(i); }
+                            selected => { root.row-selected(i, true); }
                         }
                     }
                 }
-                if root.search-open && root.search-results.length == 0 && !root.search-status.is-empty : Text {
+                if root.showing-search-results && root.search-results.length == 0 && !root.search-status.is-empty : Text {
                     y: 16px;
                     width: parent.width - 32px;
                     text: root.search-status;

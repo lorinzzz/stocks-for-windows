@@ -689,7 +689,11 @@ fn rebuild_rows(
 // ---------------------------------------------------------------------------
 
 pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
+    use crate::view_state::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
+
     let app = MainWindow::new()?;
+    app.set_window_width_limit(MAX_WINDOW_WIDTH);
+    app.set_window_height_limit(MAX_WINDOW_HEIGHT);
     let session_path = WatchlistStore::path().with_file_name("view-state.json");
     let session_owner = launch.symbol.is_none()
         .then(|| crate::view_state::claim(&session_path)).flatten();
@@ -880,15 +884,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
-        app.on_row_selected(move |i| {
+        app.on_row_selected(move |i, from_search| {
             let app = weak.unwrap();
-            let rows = if app.get_search_open() { app.get_search_results() } else { app.get_rows() };
+            let rows = if from_search { app.get_search_results() } else { app.get_rows() };
             let Ok(index) = usize::try_from(i) else { return };
             let Some(row) = rows.row_data(index) else { return };
             let symbol = row.symbol.as_str();
             update_active_tab(&app, &tabs, symbol);
             show_symbol(&app, &snapshots, &quote_stats, &tx, symbol);
-            if app.get_search_open() && app.get_detail_price().is_empty() {
+            if from_search && app.get_detail_price().is_empty() {
                 app.set_detail_name(row.name);
                 app.set_detail_price(row.price);
                 app.set_detail_currency(row.currency);
@@ -1140,12 +1144,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         let scale = app.window().scale_factor().max(0.1);
                         let dx = if dir & 1 != 0 { cursor.0 - cx } else { 0 };
                         let dy = if dir & 2 != 0 { cursor.1 - cy } else { 0 };
-                        // size() is in the same units set_size() takes
-                        // (physical pixels on this backend).
-                        app.window().set_size(slint::PhysicalSize::new(
-                            (w as i32 + dx).max((450.0 * scale) as i32) as u32,
-                            (h as i32 + dy).max((400.0 * scale) as i32) as u32,
-                        ));
+                        // Keep the drawable within the same bounds as native resize.
+                        let width = ((w as i32 + dx) as f32 / scale).clamp(450.0, MAX_WINDOW_WIDTH);
+                        let height = ((h as i32 + dy) as f32 / scale).clamp(400.0, MAX_WINDOW_HEIGHT);
+                        app.window().set_size(slint::LogicalSize::new(width, height));
                     }
                 }
                 _ => *state = None,
@@ -1263,6 +1265,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             let seq = search_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let query = q.trim().to_lowercase();
+            app.set_search_has_query(!query.is_empty());
             if query.is_empty() {
                 set_search_results(&app, Vec::new());
                 app.set_search_status("".into());
@@ -1464,13 +1467,19 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 sync_tabs(&app, &tabs, active);
                 return;
             }
-            let idx = (i.max(0) as usize).min(t.len() - 1);
+            let Ok(idx) = usize::try_from(i) else { return };
+            if idx >= t.len() {
+                return;
+            }
+            let previous_active = app.get_active_tab() as usize;
             t.remove(idx);
-            let active = (idx.min(t.len() - 1)) as i32;
-            let symbol = t.get(active as usize).cloned().unwrap_or_default();
+            let active = (previous_active - usize::from(idx < previous_active)).min(t.len() - 1);
+            let symbol = (idx == previous_active).then(|| t[active].clone());
             drop(t);
-            show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
-            sync_tabs(&app, &tabs, active);
+            if let Some(symbol) = symbol {
+                show_symbol(&app, &snapshots, &quote_stats, &tx, &symbol);
+            }
+            sync_tabs(&app, &tabs, active as i32);
         });
     }
 
@@ -2048,6 +2057,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         }
     }
 
+    #[cfg(windows)]
+    crate::window_size::install(app.window());
     app.run()?;
     // Flush any cache entry the worker inserted but could not write yet.
     if let Ok(mut cache) = search_cache.lock() {

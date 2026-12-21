@@ -4574,6 +4574,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",
@@ -4805,12 +4806,14 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

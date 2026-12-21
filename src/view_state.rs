@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
+pub(crate) const MAX_WINDOW_WIDTH: f32 = 3840.0;
+pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ViewState {
@@ -23,7 +26,7 @@ impl ViewState {
         state.tabs.truncate(64);
         state.active_tab = state.active_tab.min(state.tabs.len().saturating_sub(1));
         state.size = state.size.filter(|(w, h)| {
-            (450.0..=3840.0).contains(w) && (400.0..=2160.0).contains(h)
+            (450.0..=MAX_WINDOW_WIDTH).contains(w) && (400.0..=MAX_WINDOW_HEIGHT).contains(h)
         });
         state
     }

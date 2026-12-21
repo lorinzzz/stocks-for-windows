@@ -6,6 +6,8 @@ mod data;
 mod sort;
 mod store;
 mod view_state;
+#[cfg(windows)]
+mod window_size;
 
 fn main() {
     // Args are best-effort: invalid unicode or unknown flags fall back to the
