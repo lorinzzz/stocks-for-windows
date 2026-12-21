@@ -17,7 +17,7 @@ use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
 use crate::sort::{SortKey, SortState, sort_symbols};
-use crate::store::WatchlistStore;
+use crate::store::{Watchlist, WatchlistStore};
 use crate::{ListCheck, MainWindow, PointData, RowData, StatItem, TabData};
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -684,6 +684,36 @@ fn rebuild_rows(
     set_rows(app, prepared);
 }
 
+/// Checkbox state for the membership dialog: a list is checked when it actually
+/// contains `symbol`, independent of which list is currently selected (that is
+/// what `list_checks` is for). Matching is case-insensitive, mirroring the
+/// search-row "added" flag.
+fn membership_checks(lists: &[Watchlist], symbol: &str) -> Vec<ListCheck> {
+    lists
+        .iter()
+        .map(|l| ListCheck {
+            name: l.name.clone().into(),
+            checked: l.symbols.iter().any(|s| s.eq_ignore_ascii_case(symbol)),
+        })
+        .collect()
+}
+
+/// Refresh the dialog's check model from the store so toggles apply live.
+fn sync_membership_checks(app: &MainWindow, store: &Shared<WatchlistStore>, symbol: &str) {
+    let checks = {
+        let st = store.lock().unwrap();
+        membership_checks(st.lists(), symbol)
+    };
+    app.set_add_symbol_checks(ModelRc::new(VecModel::from(checks)));
+}
+
+/// Unchecking "My Symbols" removes the symbol from every list, so it needs the
+/// same global remove confirmation as the row action, no matter which list is
+/// currently selected.
+fn needs_global_remove_confirmation(list_idx: usize, turning_on: bool) -> bool {
+    !turning_on && list_idx == 0
+}
+
 // ---------------------------------------------------------------------------
 // App entry
 // ---------------------------------------------------------------------------
@@ -721,6 +751,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     app.set_show_currency(session.show_currency);
 
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
+    // Which list a pending "Remove Symbol" confirmation will remove from. The
+    // row action targets the current list; unchecking My Symbols in the
+    // membership dialog targets list 0 (the global union) instead.
+    let pending_removal_list: Shared<usize> = Arc::new(Mutex::new(0));
     let client = Arc::new(YahooClient::new());
     let snapshots: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(HashMap::new()));
     // Per-symbol quote stats (crumb endpoint) for the detail stats grid.
@@ -1273,19 +1307,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if sym.is_empty() {
                 return;
             }
-            app.set_add_symbol_target(sym.into());
-            let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from({
-                let st = store.lock().unwrap();
-                st.lists()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| ListCheck {
-                        name: l.name.clone().into(),
-                        checked: i == st.current_index(),
-                    })
-                    .collect::<Vec<_>>()
-            }));
-            app.set_add_symbol_checks(checks);
+            app.set_add_symbol_target(sym.as_str().into());
+            sync_membership_checks(&app, &store, &sym);
             app.set_add_symbol_open(true);
         });
     }
@@ -1370,30 +1393,23 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if sym.is_empty() {
                 return;
             }
-            app.set_add_symbol_target(sym.into());
-            // Full list space (index 0 = My Symbols), matching membership-toggled.
-            let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from({
-                let st = store.lock().unwrap();
-                st.lists()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| ListCheck {
-                        name: l.name.clone().into(),
-                        checked: i == st.current_index(),
-                    })
-                    .collect::<Vec<_>>()
-            }));
-            app.set_add_symbol_checks(checks);
+            app.set_add_symbol_target(sym.as_str().into());
+            // Check the lists that actually contain the symbol, not the active one.
+            sync_membership_checks(&app, &store, &sym);
             app.set_add_symbol_open(true);
         });
     }
 
     {
         let store = store.clone();
+        let pending_removal_list = pending_removal_list.clone();
         let weak = app.as_weak();
         app.on_remove_symbol_requested(move |symbol| {
             let app = weak.unwrap();
-            if store.lock().unwrap().current_index() == 0 {
+            let list = store.lock().unwrap().current_index();
+            // Both confirm and immediate paths must agree on the target list.
+            *pending_removal_list.lock().unwrap() = list;
+            if list == 0 {
                 app.set_pending_removal(symbol);
             } else {
                 app.invoke_remove_confirmed(symbol);
@@ -1402,6 +1418,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
     {
         let store = store.clone();
+        let pending_removal_list = pending_removal_list.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
         let tabs = tabs.clone();
@@ -1414,12 +1431,18 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let previous_index = app.get_selected_index().max(0) as usize;
             let symbols = {
                 let mut st = store.lock().unwrap();
-                let active_name = st.current().name.clone();
+                // Row removals target the current list; a confirmation raised
+                // from the membership dialog unchecking My Symbols targets 0
+                // (the global union) even when another list is selected.
+                let target_list = *pending_removal_list.lock().unwrap();
+                let target_name = st.lists().get(target_list).map(|list| list.name.clone());
                 let _ = st.transact(|latest| {
-                    if latest.list_index_by_name(&active_name).is_none() {
+                    let Some(list) = target_name
+                        .as_deref()
+                        .and_then(|name| latest.list_index_by_name(name))
+                    else {
                         return false;
-                    }
-                    let list = latest.current_index();
+                    };
                     latest.remove_symbol(list, &symbol)
                 });
                 st.current().symbols.clone()
@@ -1431,6 +1454,11 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     .map_or_else(String::new, |row| row.symbol.to_string());
                 update_active_tab(&app, &tabs, &next);
                 show_symbol(&app, &snapshots, &quote_stats, &tx, &next);
+            }
+            // Keep the membership dialog honest if it is still open behind the
+            // confirmation (a global removal unchecks every list).
+            if app.get_add_symbol_target() == symbol {
+                sync_membership_checks(&app, &store, &symbol);
             }
             tx.send(Request::Refresh(symbols)).ok();
         });
@@ -1820,6 +1848,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Membership dialog works in FULL list space (index 0 = My Symbols).
     {
         let store = store.clone();
+        let pending_removal_list = pending_removal_list.clone();
         let snapshots = snapshots.clone();
         let change_mode = change_mode.clone();
         let sort = sort.clone();
@@ -1827,11 +1856,21 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_membership_toggled(move |list_idx, symbol, on| {
             let app = weak.unwrap();
+            let idx = list_idx.max(0) as usize;
+            if needs_global_remove_confirmation(idx, on) {
+                // Unchecking My Symbols removes the symbol everywhere: reuse
+                // the existing global remove confirmation rather than deleting
+                // outright, even when a user list is currently selected.
+                *pending_removal_list.lock().unwrap() = 0;
+                app.set_pending_removal(symbol.clone());
+                // Nothing changed yet; re-deriving from the store puts the
+                // checkbox back so a cancellation leaves the state intact.
+                sync_membership_checks(&app, &store, &symbol);
+                return;
+            }
             let target_name = {
                 let st = store.lock().unwrap();
-                st.lists()
-                    .get(list_idx.max(0) as usize)
-                    .map(|list| list.name.clone())
+                st.lists().get(idx).map(|list| list.name.clone())
             };
             let symbols = {
                 let mut st = store.lock().unwrap();
@@ -1850,6 +1889,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 });
                 st.current().symbols.clone()
             };
+            // Toggles apply live: re-derive every checkbox from real membership.
+            sync_membership_checks(&app, &store, &symbol);
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             tx.send(Request::Refresh(symbols)).ok();
         });
@@ -2262,6 +2303,70 @@ fn store_ref_symbols(store: &Shared<WatchlistStore>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn scratch_store(tag: &str) -> (PathBuf, WatchlistStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "stocks-app-{}-{}-{}",
+            tag,
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let store = WatchlistStore::with_path(dir.join("watchlists.json"));
+        (dir, store)
+    }
+
+    #[test]
+    fn membership_checks_follow_actual_lists_not_selection() {
+        let (_dir, mut store) = scratch_store("membership");
+        assert!(store.new_list("Tech"));
+        assert!(store.add_symbol(1, "AMD"));
+        // The active list is Tech, but AAPL only lives in My Symbols.
+        assert!(store.set_current(1));
+
+        let amd = membership_checks(store.lists(), "AMD");
+        assert_eq!(amd.len(), 2);
+        assert!(amd[0].checked, "My Symbols is the union");
+        assert!(amd[1].checked, "Tech actually holds AMD");
+
+        let aapl = membership_checks(store.lists(), "AAPL");
+        assert!(aapl[0].checked, "seeded symbol stays in My Symbols");
+        assert!(!aapl[1].checked, "AAPL was never added to Tech");
+    }
+
+    #[test]
+    fn membership_checks_sync_after_toggles() {
+        let (_dir, mut store) = scratch_store("toggles");
+        assert!(store.new_list("Tech"));
+
+        // Toggling on in Tech also checks My Symbols (union rule).
+        assert!(store.add_symbol(1, "AMD"));
+        let checks = membership_checks(store.lists(), "amd");
+        assert!(checks.iter().all(|c| c.checked));
+
+        // Toggling off in Tech leaves the symbol in My Symbols.
+        assert!(store.remove_symbol(1, "AMD"));
+        let checks = membership_checks(store.lists(), "AMD");
+        assert!(checks[0].checked);
+        assert!(!checks[1].checked);
+
+        // Unchecking My Symbols removes everywhere, so nothing stays checked.
+        assert!(store.remove_symbol(0, "AMD"));
+        let checks = membership_checks(store.lists(), "AMD");
+        assert!(checks.iter().all(|c| !c.checked));
+    }
+
+    #[test]
+    fn only_my_symbols_uncheck_needs_global_confirmation() {
+        assert!(needs_global_remove_confirmation(0, false));
+        assert!(!needs_global_remove_confirmation(0, true));
+        assert!(!needs_global_remove_confirmation(1, false));
+        assert!(!needs_global_remove_confirmation(2, true));
+    }
 
     #[test]
     fn y_axis_has_headroom_above_and_below() {
