@@ -9,13 +9,13 @@ component TrafficLight inherits TouchArea {
     in property <color> light;
     in property <string> glyph;
     in property <bool> reveal: root.has-hover;
-    width: 14px;
-    height: 14px;
+    width: 18px;
+    height: 18px;
     accessible-role: button;
     Rectangle {
-        width: 12px;
-        height: 12px;
-        border-radius: 6px;
+        width: 15px;
+        height: 15px;
+        border-radius: 7.5px;
         background: root.reveal ? root.light.brighter(0.08) : root.light;
         border-width: 1px;
         border-color: black.with-alpha(0.18);
@@ -24,7 +24,7 @@ component TrafficLight inherits TouchArea {
             height: 100%;
             text: root.reveal ? root.glyph : "";
             font-family: Theme.font-text;
-            font-size: 9px;
+            font-size: 10px;
             font-weight: 800;
             color: root.light.darker(0.62);
             horizontal-alignment: center;
@@ -473,10 +473,10 @@ export component Sidebar inherits Rectangle {
                 }
                 lights := HorizontalLayout {
                     x: 16px;
-                    y: 12px;
-                    height: 14px;
-                    width: 58px;
-                    spacing: 8px;
+                    y: 10px;
+                    height: 18px;
+                    width: 72px;
+                    spacing: 9px;
                     alignment: center;
                     cross-axis-alignment: center;
                     TrafficLight {
