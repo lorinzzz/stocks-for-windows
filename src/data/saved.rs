@@ -58,7 +58,10 @@ pub struct SavedStory {
 /// Windows; `dirs::config_dir()` elsewhere). `None` when the OS has no
 /// config directory.
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|base| base.join("stocks").join(FILE_NAME))
+    std::env::var_os("STOCKS_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .map(|base| base.join("stocks").join(FILE_NAME))
 }
 
 /// In-memory saved-stories list, always newest first.

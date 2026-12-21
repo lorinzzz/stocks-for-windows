@@ -26,6 +26,7 @@ component CloseButton inherits TouchArea {
 
 component WatchRow inherits Rectangle {
     in property <RowData> row-data;
+    in property <bool> show-currency;
     in property <bool> is-selected;
     // Drag-to-reorder state, owned by Sidebar:
     // - drag-enabled is false while a display sort other than Manual is
@@ -40,7 +41,7 @@ component WatchRow inherits Rectangle {
     callback select();
     callback remove();
     callback change-mode();
-    callback context-menu();
+    callback context-menu(length, length);
     callback drag-started();
     callback drag-moved(length);
     callback drag-finished();
@@ -58,9 +59,9 @@ component WatchRow inherits Rectangle {
     height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
     private property <length> right-edge: root.width - 38px;
-    // Let a non-overlay scrollbar take space from the graph, not the ticker.
-    private property <length> spark-width: min(64px, root.width - 196px);
-    private property <length> label-x: 18px + root.spark-width + 6px;
+    private property <length> label-x: 18px;
+    private property <length> spark-width: min(56px, max(24px, root.width - 213px));
+    private property <length> spark-x: root.right-edge - 82px - 7px - root.spark-width;
     private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
 
     // Selection/hover pill: symmetric 8px margins, leaving room inside the
@@ -115,7 +116,7 @@ component WatchRow inherits Rectangle {
     // The host supplies a 100×100 polyline. Draw the baseline separately so
     // the stroke pattern never applies to the curve or to a missing quote.
     if root.row-data.spark-commands != "" : Rectangle {
-        x: 18px;
+        x: root.spark-x;
         width: root.spark-width;
         height: 30px;
         Path {
@@ -143,7 +144,7 @@ component WatchRow inherits Rectangle {
     Text {
         x: root.label-x;
         y: root.line-y;
-        width: price.x - self.x - 6px;
+        width: (root.row-data.spark-commands == "" ? price.x : root.spark-x) - self.x - 6px;
         height: 22px;
         text: root.row-data.symbol;
         font-family: Theme.font-text;
@@ -156,7 +157,7 @@ component WatchRow inherits Rectangle {
     Text {
         x: root.label-x;
         y: badge.y;
-        width: badge.x - self.x - 6px;
+        width: (root.row-data.spark-commands == "" ? badge.x : root.spark-x) - self.x - 6px;
         height: badge.height;
         text: root.row-data.name;
         font-family: Theme.font-text;
@@ -170,7 +171,8 @@ component WatchRow inherits Rectangle {
         y: root.line-y;
         width: min(self.preferred-width, 82px);
         height: 22px;
-        text: root.row-data.price;
+        text: root.show-currency ? Theme.currency-price(root.row-data.price, root.row-data.currency)
+            : root.row-data.price;
         font-family: Theme.font-text;
         font-size: 15px;
         font-weight: 700;
@@ -208,7 +210,8 @@ component WatchRow inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 if (ev.button == PointerEventButton.right) {
-                    root.context-menu();
+                    root.context-menu(self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y);
                 } else if (ev.button == PointerEventButton.left) {
                     root.press-y = self.mouse-y;
                     root.drag-delta = 0px;
@@ -273,12 +276,14 @@ component WatchRow inherits Rectangle {
 }
 
 export component Sidebar inherits Rectangle {
+    in property <bool> show-currency;
     in property <string> watchlist-name;
     in property <[RowData]> rows;
     in property <int> selected-index;
     in property <string> market-status;
     in property <bool> search-open;
     in property <[RowData]> search-results;
+    in property <string> search-status;
     callback row-selected(int);
     callback remove-requested(int);
     callback search-clicked();
@@ -288,7 +293,10 @@ export component Sidebar inherits Rectangle {
     callback change-mode-clicked();
     callback watchlist-menu-clicked();
     // Right-click or the hover ⋯ on a watchlist row (row index).
-    callback row-context-menu(int);
+    callback row-context-menu(int, length, length);
+    callback business-news-clicked();
+    callback cycle-tab(bool);
+    callback refresh-requested();
     // Drag-to-reorder finished: (dragged symbol, target DISPLAY index).
     // Rust resolves the target index to a symbol again before touching the
     // store, because a quote refresh can reorder rows mid-gesture.
@@ -366,6 +374,23 @@ export component Sidebar inherits Rectangle {
         // the shortcuts below work in and out of search mode.
         forward-focus: input;
         capture-key-pressed(ev) => {
+            if ev.modifiers.control && ev.text == Key.Tab {
+                root.cycle-tab(ev.modifiers.shift);
+                return accept;
+            }
+            if ev.modifiers.control && (ev.text == "f" || ev.text == "F") {
+                root.search-clicked();
+                input.focus();
+                return accept;
+            }
+            if ev.modifiers.control && (ev.text == "r" || ev.text == "R") {
+                root.refresh-requested();
+                return accept;
+            }
+            if !root.search-open && ev.text == Key.Delete && root.selected-index >= 0 {
+                root.remove-requested(root.selected-index);
+                return accept;
+            }
             if root.search-open && ev.text == Key.Escape {
                 root.search-exited();
                 return accept;
@@ -561,8 +586,9 @@ export component Sidebar inherits Rectangle {
                     overflow: elide;
                 }
             }
-            if !root.search-open : VerticalLayout {
+            if !root.search-open : Rectangle {
                 height: 70px;
+                VerticalLayout {
                 padding-left: 18px;
                 alignment: center;
                 spacing: 2px;
@@ -574,10 +600,17 @@ export component Sidebar inherits Rectangle {
                     color: Theme.text-primary;
                 }
                 Text {
-                    text: "From Yahoo Finance";
+                    text: "From CNBC";
                     font-family: Theme.font-text;
                     font-size: 12px;
                     color: Theme.text-secondary;
+                }
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Business News";
+                    clicked => { root.business-news-clicked(); }
                 }
             }
 
@@ -619,6 +652,7 @@ export component Sidebar inherits Rectangle {
                     visible: !root.search-open;
                     for row[i] in root.rows : WatchRow {
                         row-data: row;
+                        show-currency: root.show-currency;
                         is-selected: i == root.selected-index;
                         drag-enabled: root.drag-enabled;
                         dragging: root.drag-index == i;
@@ -632,7 +666,7 @@ export component Sidebar inherits Rectangle {
                         }
                         remove => { root.remove-requested(i); }
                         change-mode => { root.change-mode-clicked(); }
-                        context-menu => { root.row-context-menu(i); }
+                        context-menu(x, y) => { root.row-context-menu(i, x, y); }
                         drag-started => {
                             root.drag-index = i;
                             root.drag-target = i;
@@ -642,37 +676,59 @@ export component Sidebar inherits Rectangle {
                         drag-cancelled => { root.cancel-drag(); }
                     }
                 }
-                if !root.search-open && root.rows.length == 0 : Text {
+                if !root.search-open && root.rows.length == 0 : VerticalLayout {
                     width: parent.width - 36px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    spacing: 12px;
+                    Text {
                     text: "Add symbols to see stock quotes.";
                     font-family: Theme.font-text;
                     font-size: 12px;
                     color: Theme.text-secondary;
                     horizontal-alignment: center;
                     wrap: word-wrap;
+                    }
+                    TouchArea {
+                        width: 126px;
+                        height: 30px;
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Add Symbol";
+                        clicked => { root.search-clicked(); }
+                        Rectangle {
+                            border-radius: self.height / 2;
+                            background: parent.has-hover ? Theme.separator : Theme.elevated-card;
+                            Text { text: "Add Symbol"; color: Theme.text-primary; }
+                        }
+                    }
                 }
                 if root.search-open : ListView {
                     for result[i] in root.search-results : TouchArea {
                         height: 66px;
-                        // Show feedback immediately while Rust refreshes quotes.
-                        private property <string> requested-symbol;
-                        private property <string> requested-list;
                         SearchResultRow {
                             x: 8px;
                             width: parent.width - 16px;
                             result: result;
                             highlighted: parent.has-hover;
-                            added: parent.requested-symbol == result.symbol
-                                && parent.requested-list == root.watchlist-name;
+                            added: result.added;
                             add-requested(sym) => {
-                                parent.requested-symbol = sym;
-                                parent.requested-list = root.watchlist-name;
                                 root.search-add-requested(sym);
                                 input.focus();
                             }
                             selected => { root.row-selected(i); }
                         }
                     }
+                }
+                if root.search-open && root.search-results.length == 0 && !root.search-status.is-empty : Text {
+                    y: 16px;
+                    width: parent.width - 32px;
+                    text: root.search-status;
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
                 }
             }
 

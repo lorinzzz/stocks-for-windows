@@ -8,6 +8,7 @@ import { Theme } from "theme.slint";
 
 export component EarningsBanner inherits Rectangle {
     in property <string> text;
+    callback add-event();
 
     visible: !root.text.is-empty;
     width: 100%;
@@ -49,6 +50,20 @@ export component EarningsBanner inherits Rectangle {
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
+        }
+        TouchArea {
+            width: 99px;
+            height: root.height;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Add to Calendar";
+            clicked => { root.add-event(); }
+            Text {
+                text: "Add to Calendar";
+                color: Theme.accent;
+                font-family: Theme.font-text;
+                font-size: 12px;
+            }
         }
     }
 }

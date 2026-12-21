@@ -54,7 +54,10 @@ export component SearchResultRow inherits Rectangle {
             }
 
             add-touch := TouchArea {
+                enabled: !root.added;
                 mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Add " + root.result.symbol;
                 clicked => { root.add-requested(root.result.symbol); }
             }
         }

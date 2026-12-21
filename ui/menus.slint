@@ -128,6 +128,8 @@ component MenuSeparator inherits Rectangle {
 enum MenuAction { none, select, manage, create, dismiss }
 
 export component WatchlistMenu inherits Rectangle {
+    in property <bool> show-currency;
+    callback toggle-currency();
     in property <[ListCheck]> lists;   // every list; checked marks the ACTIVE one
     // Display sort (View > Sort Watchlist By): 0 Manual, 1 Price Change,
     // 2 Percentage Change, 3 Market Cap, 4 Symbol, 5 Name.
@@ -263,6 +265,12 @@ export component WatchlistMenu inherits Rectangle {
                     checked: !root.sort-ascending;
                     clicked => { root.sort-direction-selected(false); }
                 }
+                MenuSeparator { }
+                MenuRow {
+                    label: "Show Currency";
+                    checked: root.show-currency;
+                    clicked => { root.toggle-currency(); }
+                }
             }
         }
         if root.pending != MenuAction.none : TouchArea { }
@@ -361,6 +369,7 @@ export component WindowMenu inherits Rectangle {
     callback add-to-watchlist();
     callback add-to-favorite();
     callback close();
+    callback saved-stories();
     callback dismissed();
 
     visible: root.open;
@@ -396,7 +405,62 @@ export component WindowMenu inherits Rectangle {
             MenuRow { label: "Add to Watchlist"; clicked => { root.add-to-watchlist(); } }
             MenuRow { label: "Add to Favorite Watchlist…"; clicked => { root.add-to-favorite(); } }
             MenuSeparator { }
+            MenuRow { label: "Saved Stories"; clicked => { root.saved-stories(); } }
             MenuRow { label: "Close Window"; clicked => { root.close(); } }
+        }
+    }
+}
+
+export component RemoveSymbolDialog inherits Rectangle {
+    in property <string> symbol;
+    callback confirmed();
+    callback cancelled();
+    background: #00000080;
+    forward-focus: keys;
+    init => { keys.focus(); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.cancelled(); return accept; }
+            return reject;
+        }
+    }
+    TouchArea { clicked => { root.cancelled(); } }
+    Surface {
+        width: min(370px, parent.width - 24px);
+        height: body.preferred-height;
+        body := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Label { text: "Remove " + root.symbol + "?"; font-size: 16px; }
+            Label {
+                text: "This removes the symbol from My Symbols and every other watchlist.";
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                ActionButton { label: "Cancel"; clicked => { root.cancelled(); } }
+                ActionButton { label: "Remove"; primary: true; clicked => { root.confirmed(); } }
+            }
+        }
+    }
+}
+
+export component ShareMenu inherits Rectangle {
+    callback copy-link();
+    callback open-browser();
+    callback dismissed();
+    TouchArea { clicked => { root.dismissed(); } }
+    Surface {
+        width: 174px;
+        height: actions.preferred-height;
+        x: parent.width - self.width - 16px;
+        y: 82px;
+        actions := VerticalLayout {
+            padding: 5px;
+            MenuRow { label: "Copy Link"; clicked => { root.copy-link(); } }
+            MenuRow { label: "Open in Browser"; clicked => { root.open-browser(); } }
         }
     }
 }

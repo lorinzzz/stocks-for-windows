@@ -36,13 +36,8 @@ export struct NewsItem {
     publisher: string,
     published: string,
     url: string,
-    // Right-hand story thumbnail. `has-thumb` is false when the story had no
-    // usable image (the norm: Yahoo's RSS ships none), in which case the card
-    // draws a deterministic publisher tile from `tile-index`/`tile-initial`.
     thumb: image,
     has-thumb: bool,
-    tile-index: int,
-    tile-initial: string,
 }
 
 // One cell of the detail-pane stats grid (12 items, column-major order:

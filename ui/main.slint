@@ -11,10 +11,10 @@
 
 import { Theme } from "theme.slint";
 import { Sidebar } from "sidebar.slint";
-import { DetailPane } from "detail.slint";
+import { DetailPane, NewsFeed } from "detail.slint";
 import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
-import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu } from "menus.slint";
+import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu, RemoveSymbolDialog, ShareMenu } from "menus.slint";
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -29,6 +29,8 @@ export component MainWindow inherits Window {
     in-out property <string> detail-name;
     in-out property <string> detail-exchange;
     in-out property <string> detail-price;
+    in-out property <string> detail-currency;
+    in-out property <bool> show-currency;
     in-out property <string> detail-change;
     in-out property <bool> detail-gain: true;
     in-out property <string> detail-secondary;
@@ -36,10 +38,15 @@ export component MainWindow inherits Window {
     in-out property <string> detail-earnings;              // "Earnings Report <date>" (empty hides banner)
     in-out property <string> detail-custom-range-text;     // custom-range drag readout
     in-out property <[NewsItem]> detail-news;              // live per-symbol headlines
+    in-out property <int> news-page;                      // 0 ticker, 1 business, 2 saved
+    in-out property <[NewsItem]> page-news;
+    in-out property <string> pending-removal;
+    private property <string> share-symbol;
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <[RowData]> rows;
     in-out property <[RowData]> search-results;
+    in-out property <string> search-status;
     in-out property <[PointData]> detail-series;
     in-out property <string> detail-series-commands;
     in-out property <[string]> detail-axis-labels;       // 5 y-axis labels, bottom→top
@@ -65,7 +72,8 @@ export component MainWindow inherits Window {
     // Row context menu (hover ⋯ / right-click on a watchlist row).
     in-out property <bool> row-menu-open: false;
     in-out property <string> row-menu-symbol;
-    in-out property <int> row-menu-index: -1;
+    private property <length> row-menu-x;
+    private property <length> row-menu-y;
     in-out property <bool> window-menu-open: false;
     // Where the shared window menu drops: under the sidebar capsule or the
     // detail header's ⋯ button, whichever opened it.
@@ -87,7 +95,11 @@ export component MainWindow inherits Window {
     callback range-selected(int);
     callback custom-range-dragged(int, int);   // series indices from a chart drag
     callback news-opened(string, string, string);   // url, title, publisher
-    callback share-clicked();                  // copy a symbol link to clipboard
+    callback story-action(string, string, string, bool);
+    callback news-page-requested(int);
+    callback more-data();
+    callback open-quote(string);
+    callback add-earnings-event();
     callback save-story-requested();           // Ctrl+S -> save current headline
     callback new-window-requested();
     callback manage-requested();
@@ -113,6 +125,7 @@ export component MainWindow inherits Window {
     callback membership-toggled(int, string, bool); // (list idx, symbol, on)
     callback add-symbol-requested(string);          // row menu -> membership dialog
     callback remove-symbol-requested(string);       // row menu -> remove from current list
+    callback remove-confirmed(string);
     // WP7 tab callbacks
     callback tab-selected(int);
     callback tab-closed(int);
@@ -120,6 +133,7 @@ export component MainWindow inherits Window {
 
     HorizontalLayout {
         Sidebar {
+            show-currency: root.show-currency;
             watchlist-name: root.watchlist-name;
             market-status: root.market-status;
             rows: root.rows;
@@ -129,6 +143,15 @@ export component MainWindow inherits Window {
             drag-enabled: root.sort-key == 0;
             search-open: root.search-open;
             search-results: root.search-results;
+            search-status: root.search-status;
+            business-news-clicked => { root.news-page-requested(1); }
+            refresh-requested => { root.refresh(); }
+            cycle-tab(backward) => {
+                if root.tabs.length > 1 {
+                    root.active-tab = mod(root.active-tab + (backward ? -1 : 1) + root.tabs.length, root.tabs.length);
+                    root.tab-selected(root.active-tab);
+                }
+            }
             row-selected(i) => { root.row-selected(i); }
             row-reordered(symbol, target) => { root.row-reordered(symbol, target); }
             remove-requested(i) => { root.remove-requested(i); }
@@ -138,8 +161,9 @@ export component MainWindow inherits Window {
             search-add-requested(sym) => { root.search-add-requested(sym); }
             change-mode-clicked => { root.change-mode-clicked(); }
             watchlist-menu-clicked => { root.watchlist-menu-clicked(); }
-            row-context-menu(i) => {
-                root.row-menu-index = i;
+            row-context-menu(i, x, y) => {
+                root.row-menu-x = x;
+                root.row-menu-y = y;
                 root.row-menu-symbol = i >= 0 && i < root.rows.length ? root.rows[i].symbol : "";
                 root.row-menu-open = !root.row-menu-symbol.is-empty;
             }
@@ -160,11 +184,12 @@ export component MainWindow inherits Window {
                 new-tab-clicked => { root.new-tab-opened(); }
             }
 
-            DetailPane {
+            if root.news-page == 0 : DetailPane {
             symbol: root.selected-symbol;
             name: root.detail-name;
             exchange-currency: root.detail-exchange;
-            price: root.detail-price;
+            price: root.show-currency ? Theme.currency-price(root.detail-price, root.detail-currency)
+                : root.detail-price;
             change: root.detail-change;
             gain: root.detail-gain;
             secondary: root.detail-secondary;
@@ -174,7 +199,10 @@ export component MainWindow inherits Window {
             custom-range-dragged(a, b) => { root.custom-range-dragged(a, b); }
             news: root.detail-news;
             news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
-            share-clicked => { root.share-clicked(); }
+            story-action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
+            more-data => { root.more-data(); }
+            add-earnings-event => { root.add-earnings-event(); }
+            share-clicked => { root.share-symbol = root.selected-symbol; }
             more-clicked => { root.window-menu-x = root.width - 220px; root.window-menu-y = 90px; root.window-menu-open = !root.window-menu-open; }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
@@ -187,6 +215,35 @@ export component MainWindow inherits Window {
             series-commands: root.detail-series-commands;
             range-selected(i) => { root.selected-range = i; root.range-selected(i); }
         }
+            if root.news-page != 0 : VerticalLayout {
+                HorizontalLayout {
+                    height: 60px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    Text {
+                        text: root.news-page == 1 ? "Business News" : "Saved Stories";
+                        font-family: Theme.font-display;
+                        font-size: 28px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        width: 52px;
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Back to stock";
+                        clicked => { root.news-page-requested(0); }
+                        Text { text: "Back"; color: Theme.accent; }
+                    }
+                }
+                NewsFeed {
+                    news: root.page-news;
+                    empty-message: root.news-page == 1 ? "No recent headlines available." : "No saved stories yet.";
+                    opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+                    action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
+                }
+            }
         }
     }
 
@@ -196,6 +253,8 @@ export component MainWindow inherits Window {
         lists: root.watchlist-checks;
         sort-key: root.sort-key;
         sort-ascending: root.sort-ascending;
+        show-currency: root.show-currency;
+        toggle-currency => { root.show-currency = !root.show-currency; }
         select-list(i) => { root.watchlist-menu-open = false; root.select-list(i); }
         sort-key-selected(i) => { root.sort-key = i; root.sort-key-selected(i); }
         sort-direction-selected(asc) => {
@@ -230,11 +289,8 @@ export component MainWindow inherits Window {
 
     if root.row-menu-open : RowContextMenu {
         open: root.row-menu-open;
-        x: 232px;
-        // Rows start at y=206 (tabs 38 + search 56 + news 70 + header 42);
-        // anchoring at 150 opened the menu one row above the clicked row.
-        y: (206px + root.row-menu-index * 90px)
-            .clamp(40px, max(40px, root.height - 110px));
+        x: root.row-menu-x;
+        y: root.row-menu-y;
         symbol: root.row-menu-symbol;
         dismissed => { root.row-menu-open = false; }
         add-to-watchlist(sym) => {
@@ -255,7 +311,7 @@ export component MainWindow inherits Window {
         }
         share(sym) => {
             root.row-menu-open = false;
-            root.copy-link-requested(sym);
+            root.share-symbol = sym;
         }
         copy-link(sym) => {
             root.row-menu-open = false;
@@ -278,13 +334,24 @@ export component MainWindow inherits Window {
         new-tab => { root.window-menu-open = false; root.new-tab-opened(); }
         new-watchlist => { root.window-menu-open = false; root.new-list-open = true; }
         manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
-        share => { root.window-menu-open = false; root.share-clicked(); }
+        saved-stories => { root.window-menu-open = false; root.news-page-requested(2); }
+        share => { root.window-menu-open = false; root.share-symbol = root.selected-symbol; }
         add-to-watchlist => {
             root.window-menu-open = false;
             root.add-symbol-requested(root.selected-symbol);
         }
         add-to-favorite => { root.window-menu-open = false; root.favorite-requested(); }
         close => { root.window-menu-open = false; root.close-window-requested(); }
+    }
+    if !root.share-symbol.is-empty : ShareMenu {
+        copy-link => { root.copy-link-requested(root.share-symbol); root.share-symbol = ""; }
+        open-browser => { root.open-quote(root.share-symbol); root.share-symbol = ""; }
+        dismissed => { root.share-symbol = ""; }
+    }
+    if !root.pending-removal.is-empty : RemoveSymbolDialog {
+        symbol: root.pending-removal;
+        confirmed => { root.remove-confirmed(root.pending-removal); root.pending-removal = ""; }
+        cancelled => { root.pending-removal = ""; }
     }
 
     // Instantiated AFTER AddSymbolDialog so "New Watchlist" opened from it

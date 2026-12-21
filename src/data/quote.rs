@@ -206,17 +206,17 @@ pub const EARNINGS_LOOKAHEAD_DAYS: i64 = 14;
 /// dates further out return `None`, so the banner stays hidden.
 pub fn upcoming_earnings_banner(date: Option<&str>, today: NaiveDate) -> Option<String> {
     let text = date?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let reported = NaiveDate::parse_from_str(text, "%b %d, %Y")
-        .or_else(|_| NaiveDate::parse_from_str(text, "%B %d, %Y"))
-        .or_else(|_| NaiveDate::parse_from_str(text, "%Y-%m-%d"))
-        .ok()?;
+    upcoming_earnings_date(text, today).map(|_| format!("Earnings Report {text}"))
+}
+
+pub fn upcoming_earnings_date(date: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let reported = NaiveDate::parse_from_str(date, "%b %d, %Y")
+        .or_else(|_| NaiveDate::parse_from_str(date, "%B %d, %Y"))
+        .or_else(|_| NaiveDate::parse_from_str(date, "%Y-%m-%d")).ok()?;
     let days_away = reported.signed_duration_since(today).num_days();
     (0..=EARNINGS_LOOKAHEAD_DAYS)
         .contains(&days_away)
-        .then(|| format!("Earnings Report {text}"))
+        .then_some(reported)
 }
 
 /// Next earnings date as display text.

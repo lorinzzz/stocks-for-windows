@@ -102,9 +102,23 @@ pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str) -> Vec<NewsI
         "{FEED_ENDPOINT}?s={}&region=US&lang=en-US",
         encode_component(symbol)
     );
+    fetch_feed(client, &url)
+}
 
+/// CNBC's public top-news feed supplies the market-wide view.
+pub fn fetch_business_news(client: &reqwest::blocking::Client) -> Vec<NewsItem> {
+    let mut items = fetch_feed(client, "https://www.cnbc.com/id/10001147/device/rss/rss.html");
+    for item in &mut items {
+        if item.publisher == "Yahoo Finance" {
+            item.publisher = "CNBC".to_owned();
+        }
+    }
+    items
+}
+
+fn fetch_feed(client: &reqwest::blocking::Client, url: &str) -> Vec<NewsItem> {
     let response = client
-        .get(&url)
+        .get(url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .header(
             reqwest::header::ACCEPT,

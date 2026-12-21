@@ -5,6 +5,7 @@ mod cli;
 mod data;
 mod sort;
 mod store;
+mod view_state;
 
 fn main() {
     // Args are best-effort: invalid unicode or unknown flags fall back to the

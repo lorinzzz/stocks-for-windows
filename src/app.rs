@@ -22,14 +22,14 @@ use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
     invoke_from_event_loop,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REGULAR_REFRESH_MS: u64 = 60_000;
 const CLOSED_REFRESH_MS: u64 = 300_000;
@@ -50,6 +50,11 @@ struct SearchRequest {
     seq: u64,
 }
 
+const SEARCH_CACHE_LIMIT: usize = 32;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type SearchCache = VecDeque<(String, Instant, Vec<types::SearchResult>)>;
+
 /// One headline prepared on the quote worker as plain (Send) data. Slint
 /// values - above all `Image` - are built from this on the UI thread only.
 #[derive(Clone)]
@@ -60,8 +65,6 @@ struct NewsPrepared {
     url: String,
     image_url: Option<String>,
     image_path: Option<PathBuf>,
-    tile_index: usize,
-    tile_initial: String,
 }
 
 /// Thumbnail download job handed to the dedicated thumbnail worker, so slow
@@ -364,43 +367,65 @@ fn set_search_results(app: &MainWindow, prepared: Vec<RowPrepared>) {
     app.set_search_results(model);
 }
 
-/// Build search rows. `quotes` may be empty for the first paint so the list
-/// appears as soon as the search returns, with prices filling in after.
 fn search_rows(
     results: &[types::SearchResult],
-    quotes: &HashMap<String, crate::data::quote::QuoteStats>,
-    membership: &[bool],
+    snapshots: &HashMap<String, QuoteSnapshot>,
+    symbols: &[String],
 ) -> Vec<RowPrepared> {
     results
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let qs = quotes.get(&r.symbol);
-            RowPrepared {
-                symbol: r.symbol.clone(),
-                name: r.name.clone(),
-                price: qs
-                    .and_then(|q| q.price)
-                    .map(session::format_price)
-                    .unwrap_or_default(),
-                change: qs
-                    .and_then(|q| q.change_abs)
-                    .map(|v| session::format_change_abs(v, ""))
-                    .unwrap_or_default(),
-                gain: qs
-                    .and_then(|q| q.change_abs)
-                    .map(|v| v > 0.0)
-                    .unwrap_or(false),
-                secondary: String::new(),
-                secondary_gain: false,
-                spark: Vec::new(),
-                spark_commands: String::new(),
-                exchange: r.exchange.clone(),
-                currency: qs.and_then(|q| q.currency.clone()).unwrap_or_default(),
-                added: membership.get(i).copied().unwrap_or(false),
+        .map(|r| {
+            let mut row = placeholder_row(&r.symbol);
+            row.name.clone_from(&r.name);
+            row.exchange.clone_from(&r.exchange);
+            row.price.clear();
+            row.change.clear();
+            row.added = symbols.iter().any(|s| s.eq_ignore_ascii_case(&r.symbol));
+            if let Some(q) = snapshots.get(&r.symbol) {
+                let display = session::row_display(q, ChangeMode::PriceChange);
+                row.price = session::format_price(q.regular_price);
+                row.change = display.change;
+                row.gain = display.gain;
+                row.currency.clone_from(&q.currency);
             }
+            row
         })
         .collect()
+}
+
+fn local_search(
+    query: &str,
+    symbols: &[String],
+    snapshots: &HashMap<String, QuoteSnapshot>,
+) -> Vec<types::SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<_> = symbols
+        .iter()
+        .filter_map(|symbol| {
+            let quote = snapshots.get(symbol);
+            let ticker = symbol.to_lowercase();
+            let name = quote.map_or("", |q| q.name.as_str());
+            let rank = if ticker == query {
+                0
+            } else if ticker.starts_with(query) {
+                1
+            } else if ticker.contains(query) || name.to_lowercase().contains(query) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, types::SearchResult {
+                symbol: symbol.clone(),
+                name: name.to_owned(),
+                exchange: quote.map_or_else(String::new, |q| q.exchange.clone()),
+                quote_type: String::new(),
+            }))
+        })
+        .collect();
+    matches.sort_by_key(|(rank, _)| *rank);
+    matches.into_iter().take(8).map(|(_, result)| result).collect()
 }
 
 /// Convert one prepared headline to the Slint model type. Runs on the UI
@@ -421,8 +446,6 @@ fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
         url: item.url.as_str().into(),
         thumb,
         has_thumb,
-        tile_index: item.tile_index as i32,
-        tile_initial: item.tile_initial.as_str().into(),
     }
 }
 
@@ -434,8 +457,7 @@ fn apply_news(app: &MainWindow, items: &[NewsPrepared]) {
 /// True when the news model on screen is still the feed these items came
 /// from (same headlines in the same order) - guards late thumbnail results
 /// against a symbol switch and back.
-fn news_feed_matches(app: &MainWindow, items: &[NewsPrepared]) -> bool {
-    let current = app.get_detail_news();
+fn news_feed_matches(current: &ModelRc<crate::NewsItem>, items: &[NewsPrepared]) -> bool {
     current.row_count() == items.len()
         && (0..items.len()).all(|i| {
             current
@@ -457,6 +479,7 @@ fn update_detail_header(app: &MainWindow, q: &QuoteSnapshot) {
     };
     app.set_detail_exchange(exch.into());
     app.set_detail_price(session::format_price(q.regular_price).into());
+    app.set_detail_currency(q.currency.as_str().into());
     app.set_detail_change(display.change.into());
     app.set_detail_gain(display.gain);
     app.set_detail_secondary(display.secondary.clone().into());
@@ -501,6 +524,49 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
     // NOTE: detail-stats are per-SYMBOL quote data — they are applied by the
     // refresh closure / row selection (apply_cached_stats), NOT here; setting
     // them from series data would clobber real values with placeholders.
+}
+
+fn clear_chart(app: &MainWindow) {
+    app.set_detail_series_commands("".into());
+    app.set_detail_series(ModelRc::default());
+    app.set_detail_axis_labels(ModelRc::default());
+    app.set_detail_axis_x_labels(ModelRc::default());
+    app.set_detail_hover_dates(ModelRc::default());
+    app.set_detail_hover_prices(ModelRc::default());
+    app.set_detail_volume_bars(ModelRc::default());
+    app.set_detail_custom_range_text("".into());
+}
+
+fn show_symbol(
+    app: &MainWindow,
+    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+    tx: &Sender<Request>,
+    symbol: &str,
+) {
+    app.set_news_page(0);
+    if app.get_selected_symbol() != symbol {
+        clear_chart(app);
+        app.set_detail_news(ModelRc::default());
+        app.set_detail_name("".into());
+        app.set_detail_exchange("".into());
+        app.set_detail_price("".into());
+        app.set_detail_currency("".into());
+        app.set_detail_change("".into());
+        app.set_detail_secondary("".into());
+    }
+    app.set_selected_symbol(symbol.into());
+    if let Some(q) = snapshots.lock().unwrap().get(symbol) {
+        update_detail_header(app, q);
+    }
+    apply_cached_stats(app, symbol, quote_stats);
+    let rows = app.get_rows();
+    let index = rows.iter().position(|row| row.symbol == symbol);
+    app.set_selected_index(index.map_or(-1, |i| i as i32));
+    if !symbol.is_empty() {
+        tx.send(Request::Series(symbol.to_owned(), range_at(app.get_selected_range()))).ok();
+        tx.send(Request::News(symbol.to_owned())).ok();
+    }
 }
 
 /// Stats grid labels, row-major (docs/reference-notes.md §4): the model is
@@ -628,6 +694,24 @@ fn rebuild_rows(
 
 pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let app = MainWindow::new()?;
+    let session_path = WatchlistStore::path().with_file_name("view-state.json");
+    let session_owner = launch.symbol.is_none()
+        .then(|| crate::view_state::claim(&session_path)).flatten();
+    let session = if session_owner.is_some() {
+        crate::view_state::ViewState::load(&session_path)
+    } else {
+        crate::view_state::ViewState::default()
+    };
+    if let Some((w, h)) = session.size {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+    }
+    if let Some((x, y)) = session.position {
+        if crate::view_state::position_is_visible(x, y) {
+            app.window().set_position(slint::PhysicalPosition::new(x, y));
+        }
+    }
+    app.set_selected_range(range_at(session.range as i32).index() as i32);
+    app.set_show_currency(session.show_currency);
 
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
     let client = Arc::new(YahooClient::new());
@@ -638,8 +722,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Global watchlist change display mode (FW2-D: cycles on badge click).
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(ChangeMode::default()));
     // Display sort for the current watchlist ("View > Sort Watchlist By").
-    // In-memory only: sorting never touches the persisted manual order.
-    let sort: Shared<SortState> = Arc::new(Mutex::new(SortState::default()));
+    // Sort preference is stored separately from the manual watchlist order.
+    let sort: Shared<SortState> = Arc::new(Mutex::new(SortState {
+        key: SortKey::from_index(session.sort_key),
+        ascending: session.sort_ascending.unwrap_or(true),
+    }));
+    app.set_sort_key(sort.lock().unwrap().key.index() as i32);
+    app.set_sort_ascending(sort.lock().unwrap().ascending);
     // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
     let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
     // Saved stories (our local equivalent of Apple's Save-to-News) and the
@@ -662,6 +751,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Search has its own channel and thread: a 30-symbol quote refresh must
     // never delay typing.
     let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
+    let (search_quotes_tx, search_quotes_rx) = mpsc::channel::<(u64, Vec<String>)>();
+    let search_cache = Arc::new(Mutex::new(SearchCache::new()));
     let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
 
     // Dedicated thumbnail worker: downloads run off both the UI thread and
@@ -684,9 +775,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let weak = weak.clone();
                 let _ = invoke_from_event_loop(move || {
                     let app = weak.unwrap();
-                    if app.get_selected_symbol().to_string() == symbol
-                        && news_feed_matches(&app, &items)
-                    {
+                    if symbol.is_empty() && app.get_news_page() == 1
+                        && news_feed_matches(&app.get_page_news(), &items) {
+                        let items = items.iter().map(into_news_item).collect::<Vec<_>>();
+                        app.set_page_news(ModelRc::new(VecModel::from(items)));
+                    } else if app.get_selected_symbol() == symbol.as_str()
+                        && !symbol.is_empty() && news_feed_matches(&app.get_detail_news(), &items) {
                         apply_news(&app, &items);
                     }
                 });
@@ -714,6 +808,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let initial = launch
             .symbol
             .clone()
+            .or_else(|| session.tabs.get(session.active_tab).cloned())
             .or_else(|| st.current().symbols.first().cloned());
         if let Some(sym) = initial {
             app.set_selected_symbol(sym.as_str().into());
@@ -771,13 +866,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     // Seed the initial tab with the preselected symbol.
     {
-        let initial = app.get_selected_symbol().to_string();
-        tabs.lock().unwrap()[0] = initial.clone();
-        let model: ModelRc<TabData> = ModelRc::new(VecModel::from(vec![TabData {
-            symbol: initial.into(),
-        }]));
-        app.set_tabs(model);
-        app.set_active_tab(0);
+        let active = session.active_tab as i32;
+        *tabs.lock().unwrap() = if session.tabs.is_empty() {
+            vec![app.get_selected_symbol().to_string()]
+        } else {
+            session.tabs
+        };
+        sync_tabs(&app, &tabs, active);
     }
 
     {
@@ -788,80 +883,31 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_row_selected(move |i| {
             let app = weak.unwrap();
-            // While searching, the index refers to the SEARCH results, not
-            // the watchlist rows (FW2-A integration note): show that
-            // symbol's detail without disturbing row selection.
-            if app.get_search_open() {
-                let results = app.get_search_results();
-                if let Some(row) = results.row_data(i.max(0) as usize) {
-                    let symbol = row.symbol.to_string();
-                    app.set_selected_symbol(symbol.clone().into());
-                    if let Some(q) = snapshots.lock().unwrap().get(&symbol) {
-                        let q = q.clone();
-                        update_detail_header(&app, &q);
-                    }
-                    apply_cached_stats(&app, &symbol, &quote_stats);
-                    update_active_tab(&app, &tabs, &symbol);
-                    let range = range_at(app.get_selected_range());
-                    tx.send(Request::Series(symbol.clone(), range)).ok();
-                    tx.send(Request::News(symbol)).ok();
-                }
-                return;
+            let rows = if app.get_search_open() { app.get_search_results() } else { app.get_rows() };
+            let Ok(index) = usize::try_from(i) else { return };
+            let Some(row) = rows.row_data(index) else { return };
+            let symbol = row.symbol.as_str();
+            update_active_tab(&app, &tabs, symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &tx, symbol);
+            if app.get_search_open() && app.get_detail_price().is_empty() {
+                app.set_detail_name(row.name);
+                app.set_detail_price(row.price);
+                app.set_detail_currency(row.currency);
+                app.set_detail_change(row.change);
+                app.set_detail_gain(row.gain);
             }
-            app.set_selected_index(i);
-            // Rows can be display-sorted, so `i` indexes the ROWS model, not
-            // the store order: resolve it to a symbol first.
-            let symbol = app
-                .get_rows()
-                .row_data(i.max(0) as usize)
-                .map(|row| row.symbol.to_string());
-            let Some(symbol) = symbol else { return };
-            app.set_selected_symbol(symbol.as_str().into());
-            if let Some(q) = snapshots.lock().unwrap().get(&symbol) {
-                let q = q.clone();
-                update_detail_header(&app, &q);
-            }
-            apply_cached_stats(&app, &symbol, &quote_stats);
-            update_active_tab(&app, &tabs, &symbol);
-            let range = range_at(app.get_selected_range());
-            tx.send(Request::Series(symbol, range)).ok();
         });
     }
 
     {
-        let store = store.clone();
-        let snapshots = snapshots.clone();
-        let change_mode = change_mode.clone();
-        let sort = sort.clone();
-        let tx = tx.clone();
         let weak = app.as_weak();
         app.on_remove_requested(move |i| {
             let app = weak.unwrap();
-            let idx = i.max(0) as usize;
-            // The sidebar index is a DISPLAY index: resolve it to a symbol.
-            let displayed = app.get_rows();
-            let Some(sym) = displayed.row_data(idx).map(|row| row.symbol.to_string())
-            else {
-                return;
-            };
-            let symbols = {
-                let mut st = store.lock().unwrap();
-                let list = st.current_index();
-                st.remove_symbol(list, &sym);
-                let _ = st.save();
-                st.current().symbols.clone()
-            };
-            // Keep a valid selection: the neighbor in the displayed order.
-            let mut shown: Vec<String> = (0..displayed.row_count())
-                .filter_map(|j| displayed.row_data(j).map(|row| row.symbol.to_string()))
-                .collect();
-            shown.retain(|s| s != &sym);
-            match shown.get(idx.min(shown.len().saturating_sub(1))) {
-                Some(next) => app.set_selected_symbol(next.as_str().into()),
-                None => app.set_selected_symbol("".into()),
+            if let Ok(index) = usize::try_from(i) {
+                if let Some(row) = app.get_rows().row_data(index) {
+                    app.invoke_remove_symbol_requested(row.symbol);
+                }
             }
-            tx.send(Request::Refresh(symbols)).ok();
-            rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
         });
     }
 
@@ -907,6 +953,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if symbol.is_empty() {
                 return;
             }
+            clear_chart(&app);
             tx.send(Request::Series(symbol, range_at(i))).ok();
         });
     }
@@ -929,17 +976,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
-        let weak = app.as_weak();
-        app.on_share_clicked(move || {
-            let app = weak.unwrap();
-            let symbol = app.get_selected_symbol().to_string();
-            if !symbol.is_empty() {
-                copy_to_clipboard(&quote_url(&symbol));
-            }
-        });
-    }
-
-    {
         let copy = last_story.clone();
         app.on_news_opened(move |url, title, publisher| {
             let url = url.to_string();
@@ -949,18 +985,94 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
             });
-            if url.starts_with("https://") || url.starts_with("http://") {
-                // Windows URL handler; no shell, so no injection surface.
-                let _ = Command::new("rundll32.exe")
-                    .args(["url.dll,FileProtocolHandler", &url])
-                    .spawn();
-            }
+            open_web_url(&url);
         });
     }
 
     {
+        let weak = app.as_weak();
+        app.on_open_quote(move |symbol| {
+            if !symbol.is_empty() {
+                open_web_url(&quote_url(&symbol));
+            }
+        });
+        app.on_more_data(move || {
+            let symbol = weak.unwrap().get_selected_symbol();
+            if !symbol.is_empty() {
+                open_web_url(&quote_url(&symbol));
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let stats = quote_stats.clone();
+        app.on_add_earnings_event(move || {
+            let symbol = weak.unwrap().get_selected_symbol();
+            let Some(symbol) = crate::cli::normalize_symbol(&symbol) else { return };
+            let now = chrono::Utc::now();
+            let date = stats.lock().unwrap().get(&symbol)
+                .and_then(|quote| quote.earnings_date.as_deref())
+                .and_then(|date| crate::data::quote::upcoming_earnings_date(date.trim(), now.date_naive()));
+            let Some(date) = date else { return };
+            let day = date.format("%Y%m%d");
+            let stamp = now.format("%Y%m%dT%H%M%SZ");
+            let calendar = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Stocks//Earnings//EN\r\n\
+                 BEGIN:VEVENT\r\nUID:{symbol}-{day}@stocks-desktop\r\nDTSTAMP:{stamp}\r\n\
+                 DTSTART;VALUE=DATE:{day}\r\nSUMMARY:{symbol} Earnings Report\r\n\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let file = std::env::temp_dir().join(format!("stocks-{symbol}-{day}.ics"));
+            if std::fs::write(&file, calendar).is_ok() {
+                let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler"])
+                    .arg(file).spawn();
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let tx = tx.clone();
+        let saved = saved.clone();
+        app.on_news_page_requested(move |page| {
+            let app = weak.unwrap();
+            app.set_news_page(page);
+            if page == 1 {
+                app.set_page_news(ModelRc::default());
+                tx.send(Request::News(String::new())).ok();
+            } else if page == 2 {
+                show_saved_stories(&app, &saved.lock().unwrap());
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let saved = saved.clone();
+        let path = saved_path.clone();
+        app.on_story_action(move |url, title, publisher, save| {
+            if !save {
+                copy_to_clipboard(&url);
+                return;
+            }
+            let mut saved = saved.lock().unwrap();
+            saved.toggle(crate::data::saved::SavedStory {
+                title: title.to_string(),
+                url: url.to_string(),
+                publisher: publisher.to_string(),
+                saved_at: now_ms(),
+            });
+            if let Some(path) = &path {
+                let _ = saved.save(path);
+            }
+            let app = weak.unwrap();
+            if app.get_news_page() == 2 {
+                show_saved_stories(&app, &saved);
+            }
+        });
+    }
+    {
         let saved = saved.clone();
         let last_story = last_story.clone();
+        let weak = app.as_weak();
         app.on_save_story_requested(move || {
             let story = { last_story.lock().unwrap().clone() };
             if let Some(story) = story {
@@ -969,6 +1081,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 if let Some(path) = &saved_path {
                     let _ = store.save(path);
                 }
+                let app = weak.unwrap();
+                if app.get_news_page() == 2 {
+                    show_saved_stories(&app, &store);
+                }
             }
         });
     }
@@ -976,7 +1092,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     {
         app.on_new_window_requested(move || {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).spawn();
+                let _ = Command::new(exe).env("STOCKS_SECONDARY_WINDOW", "1").spawn();
             }
         });
     }
@@ -1009,8 +1125,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
+        let weak = app.as_weak();
         app.on_close_window_requested(move || {
-            std::process::exit(0);
+            let _ = weak.unwrap().hide();
         });
     }
 
@@ -1020,6 +1137,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             // launch argument and let the new instance preselect it.
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = Command::new(exe);
+                cmd.env("STOCKS_SECONDARY_WINDOW", "1");
                 if let Some(sym) = crate::cli::normalize_symbol(&symbol.to_string()) {
                     cmd.arg("--symbol").arg(sym);
                 }
@@ -1062,21 +1180,45 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let search_tx = search_tx.clone();
+        let quotes_tx = search_quotes_tx.clone();
         let search_seq = search_seq.clone();
+        let search_cache = search_cache.clone();
+        let store = store.clone();
+        let snapshots = snapshots.clone();
+        let weak = app.as_weak();
         app.on_search_query_changed(move |q| {
+            let app = weak.unwrap();
             let seq = search_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            search_tx
-                .send(SearchRequest {
-                    query: q.to_string(),
-                    seq,
-                })
-                .ok();
+            let query = q.trim().to_lowercase();
+            if query.is_empty() {
+                set_search_results(&app, Vec::new());
+                app.set_search_status("".into());
+                return;
+            }
+            let cached = search_cache.lock().unwrap().iter()
+                .find(|(key, saved, _)| *key == query && saved.elapsed() < SEARCH_CACHE_TTL)
+                .map(|(_, _, results)| results.clone());
+            let symbols = store_ref_symbols(&store);
+            let map = snapshots.lock().unwrap();
+            if let Some(results) = cached {
+                app.set_search_status("No matching symbols.".into());
+                set_search_results(&app, search_rows(&results, &map, &symbols));
+                if !results.is_empty() {
+                    quotes_tx.send((seq, results.into_iter().map(|r| r.symbol).collect())).ok();
+                }
+            } else {
+                app.set_search_status("Searching…".into());
+                let results = local_search(&query, &symbols, &map);
+                set_search_results(&app, search_rows(&results, &map, &symbols));
+                search_tx.send(SearchRequest { query, seq }).ok();
+            }
         });
     }
 
     {
         let store = store.clone();
         let tx = tx.clone();
+        let weak = app.as_weak();
         app.on_search_add_requested(move |symbol| {
             let sym = symbol.to_string();
             if sym.is_empty() {
@@ -1085,10 +1227,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let symbols = {
                 let mut st = store.lock().unwrap();
                 let idx = st.current_index();
-                st.add_symbol(idx, &sym);
+                if !st.add_symbol(idx, &sym) {
+                    return;
+                }
                 let _ = st.save();
                 st.current().symbols.clone()
             };
+            let rows = weak.unwrap().get_search_results();
+            if let Some((i, mut row)) = rows.iter().enumerate().find(|(_, row)| row.symbol == symbol) {
+                row.added = true;
+                rows.set_row_data(i, row);
+            }
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
@@ -1122,13 +1271,28 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let weak = app.as_weak();
+        app.on_remove_symbol_requested(move |symbol| {
+            let app = weak.unwrap();
+            if store.lock().unwrap().current_index() == 0 {
+                app.set_pending_removal(symbol);
+            } else {
+                app.invoke_remove_confirmed(symbol);
+            }
+        });
+    }
+    {
+        let store = store.clone();
         let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let tabs = tabs.clone();
         let change_mode = change_mode.clone();
         let sort = sort.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
-        app.on_remove_symbol_requested(move |symbol| {
+        app.on_remove_confirmed(move |symbol| {
             let app = weak.unwrap();
+            let previous_index = app.get_selected_index().max(0) as usize;
             let symbols = {
                 let mut st = store.lock().unwrap();
                 let list = st.current_index();
@@ -1136,8 +1300,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let _ = st.save();
                 st.current().symbols.clone()
             };
-            tx.send(Request::Refresh(symbols)).ok();
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
+            if app.get_selected_symbol() == symbol {
+                let rows = app.get_rows();
+                let next = rows.row_data(previous_index.min(rows.row_count().saturating_sub(1)))
+                    .map_or_else(String::new, |row| row.symbol.to_string());
+                update_active_tab(&app, &tabs, &next);
+                show_symbol(&app, &snapshots, &quote_stats, &tx, &next);
+            }
+            tx.send(Request::Refresh(symbols)).ok();
         });
     }
 
@@ -1149,34 +1320,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             tx.send(Request::Refresh(symbols)).ok();
         });
     }
-
-    // Show the detail pane for a symbol (or the empty state) and refresh
-    // the sidebar's selection highlight when the symbol is in the list.
-    let show_symbol = |app: &MainWindow,
-                       snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
-                       quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
-                       tx: &Sender<Request>,
-                       symbol: &str| {
-        app.set_selected_symbol(symbol.into());
-        if let Some(q) = snapshots.lock().unwrap().get(symbol) {
-            let q = q.clone();
-            update_detail_header(&app, &q);
-        }
-        apply_cached_stats(app, symbol, quote_stats);
-        // Sidebar highlight follows the tab's symbol in the DISPLAYED rows
-        // (the sort may have moved it).
-        let rows = app.get_rows();
-        let idx = (0..rows.row_count())
-            .find(|i| rows.row_data(*i).map(|r| r.symbol == symbol).unwrap_or(false));
-        app.set_selected_index(idx.map(|i| i as i32).unwrap_or(-1));
-        if !symbol.is_empty() {
-            let range = range_at(app.get_selected_range());
-            tx.send(Request::Series(symbol.to_string(), range)).ok();
-            tx.send(Request::News(symbol.to_string())).ok();
-        } else {
-            app.set_detail_news(ModelRc::new(VecModel::from(Vec::<crate::NewsItem>::new())));
-        }
-    };
 
     {
         let tabs = tabs.clone();
@@ -1207,7 +1350,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_tab_selected(move |i| {
             let app = weak.unwrap();
-            let mut t = tabs.lock().unwrap();
+            let t = tabs.lock().unwrap();
             let idx = (i.max(0) as usize).min(t.len().saturating_sub(1));
             let symbol = t.get(idx).cloned().unwrap_or_default();
             drop(t);
@@ -1609,20 +1752,40 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             .map(|q| q.gmtoffset_sec)
                             .unwrap_or(0);
                         let prepared = prepare_series(&series, offset);
-                        let weak = weak.clone();
+                        let weak_chart = weak.clone();
+                        let chart_symbol = symbol.clone();
                         let _ = invoke_from_event_loop(move || {
-                            let app = weak.unwrap();
-                            apply_detail_series(&app, &symbol, range, &prepared);
+                            let app = weak_chart.unwrap();
+                            apply_detail_series(&app, &chart_symbol, range, &prepared);
                         });
+                    }
+                    // A search result need not be in the current watchlist.
+                    // Its chart can paint before the quote for its heading.
+                    if !snapshots_w.lock().unwrap().contains_key(&symbol) {
+                        if let Ok((quotes, _)) = client.fetch_snapshots(std::slice::from_ref(&symbol)) {
+                            if let Some(quote) = quotes.into_iter().next() {
+                                snapshots_w.lock().unwrap().insert(symbol.clone(), quote.clone());
+                                let weak = weak.clone();
+                                let _ = invoke_from_event_loop(move || {
+                                    let app = weak.unwrap();
+                                    if app.get_selected_symbol() == symbol.as_str() {
+                                        update_detail_header(&app, &quote);
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
                 Request::News(symbol) => {
-                    let items = news::fetch_news(&search_client, &symbol);
+                    let business = symbol.is_empty();
+                    let items = if business {
+                        news::fetch_business_news(&search_client)
+                    } else {
+                        news::fetch_news(&search_client, &symbol)
+                    };
                     let prepared: Vec<NewsPrepared> = items
                         .into_iter()
                         .map(|n| NewsPrepared {
-                            tile_index: news::tile_index(&n.publisher),
-                            tile_initial: news::tile_initial(&n.publisher),
                             title: n.title,
                             publisher: n.publisher,
                             published: n.published,
@@ -1640,7 +1803,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     let _ = invoke_from_event_loop(move || {
                         let app = weak.unwrap();
                         // Ignore a late response for a symbol no longer shown.
-                        if app.get_selected_symbol().to_string() == ui_symbol {
+                        if business && app.get_news_page() == 1 {
+                            let items = ui_items.iter().map(into_news_item).collect::<Vec<_>>();
+                            app.set_page_news(ModelRc::new(VecModel::from(items)));
+                        } else if !business && app.get_selected_symbol() == ui_symbol.as_str() {
                             apply_news(&app, &ui_items);
                         }
                     });
@@ -1656,17 +1822,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     // ---- Search worker -----------------------------------------------------
     //
-    // Separate from the quote worker so a 30-symbol refresh can never delay
-    // typing. Each keystroke is debounced to the settled query, cached by
-    // query, and painted in two phases: the symbol list as soon as search
-    // returns, then prices when the batch quote lands.
+    // Only uncached remote searches wait for the typing burst to settle.
+    // Quote enrichment cannot block this worker or replace its result model.
     {
         let weak = app.as_weak();
         let store_s = store.clone();
+        let snapshots_s = snapshots.clone();
         let search_seq_s = search_seq.clone();
         std::thread::spawn(move || {
             let client = search::default_client();
-            let mut cache: HashMap<String, Vec<types::SearchResult>> = HashMap::new();
             while let Ok(mut req) = search_rx.recv() {
                 // Debounce the typing burst: keep only the newest query.
                 loop {
@@ -1680,66 +1844,93 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 if search_seq_s.load(Ordering::SeqCst) != seq {
                     continue;
                 }
-                let key = query.trim().to_lowercase();
-                let results = if key.is_empty() {
-                    Vec::new()
-                } else if let Some(hit) = cache.get(&key) {
-                    // Backspacing to a recent query is instant.
-                    hit.clone()
-                } else {
-                    let fetched = search::search_symbols(&client, &query).unwrap_or_default();
-                    if cache.len() >= 32 {
-                        cache.clear();
+                let results = match search::search_symbols(&client, &query) {
+                    Ok(results) => results,
+                    Err(_) => {
+                        let weak = weak.clone();
+                        let current_seq = search_seq_s.clone();
+                        let _ = invoke_from_event_loop(move || {
+                            if current_seq.load(Ordering::SeqCst) == seq {
+                                weak.unwrap().set_search_status("Couldn't reach Yahoo Finance. Try again.".into());
+                            }
+                        });
+                        continue;
                     }
-                    cache.insert(key, fetched.clone());
-                    fetched
                 };
                 if search_seq_s.load(Ordering::SeqCst) != seq {
                     continue;
                 }
-                let membership: Vec<bool> = {
-                    let st = store_s.lock().unwrap();
-                    results
-                        .iter()
-                        .map(|r| {
-                            st.current()
-                                .symbols
-                                .iter()
-                                .any(|s| s.eq_ignore_ascii_case(&r.symbol))
-                        })
-                        .collect()
-                };
-
-                // First paint: no waiting on the quote batch.
-                let base = search_rows(&results, &HashMap::new(), &membership);
+                {
+                    let mut cache = search_cache.lock().unwrap();
+                    cache.retain(|(key, _, _)| *key != query);
+                    cache.push_front((query, Instant::now(), results.clone()));
+                    cache.truncate(SEARCH_CACHE_LIMIT);
+                }
                 let weak_c = weak.clone();
                 let seq_c = search_seq_s.clone();
+                let quotes_tx = search_quotes_tx.clone();
+                let store = store_s.clone();
+                let snapshots = snapshots_s.clone();
                 let _ = invoke_from_event_loop(move || {
                     if seq_c.load(Ordering::SeqCst) == seq {
-                        set_search_results(&weak_c.unwrap(), base);
+                        let symbols = store_ref_symbols(&store);
+                        let base = search_rows(&results, &snapshots.lock().unwrap(), &symbols);
+                        let app = weak_c.unwrap();
+                        app.set_search_status("No matching symbols.".into());
+                        if !base.is_empty() || app.get_search_results().row_count() == 0 {
+                            set_search_results(&app, base);
+                        }
+                        if !results.is_empty() {
+                            quotes_tx.send((seq, results.into_iter().map(|r| r.symbol).collect())).ok();
+                        }
                     }
                 });
-                if results.is_empty() {
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let search_seq = search_seq.clone();
+        let quote_stats = quote_stats.clone();
+        std::thread::spawn(move || {
+            let client = search::default_client();
+            while let Ok(job) = search_quotes_rx.recv() {
+                let (seq, symbols) = search_quotes_rx.try_iter().last().unwrap_or(job);
+                if search_seq.load(Ordering::SeqCst) != seq {
                     continue;
                 }
-
-                // Second paint: price / change / currency.
-                let syms: Vec<String> = results.iter().map(|r| r.symbol.clone()).collect();
-                let quotes: HashMap<String, crate::data::quote::QuoteStats> =
-                    crate::data::quote::fetch_quote_stats(&client, &syms)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|s| (s.symbol.clone(), s))
-                        .collect();
-                if search_seq_s.load(Ordering::SeqCst) != seq {
-                    continue;
+                let mut quotes: HashMap<_, _> = {
+                    let cached = quote_stats.lock().unwrap();
+                    symbols.iter().filter_map(|symbol| {
+                        cached.get(symbol).cloned().map(|q| (symbol.clone(), q))
+                    }).collect()
+                };
+                let missing: Vec<_> = symbols.into_iter().filter(|symbol| !quotes.contains_key(symbol)).collect();
+                if !missing.is_empty() {
+                    if let Ok(stats) = crate::data::quote::fetch_quote_stats(&client, &missing) {
+                        quotes.extend(stats.into_iter().map(|q| (q.symbol.clone(), q)));
+                    }
                 }
-                let filled = search_rows(&results, &quotes, &membership);
-                let weak_c = weak.clone();
-                let seq_c = search_seq_s.clone();
+                let weak = weak.clone();
+                let current_seq = search_seq.clone();
                 let _ = invoke_from_event_loop(move || {
-                    if seq_c.load(Ordering::SeqCst) == seq {
-                        set_search_results(&weak_c.unwrap(), filled);
+                    if current_seq.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    let rows = weak.unwrap().get_search_results();
+                    for (i, mut row) in rows.iter().enumerate() {
+                        let Some(q) = quotes.get(row.symbol.as_str()) else { continue };
+                        if let Some(price) = q.price {
+                            row.price = session::format_price(price).into();
+                        }
+                        if let Some(change) = q.change_abs {
+                            row.change = session::format_change_abs(change, "").into();
+                            row.gain = change > 0.0;
+                        }
+                        if let Some(currency) = &q.currency {
+                            row.currency = currency.as_str().into();
+                        }
+                        rows.set_row_data(i, row);
                     }
                 });
             }
@@ -1780,12 +1971,31 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         tx.send(Request::Refresh(symbols)).ok();
         let selected = app.get_selected_symbol().to_string();
         if !selected.is_empty() {
-            tx.send(Request::Series(selected.clone(), ChartRange::D1)).ok();
+            tx.send(Request::Series(selected.clone(), range_at(app.get_selected_range()))).ok();
             tx.send(Request::News(selected)).ok();
         }
     }
 
     app.run()?;
+    if session_owner.is_some() {
+        let sort = *sort.lock().unwrap();
+        let window = app.window();
+        let size = window.size().to_logical(window.scale_factor());
+        let position = window.position();
+        let state = crate::view_state::ViewState {
+            tabs: tabs.lock().unwrap().clone(),
+            active_tab: app.get_active_tab().max(0) as usize,
+            sort_key: sort.key.index(),
+            sort_ascending: Some(sort.ascending),
+            range: app.get_selected_range().max(0) as usize,
+            show_currency: app.get_show_currency(),
+            size: Some((size.width, size.height)),
+            position: Some((position.x, position.y)),
+        };
+        if let Err(error) = state.save(&session_path) {
+            eprintln!("Couldn't save Stocks view state: {error}");
+        }
+    }
     drop(timer);
     Ok(())
 }
@@ -1797,6 +2007,24 @@ fn copy_to_clipboard(text: &str) {
         }
         let _ = child.wait();
     }
+}
+
+fn open_web_url(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+}
+
+fn show_saved_stories(app: &MainWindow, saved: &crate::data::saved::SavedStories) {
+    let items: Vec<_> = saved.all().iter().map(|story| crate::NewsItem {
+        title: story.title.as_str().into(),
+        publisher: story.publisher.as_str().into(),
+        url: story.url.as_str().into(),
+        ..Default::default()
+    }).collect();
+    app.set_page_news(ModelRc::new(VecModel::from(items)));
 }
 
 fn quote_url(symbol: &str) -> String {

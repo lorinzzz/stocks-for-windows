@@ -33,16 +33,12 @@ component TabItem inherits Rectangle {
         touch.has-hover && touch.mouse-x >= root.width - root.close-zone;
 
     height: 26px;
-    // Text width + 12 left + 8 right + 6 spacing + 16 disc, clamped so short
-    // symbols keep a comfortable target and long ones elide.
-    width: min(max(label.preferred-width + 44px, 96px), 176px);
-
     pill := Rectangle {
         x: 4px;
         y: 1px;
         width: parent.width - 8px;
         height: 24px;
-        border-radius: 7px;
+        border-radius: self.height / 2;
         background: root.is-active ? Theme.elevated-card.brighter(0.22)
             : touch.has-hover ? Theme.elevated-card.transparentize(0.55)
             : transparent;
@@ -54,10 +50,9 @@ component TabItem inherits Rectangle {
         height: 24px;
 
         label := Text {
-            x: 10px;
-            // Reserve the close zone always, so the label does not jump
-            // 9px left when the hover close disc appears.
-            width: parent.width - 38px;
+            // Reserve equal margins so the close disc never shifts the title.
+            x: root.close-zone;
+            width: parent.width - 2 * root.close-zone;
             horizontal-alignment: center;
             text: root.title;
             font-family: Theme.font-text;
@@ -146,20 +141,20 @@ export component Tabs inherits Rectangle {
     // Tab row: 6px padding on each side, 26px tall (24px pill + 1px slack),
     // 6px above and 6px below; the + button is 26px + 8px gap at the right.
     // At 1000px wide the scroller gets 1000 - 6 - 6 - 26 - 8 = 954px.
-    Flickable {
+    Rectangle {
         x: 6px;
         y: 6px;
         width: parent.width - 6px - 6px - 26px - 8px;
         height: 26px;
-        interactive: true;
-        // Flickable clips its content to the viewport by nature (it is not a
-        // Rectangle, so an explicit `clip: true` is rejected by the compiler).
-
-        // content-width is auto-derived from this layout's preferred width,
-        // so the row scrolls only when the tabs actually overflow.
-        tab-row := HorizontalLayout {
-            spacing: 0px;
+        border-radius: self.height / 2;
+        background: Theme.elevated-card.with-alpha(0.55);
+        clip: true;
+        tab-scroll := Flickable {
+            content-width: max(self.width, 112px * root.tabs.length);
+            content-height: self.height;
             for tab[i] in root.tabs : TabItem {
+                width: tab-scroll.content-width / max(1, root.tabs.length);
+                x: self.width * i;
                 tab-data: tab;
                 is-active: i == root.active-tab;
                 is-last: i == root.tabs.length - 1;

@@ -44,58 +44,15 @@ component MoreGlyph inherits Rectangle {
     }
 }
 
-// Right-hand story thumbnail: the decoded image when the feed had one,
-// otherwise a deterministic muted gradient tile with the publisher's initial.
-// Purely visual - it never takes input, so the card TouchArea still owns the
-// whole card.
-component NewsThumb inherits Rectangle {
-    in property <image> thumb;
-    in property <bool> has-thumb;
-    in property <int> tile-index;
-    in property <string> initial;
-    // Keep the length in sync with news::TILE_PALETTE_LEN (Rust picks the
-    // index from the publisher name with a stable hash).
-    private property <[color]> tile-colors: [
-        #4A5A78, #7A5A3C, #4E6B4E, #6A4E72,
-        #7A4A4A, #3F6062, #705A3A, #4A5270
-    ];
-    private property <color> tile-base:
-        root.tile-colors[mod(max(0, root.tile-index), root.tile-colors.length)];
-
-    border-radius: 10px;
-    clip: true;
-    background: @linear-gradient(135deg,
-        root.tile-base 0%,
-        root.tile-base.darker(0.42) 100%);
-
-    if root.has-thumb : Image {
-        width: 100%;
-        height: 100%;
-        source: root.thumb;
-        image-fit: cover;
-    }
-    if !root.has-thumb : Text {
-        width: 100%;
-        height: 100%;
-        text: root.initial;
-        font-family: Theme.font-display;
-        font-size: 30px;
-        font-weight: 800;
-        color: white.with-alpha(0.88);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
 component NewsCard inherits Rectangle {
     in property <string> publisher;
     in property <string> headline;
     in property <string> meta;
     in property <image> thumb;
     in property <bool> has-thumb;
-    in property <int> tile-index;
-    in property <string> tile-initial;
     callback opened();
+    callback action(bool); // true saves or unsaves; false copies the link
+    private property <bool> actions-open;
 
     background: Theme.elevated-card;
     border-radius: 12px;
@@ -112,13 +69,6 @@ component NewsCard inherits Rectangle {
             vertical-stretch: 1;
             spacing: 4px;
 
-            Text {
-                text: "News+";
-                font-family: Theme.font-text;
-                font-size: 13px;
-                font-weight: 800;
-                color: Theme.loss;
-            }
             Text {
                 text: root.publisher.to-uppercase();
                 font-family: Theme.font-text;
@@ -148,26 +98,15 @@ component NewsCard inherits Rectangle {
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
-                // U+2026, not U+22EF: Segoe UI Variable has no glyph for the latter.
-                Text {
-                    text: "…";
-                    font-family: Theme.font-text;
-                    font-size: 14px;
-                    font-weight: 700;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                }
+                Rectangle { width: 28px; height: 18px; }
             }
         }
 
-        // Apple's cards inset a rounded thumbnail on the right, full height.
-        NewsThumb {
+        if root.has-thumb : Rectangle {
             width: 108px;
-            vertical-stretch: 1;
-            thumb: root.thumb;
-            has-thumb: root.has-thumb;
-            tile-index: root.tile-index;
-            initial: root.tile-initial;
+            border-radius: 10px;
+            clip: true;
+            Image { width: 100%; height: 100%; source: root.thumb; image-fit: cover; }
         }
     }
 
@@ -178,6 +117,69 @@ component NewsCard inherits Rectangle {
         height: parent.height;
         mouse-cursor: pointer;
         clicked => { root.opened(); }
+    }
+
+    HorizontalLayout {
+        x: parent.width - self.width - (root.has-thumb ? 130px : 12px);
+        y: parent.height - self.height - 10px;
+        width: self.preferred-width;
+        height: 24px;
+        spacing: 6px;
+        for label[i] in (root.actions-open ? ["Save / Unsave", "Copy Link", "…"] : ["…"]) : TouchArea {
+            width: action-label.preferred-width + 12px;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: label == "…" ? "Story actions" : label;
+            clicked => {
+                if label == "…" { root.actions-open = !root.actions-open; }
+                else { root.actions-open = false; root.action(label == "Save / Unsave"); }
+            }
+            Rectangle {
+                border-radius: 6px;
+                background: parent.has-hover ? Theme.separator : Theme.elevated-card;
+                action-label := Text {
+                    text: label;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-text;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}
+
+export component NewsFeed inherits Flickable {
+    in property <[NewsItem]> news;
+    in property <string> empty-message: "No recent headlines available.";
+    callback opened(string, string, string);
+    callback action(string, string, string, bool);
+
+    min-height: 90px;
+    preferred-height: 120px;
+    vertical-stretch: 2;
+    content-width: self.width;
+    content-height: feed.preferred-height;
+    feed := VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 4px;
+        padding-bottom: 16px;
+        spacing: 10px;
+        if root.news.length == 0 : Text {
+            text: root.empty-message;
+            font-family: Theme.font-text;
+            font-size: 13px;
+            color: Theme.text-secondary;
+        }
+        for item in root.news : NewsCard {
+            publisher: item.publisher;
+            headline: item.title;
+            meta: item.published;
+            thumb: item.thumb;
+            has-thumb: item.has-thumb;
+            opened => { root.opened(item.url, item.title, item.publisher); }
+            action(save) => { root.action(item.url, item.title, item.publisher, save); }
+        }
     }
 }
 
@@ -252,6 +254,9 @@ export component DetailPane inherits Rectangle {
     in property <[NewsItem]> news;
     callback range-selected(int);
     callback news-opened(string, string, string);   // url, title, publisher
+    callback story-action(string, string, string, bool);
+    callback more-data();
+    callback add-earnings-event();
     callback share-clicked();
     callback more-clicked();
 
@@ -275,22 +280,22 @@ export component DetailPane inherits Rectangle {
     private property <int> drag-end-index: -1;
     private property <int> range-start-index: -1;
     private property <int> range-end-index: -1;
-    private property <bool> show-custom-range: false;
+    private property <bool> show-custom-range: root.dragging && root.range-start-index >= 0
+        && root.range-end-index > root.range-start-index;
     pure function index-x(i: int) -> length {
         return 1px + (plot.width - 2px) * max(0, i) / max(1, root.series.length - 1);
     }
 
-    // Snap to whole logical pixels: a 1px hairline at a fractional offset
-    // covers two device rows at partial opacity and renders blurred.
-    pure function snap(v: length) -> length {
-        return round(v / 1px) * 1px;
-    }
     // The bridge emits evenly spaced ticks, with the price ticks ordered low to high.
     pure function tick-x(i: int) -> length {
-        return root.snap(plot.width * i / max(1, root.x-count - 1));
+        return plot.width * i / max(1, root.x-count - 1);
     }
     pure function tick-y(i: int) -> length {
-        return root.snap(plot.height * (1 - i / max(1, root.y-count - 1)));
+        return plot.height * (1 - i / max(1, root.y-count - 1));
+    }
+
+    pure function snap(v: length) -> length {
+        return round(v / 1phx) * 1phx;
     }
 
     private property <bool> hovering: plot-ta.has-hover && root.series.length > 0
@@ -301,8 +306,8 @@ export component DetailPane inherits Rectangle {
 
     // Match path_commands' 2-decimal coordinates in a 100x100 viewbox. Slint
     // insets the fitted path by half the stroke width on each side.
-    private property <length> cross-x: root.snap(1px + (plot.width - 2px)
-        * round(10000 * root.hover-index / max(1, root.series.length - 1)) / 10000);
+    private property <length> cross-x: 1px + (plot.width - 2px)
+        * round(10000 * root.hover-index / max(1, root.series.length - 1)) / 10000;
 
     // point-at takes distance along the line, not candle index. Bisect the
     // monotone x coordinate on Slint's cached path to get the actual drawn y,
@@ -331,7 +336,6 @@ export component DetailPane inherits Rectangle {
 
     VerticalLayout {
         visible: !root.symbol.is-empty;
-
         // The flexible company name yields space to the quote on the right.
         VerticalLayout {
             padding-left: root.inset;
@@ -450,7 +454,10 @@ export component DetailPane inherits Rectangle {
             padding-left: root.inset;
             padding-right: root.inset;
             padding-top: 6px;
-            EarningsBanner { text: root.earnings-text; }
+            EarningsBanner {
+                text: root.earnings-text;
+                add-event => { root.add-earnings-event(); }
+            }
         }
 
         // Share the same strip so the plot never moves when hover begins.
@@ -480,7 +487,7 @@ export component DetailPane inherits Rectangle {
                     range-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
-                            root.show-custom-range = false;
+                            root.dragging = false;
                             root.range-selected(i);
                         }
                     }
@@ -522,13 +529,15 @@ export component DetailPane inherits Rectangle {
                 width: parent.width - 2 * root.inset - root.gutter;
 
                 for i in root.y-count : Rectangle {
-                    y: root.tick-y(i).clamp(0px, plot.height - 1px);
-                    height: 1px;
+                    y: root.snap(plot.absolute-position.y + root.tick-y(i).clamp(0px, plot.height - 1phx))
+                        - plot.absolute-position.y;
+                    height: 1phx;
                     background: root.grid-color;
                 }
                 for i in root.x-count : Rectangle {
-                    x: root.tick-x(i).clamp(0px, plot.width - 1px);
-                    width: 1px;
+                    x: root.snap(plot.absolute-position.x + root.tick-x(i).clamp(0px, plot.width - 1phx))
+                        - plot.absolute-position.x;
+                    width: 1phx;
                     background: root.grid-color;
                 }
 
@@ -607,17 +616,18 @@ export component DetailPane inherits Rectangle {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.drag-start-index = root.hover-index;
                             root.drag-end-index = root.hover-index;
-                            root.dragging = true;
+                            root.range-start-index = root.hover-index;
+                            root.range-end-index = root.hover-index;
+                            root.dragging = root.hover-index >= 0;
                         } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                            root.drag-end-index = root.hover-index;
-                        } else if (ev.kind == PointerEventKind.up && root.dragging) {
-                            root.dragging = false;
-                            root.range-start-index = min(root.drag-start-index, root.drag-end-index);
-                            root.range-end-index = max(root.drag-start-index, root.drag-end-index);
-                            root.show-custom-range = root.range-end-index > root.range-start-index;
-                            if (root.show-custom-range) {
+                            if root.hover-index >= 0 && root.hover-index != root.drag-end-index {
+                                root.drag-end-index = root.hover-index;
+                                root.range-start-index = min(root.drag-start-index, root.drag-end-index);
+                                root.range-end-index = max(root.drag-start-index, root.drag-end-index);
                                 root.custom-range-dragged(root.range-start-index, root.range-end-index);
                             }
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            root.dragging = false;
                         }
                     }
                 }
@@ -675,36 +685,24 @@ export component DetailPane inherits Rectangle {
             }
         }
 
-        Flickable {
-            min-height: 90px;
-            preferred-height: 120px;
-            vertical-stretch: 2;
-            content-width: self.width;
-            content-height: feed.preferred-height;
-            feed := VerticalLayout {
-                padding-left: root.inset;
-                padding-right: root.inset;
-                padding-top: 4px;
-                padding-bottom: 16px;
-                spacing: 10px;
-
-                if root.news.length == 0 : Text {
-                    text: "No recent headlines available.";
-                    font-family: Theme.font-text;
-                    font-size: 13px;
-                    color: Theme.text-secondary;
-                }
-                for item in root.news : NewsCard {
-                    publisher: item.publisher;
-                    headline: item.title;
-                    meta: item.published;
-                    thumb: item.thumb;
-                    has-thumb: item.has-thumb;
-                    tile-index: item.tile-index;
-                    tile-initial: item.tile-initial;
-                    opened => { root.news-opened(item.url, item.title, item.publisher); }
-                }
+        TouchArea {
+            height: 28px;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "See More Data from Yahoo Finance";
+            clicked => { root.more-data(); }
+            Text {
+                x: root.inset;
+                text: "See More Data from Yahoo Finance ›";
+                font-family: Theme.font-text;
+                font-size: 13px;
+                color: Theme.accent;
             }
+        }
+        NewsFeed {
+            news: root.news;
+            opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+            action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
         }
     }
 

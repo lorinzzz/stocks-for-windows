@@ -17,6 +17,15 @@ export global Theme {
     // accent at 18% over panel-bg (spec §3 SelectionFill)
     out property <color> selection-fill: #0E2A45;
 
+    public pure function currency-price(price: string, currency: string) -> string {
+        return price.is-empty || currency.is-empty ? price
+            : currency == "USD" ? "$" + price
+            : currency == "EUR" ? "€" + price
+            : currency == "GBP" ? "£" + price
+            : currency == "JPY" ? "¥" + price
+            : currency + " " + price;
+    }
+
     // Spec §4 typography helpers.
     // Slint 1.19 `font-family` is a single family-name string: no CSS fallback
     // list, no optical-size selection and no font-feature-settings (so `tnum`
