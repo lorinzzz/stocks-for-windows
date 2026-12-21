@@ -444,7 +444,17 @@ fn decode_entities(input: &str) -> String {
 /// Decode one entity at the start of `s` (`s[0] == '&'`), returning the
 /// replacement char and how many bytes were consumed.
 fn decode_one_entity(s: &str) -> Option<(char, usize)> {
-    let window = &s[..s.len().min(12)];
+    // Entity names are ASCII, but the text after `&` can be any UTF-8. Cut at
+    // a character boundary: a fixed byte offset may land inside a multibyte
+    // character and panic.
+    let end = s
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(s.len()))
+        .take_while(|i| *i <= 12)
+        .last()
+        .unwrap_or(0);
+    let window = &s[..end];
     let semi = window.find(';')?;
     let name = &window[1..semi];
 
@@ -868,6 +878,16 @@ mod tests {
         // Unknown or malformed entities are preserved verbatim.
         assert_eq!(decode_entities("AT&T 100% &unknown; &#xZZ;"), "AT&T 100% &unknown; &#xZZ;");
         assert_eq!(decode_entities("plain"), "plain");
+    }
+
+    #[test]
+    fn entity_decode_does_not_split_a_multibyte_character() {
+        // Byte 12 falls inside the 2-byte 'é' (at 11..13): must not panic.
+        assert_eq!(decode_one_entity("&abcdefghijé;"), None);
+        assert_eq!(decode_entities("&abcdefghijé; tail"), "&abcdefghijé; tail");
+        // Ordinary entities still decode from the boundary-safe prefix.
+        assert_eq!(decode_one_entity("&amp;rest"), Some(('&', 5)));
+        assert_eq!(decode_one_entity("&nbsp;"), Some(('\u{00A0}', 6)));
     }
 
     #[test]
