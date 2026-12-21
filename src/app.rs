@@ -12,6 +12,7 @@
 use crate::cli::LaunchArgs;
 use crate::data::news;
 use crate::data::search;
+use crate::data::search_cache::{self, SearchCache};
 use crate::data::session::{self, ChangeMode};
 use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
@@ -22,14 +23,14 @@ use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
     invoke_from_event_loop,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REGULAR_REFRESH_MS: u64 = 60_000;
 const CLOSED_REFRESH_MS: u64 = 300_000;
@@ -49,11 +50,6 @@ struct SearchRequest {
     query: String,
     seq: u64,
 }
-
-const SEARCH_CACHE_LIMIT: usize = 32;
-const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
-
-type SearchCache = VecDeque<(String, Instant, Vec<types::SearchResult>)>;
 
 /// One headline prepared on the quote worker as plain (Send) data. Slint
 /// values - above all `Image` - are built from this on the UI thread only.
@@ -752,7 +748,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // never delay typing.
     let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
     let (search_quotes_tx, search_quotes_rx) = mpsc::channel::<(u64, Vec<String>)>();
-    let search_cache = Arc::new(Mutex::new(SearchCache::new()));
+    // Recent queries survive restarts: the snapshot sits next to
+    // watchlists.json and is seeded before the first keystroke arrives.
+    let search_cache_path = WatchlistStore::path().with_file_name(search_cache::FILE_NAME);
+    let search_cache = Arc::new(Mutex::new(SearchCache::load(search_cache_path)));
     let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
 
     // Dedicated thumbnail worker: downloads run off both the UI thread and
@@ -1269,9 +1268,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 app.set_search_status("".into());
                 return;
             }
-            let cached = search_cache.lock().unwrap().iter()
-                .find(|(key, saved, _)| *key == query && saved.elapsed() < SEARCH_CACHE_TTL)
-                .map(|(_, _, results)| results.clone());
+            let cached = search_cache.lock().unwrap().get(&query);
             let symbols = store_ref_symbols(&store);
             let map = snapshots.lock().unwrap();
             if let Some(results) = cached {
@@ -1903,6 +1900,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let store_s = store.clone();
         let snapshots_s = snapshots.clone();
         let search_seq_s = search_seq.clone();
+        let search_cache_s = search_cache.clone();
         std::thread::spawn(move || {
             let client = search::default_client();
             while let Ok(mut req) = search_rx.recv() {
@@ -1935,10 +1933,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     continue;
                 }
                 {
-                    let mut cache = search_cache.lock().unwrap();
-                    cache.retain(|(key, _, _)| *key != query);
-                    cache.push_front((query, Instant::now(), results.clone()));
-                    cache.truncate(SEARCH_CACHE_LIMIT);
+                    let mut cache = search_cache_s.lock().unwrap();
+                    cache.insert(&query, results.clone());
+                    // At most one write per completed fetch, never per keystroke.
+                    let _ = cache.save_if_dirty();
                 }
                 let weak_c = weak.clone();
                 let seq_c = search_seq_s.clone();
@@ -2051,6 +2049,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     app.run()?;
+    // Flush any cache entry the worker inserted but could not write yet.
+    if let Ok(mut cache) = search_cache.lock() {
+        let _ = cache.save_if_dirty();
+    }
     if session_owner.is_some() {
         let sort = *sort.lock().unwrap();
         let window = app.window();
