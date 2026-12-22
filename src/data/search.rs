@@ -79,10 +79,21 @@ pub fn search_symbols(
     parse_search_body(&body)
 }
 
+/// Connect budget: a dead host must fail fast instead of parking a worker.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Whole-request budget, so a stalled body read cannot block a worker for
+/// minutes. Yahoo normally answers well inside this.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Convenience client for callers that do not already own one.
+///
+/// Shared by search, stats, news thumbnails and the quote-stats worker; the
+/// timeouts keep any one stalled connection from freezing its thread.
 pub fn default_client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default()
 }

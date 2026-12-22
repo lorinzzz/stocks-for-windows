@@ -137,6 +137,9 @@ pub struct WatchlistStore {
     path: PathBuf,
     lists: Vec<Watchlist>,
     current: usize,
+    /// Modification time of `path` at the last load/reload/save. The periodic
+    /// cross-window reload compares against it and skips unchanged files.
+    last_mtime: Option<std::time::SystemTime>,
 }
 
 impl WatchlistStore {
@@ -165,11 +168,13 @@ impl WatchlistStore {
             Some(loaded) => loaded,
             None => (vec![Watchlist::default_my_symbols()], 0),
         };
+        let last_mtime = file_mtime(&path);
 
         let mut store = WatchlistStore {
             path,
             lists,
             current,
+            last_mtime,
         };
         store.normalize();
         store
@@ -444,6 +449,9 @@ impl WatchlistStore {
                 *self = latest;
                 return Err(err);
             }
+            // Our own write moved the file: remember it so the next periodic
+            // reload does not re-read it just to find no change.
+            latest.last_mtime = file_mtime(&latest.path);
         }
         *self = latest;
         Ok(value)
@@ -452,15 +460,26 @@ impl WatchlistStore {
     /// Re-read the latest file after another window edited it, keeping this
     /// window's active list by name. Returns true when the lists changed.
     /// A missing or unreadable file leaves the in-memory store untouched.
+    ///
+    /// The file's modification time is checked first: an untouched file is
+    /// skipped without reading or parsing it (the timer calls this every tick).
     pub fn reload(&mut self) -> bool {
+        let mtime = file_mtime(&self.path);
+        if mtime.is_some() && mtime == self.last_mtime {
+            return false;
+        }
         let Some((lists, current)) = read_persisted(&self.path) else {
             return false;
         };
+        // Record the mtime read BEFORE parsing: if the file changes again
+        // meanwhile, the next reload still sees a difference and re-reads.
+        self.last_mtime = mtime;
         let active_name = self.current().name.clone();
         let mut latest = WatchlistStore {
             path: self.path.clone(),
             lists,
             current,
+            last_mtime: self.last_mtime,
         };
         latest.normalize();
         latest.restore_current_identity(Some(&active_name));
@@ -573,6 +592,14 @@ fn dedupe(symbols: &mut Vec<String>) {
         out.push(trimmed.to_string());
     }
     *symbols = out;
+}
+
+/// Modification time of the watchlist file, if it exists and the platform
+/// reports one. `None` disables the reload shortcut for that call.
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -1490,5 +1517,27 @@ mod tests {
         assert!(window.lists().iter().any(|list| list.name == "Banks"));
         assert!(!window.lists().iter().any(|list| list.name == "Tech"));
         assert!(!window.reload(), "nothing new to reload");
+    }
+
+    #[test]
+    fn reload_tracks_the_file_mtime_and_skips_unchanged_files() {
+        let dir = TempDir::new("mtime");
+        let path = dir.watchlist_file();
+        let mut window = WatchlistStore::with_path(&path);
+        assert_eq!(window.last_mtime, file_mtime(&path), "load records mtime");
+
+        let mut other = WatchlistStore::with_path(&path);
+        other
+            .transact(|latest| latest.new_list("Tech"))
+            .expect("other window writes");
+        assert_ne!(file_mtime(&path), window.last_mtime, "write moved mtime");
+
+        assert!(window.reload(), "changed file is re-read");
+        assert_eq!(
+            window.last_mtime,
+            file_mtime(&path),
+            "reload records the observed mtime"
+        );
+        assert!(!window.reload(), "untouched file is skipped");
     }
 }

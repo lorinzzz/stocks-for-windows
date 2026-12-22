@@ -4,6 +4,8 @@ use chrono::NaiveDate;
 use reqwest::blocking::Client;
 use reqwest::header::{COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // Match the browser user agent in the chart client.
 const BROWSER_USER_AGENT: &str =
@@ -71,10 +73,79 @@ impl From<reqwest::Error> for QuoteError {
     }
 }
 
+/// How long a Yahoo cookie + crumb pair is reused before a fresh handshake.
+/// Short enough that a rotated cookie recovers quickly, long enough that a
+/// batch of refreshes and previews shares one authentication round-trip.
+const AUTH_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+struct YahooAuth {
+    cookie: String,
+    crumb: String,
+    fetched_at: Instant,
+}
+
+/// Cookie + crumb cache shared by every quote-stats caller. Keeping the pair
+/// here means the batched stats call, previews and search enrichment all reuse
+/// one handshake instead of paying for two extra HTTP requests each time.
+#[derive(Debug, Default)]
+struct AuthCache {
+    entry: Option<YahooAuth>,
+}
+
+impl AuthCache {
+    /// The cached pair when it is still inside [`AUTH_TTL`] at `now`.
+    fn get(&self, now: Instant) -> Option<(String, String)> {
+        let entry = self.entry.as_ref()?;
+        (now.saturating_duration_since(entry.fetched_at) < AUTH_TTL)
+            .then(|| (entry.cookie.clone(), entry.crumb.clone()))
+    }
+
+    fn store(&mut self, cookie: String, crumb: String, now: Instant) {
+        self.entry = Some(YahooAuth {
+            cookie,
+            crumb,
+            fetched_at: now,
+        });
+    }
+
+    fn invalidate(&mut self) {
+        self.entry = None;
+    }
+}
+
+fn auth_cache() -> &'static Mutex<AuthCache> {
+    static CACHE: OnceLock<Mutex<AuthCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AuthCache::default()))
+}
+
+/// True when the quote request itself failed because Yahoo rejected the
+/// cookie/crumb pair (expired session, rotated crumb), so a retry with a fresh
+/// handshake can succeed.
+fn is_auth_failure(error: &QuoteError) -> bool {
+    match error {
+        QuoteError::InvalidCrumb => true,
+        QuoteError::Request(error) => matches!(
+            error.status(),
+            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+        ),
+        QuoteError::Api(message) => {
+            let message = message.to_ascii_lowercase();
+            message.contains("crumb") || message.contains("unauthorized")
+        }
+        _ => false,
+    }
+}
+
 /// Fetch the available stats in one batched quote request after obtaining a cookie and crumb.
 ///
 /// Missing symbols are omitted from the returned rows. Match results by `symbol`, since Yahoo
 /// controls the response order.
+///
+/// The cookie/crumb pair is cached for [`AUTH_TTL`]; a request rejected with
+/// an auth error drops the cached pair and retries once with a fresh
+/// handshake. With no cached pair the behavior is unchanged: one handshake
+/// then one quote request.
 pub fn fetch_quote_stats(
     client: &Client,
     symbols: &[String],
@@ -89,6 +160,31 @@ pub fn fetch_quote_stats(
         return Ok(Vec::new());
     }
 
+    let cached = auth_cache().lock().unwrap().get(Instant::now());
+    let had_cached_auth = cached.is_some();
+    let (cookie, crumb) = match cached {
+        Some(auth) => auth,
+        None => fetch_auth(client)?,
+    };
+
+    match request_quote_stats(client, &symbols, &cookie, &crumb) {
+        // Cached credentials were rejected: drop them and retry once with a
+        // fresh handshake. A freshly fetched pair is not retried, so a broken
+        // auth endpoint cannot cause a request loop.
+        Err(error) if is_auth_failure(&error) => {
+            auth_cache().lock().unwrap().invalidate();
+            if !had_cached_auth {
+                return Err(error);
+            }
+            let (cookie, crumb) = fetch_auth(client)?;
+            request_quote_stats(client, &symbols, &cookie, &crumb)
+        }
+        result => result,
+    }
+}
+
+/// Obtain a Yahoo cookie and crumb and cache the pair.
+fn fetch_auth(client: &Client) -> Result<(String, String), QuoteError> {
     // fc.yahoo.com sets the cookie even when its response status is 404.
     let cookie_response = client
         .get(COOKIE_URL)
@@ -121,12 +217,27 @@ pub fn fetch_quote_stats(
         return Err(QuoteError::InvalidCrumb);
     }
 
+    let auth = (cookies, crumb.to_owned());
+    auth_cache()
+        .lock()
+        .unwrap()
+        .store(auth.0.clone(), auth.1.clone(), Instant::now());
+    Ok(auth)
+}
+
+/// One authenticated v7 quote request.
+fn request_quote_stats(
+    client: &Client,
+    symbols: &str,
+    cookie: &str,
+    crumb: &str,
+) -> Result<Vec<QuoteStats>, QuoteError> {
     let body = client
         .get(QUOTE_URL)
         .header(USER_AGENT, BROWSER_USER_AGENT)
-        .header(COOKIE, cookies)
+        .header(COOKIE, cookie)
         .query(&[
-            ("symbols", symbols.as_str()),
+            ("symbols", symbols),
             ("fields", QUOTE_FIELDS),
             ("crumb", crumb),
         ])
@@ -483,6 +594,48 @@ mod tests {
         assert!(fetch_quote_stats(&client, &["  ".into()])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn auth_cache_expires_after_ttl_and_invalidates() {
+        let now = Instant::now();
+        let mut cache = AuthCache::default();
+        assert_eq!(cache.get(now), None, "empty cache");
+
+        cache.store("cookie=1".into(), "crumb1".into(), now);
+        assert_eq!(
+            cache.get(now),
+            Some(("cookie=1".into(), "crumb1".into()))
+        );
+
+        // Still inside the TTL one second before it expires.
+        let just_before = now
+            .checked_add(AUTH_TTL)
+            .and_then(|t| t.checked_sub(Duration::from_secs(1)))
+            .unwrap();
+        assert!(cache.get(just_before).is_some());
+
+        // At the TTL boundary the pair is stale.
+        let at_ttl = now.checked_add(AUTH_TTL).unwrap();
+        assert_eq!(cache.get(at_ttl), None);
+
+        // Re-storing refreshes the timestamp; invalidate drops it.
+        cache.store("cookie=2".into(), "crumb2".into(), at_ttl);
+        assert!(cache.get(at_ttl).is_some());
+        cache.invalidate();
+        assert_eq!(cache.get(at_ttl), None);
+    }
+
+    #[test]
+    fn auth_failures_are_recognized() {
+        assert!(is_auth_failure(&QuoteError::InvalidCrumb));
+        assert!(is_auth_failure(&QuoteError::Api("Invalid Crumb".into())));
+        assert!(is_auth_failure(&QuoteError::Api("Unauthorized".into())));
+        assert!(!is_auth_failure(&QuoteError::Api("delayed quote".into())));
+        assert!(!is_auth_failure(&QuoteError::MissingResult));
+        assert!(!is_auth_failure(&QuoteError::MissingCookie));
+        let json = serde_json::from_str::<Value>("{").unwrap_err();
+        assert!(!is_auth_failure(&QuoteError::Json(json)));
     }
 
     /// Live-network probe (run explicitly with `cargo test live -- --ignored`).

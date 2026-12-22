@@ -23,19 +23,29 @@ use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
     invoke_from_event_loop,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REGULAR_REFRESH_MS: u64 = 60_000;
 const CLOSED_REFRESH_MS: u64 = 300_000;
 const RETRY_REFRESH_MS: u64 = 60_000;
 const TIMER_TICK_MS: u64 = 30_000;
+
+/// Upper bound for the snapshot and quote-stats caches. Symbols outside the
+/// current watchlist (previews, search results) accumulate forever otherwise.
+const CACHE_CAP: usize = 64;
+/// Freshness window for quote stats: Preview reuses entries younger than this
+/// instead of paying another crumb-authenticated round-trip.
+const STATS_TTL: Duration = Duration::from_secs(60);
+/// Headlines change slowly; the worker reuses a feed for this long.
+const NEWS_TTL: Duration = Duration::from_secs(300);
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -45,7 +55,10 @@ enum Request {
     /// Ensure the selected preview has a fresh quote and cached stats.
     Preview(String),
     Series(String, ChartRange),
-    News(String),
+    /// Ticker news (`symbol` non-empty) or the Business News feed (`""`).
+    /// `force` bypasses the worker's short-lived news cache on explicit
+    /// refreshes.
+    News { symbol: String, force: bool },
 }
 
 /// What the detail pane is currently showing. The UI updates this
@@ -109,10 +122,10 @@ fn coalesce_requests(pending: Vec<Request>, focus: &DetailFocus) -> Vec<Request>
                     series = Some((index, request));
                 }
             }
-            Request::News(symbol) if symbol.is_empty() => {
+            Request::News { symbol, .. } if symbol.is_empty() => {
                 business_news = Some((index, request));
             }
-            Request::News(symbol) => {
+            Request::News { symbol, .. } => {
                 if focus.matches_symbol(symbol) {
                     symbol_news = Some((index, request));
                 }
@@ -121,13 +134,16 @@ fn coalesce_requests(pending: Vec<Request>, focus: &DetailFocus) -> Vec<Request>
     }
     // A refresh that includes the selected symbol already fetches its
     // snapshot and stats, and its completion requests a fresh Series for the
-    // current selection, so Preview/Series in the same batch would duplicate
-    // that work. A refresh queued before the selection moved on does not
-    // include it, so those detail requests are kept.
+    // live ranges (1D/1W), so Preview/Series in the same batch would duplicate
+    // that work. Longer ranges are NOT re-requested by a refresh, so their
+    // queued Series is kept. A refresh queued before the selection moved on
+    // does not include it, so those detail requests are kept too.
     if let Some((_, Request::Refresh(symbols))) = &refresh {
         if is_watchlist_symbol(symbols, &focus.symbol) {
             preview = None;
-            series = None;
+            if matches!(focus.range, ChartRange::D1 | ChartRange::W1) {
+                series = None;
+            }
         }
     }
     // Chart work goes first so a stats or news fetch can never delay the
@@ -183,6 +199,177 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded caches
+// ---------------------------------------------------------------------------
+
+fn is_protected(protected: &[String], symbol: &str) -> bool {
+    protected
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(symbol))
+}
+
+/// Symbols a cache must never evict: the selection plus the current
+/// watchlist. Read the store before locking any cache to keep lock order.
+fn protected_symbols(store: &Shared<WatchlistStore>, selected: &str) -> Vec<String> {
+    let mut symbols = store.lock().unwrap().current().symbols.clone();
+    let selected = selected.trim();
+    if !selected.is_empty() && !is_watchlist_symbol(&symbols, selected) {
+        symbols.push(selected.to_owned());
+    }
+    symbols
+}
+
+/// Snapshot map with a bounded eviction order. Reads go through `Deref` to the
+/// plain map so helpers keep their `&HashMap` signatures; inserts record
+/// recency (a re-inserted symbol moves to the back).
+#[derive(Default)]
+struct SnapshotCache {
+    map: HashMap<String, QuoteSnapshot>,
+    /// Oldest first. Approximates LRU: every network result re-inserts.
+    order: VecDeque<String>,
+}
+
+impl SnapshotCache {
+    fn insert(&mut self, symbol: String, quote: QuoteSnapshot) {
+        self.order.retain(|cached| cached != &symbol);
+        self.order.push_back(symbol.clone());
+        self.map.insert(symbol, quote);
+    }
+
+    fn get(&self, symbol: &str) -> Option<&QuoteSnapshot> {
+        self.map.get(symbol)
+    }
+
+    fn get_mut(&mut self, symbol: &str) -> Option<&mut QuoteSnapshot> {
+        self.map.get_mut(symbol)
+    }
+
+    fn contains_key(&self, symbol: &str) -> bool {
+        self.map.contains_key(symbol)
+    }
+
+    fn to_map(&self) -> HashMap<String, QuoteSnapshot> {
+        self.map.clone()
+    }
+
+    /// Drop the oldest entries until at most `cap` remain. Protected symbols
+    /// are never evicted; when only protected ones are left the map may stay
+    /// above the cap.
+    fn prune(&mut self, cap: usize, protected: impl Fn(&str) -> bool) {
+        while self.map.len() > cap {
+            let Some(index) = self.order.iter().position(|symbol| !protected(symbol)) else {
+                break;
+            };
+            if let Some(symbol) = self.order.remove(index) {
+                self.map.remove(&symbol);
+            }
+        }
+    }
+}
+
+impl Deref for SnapshotCache {
+    type Target = HashMap<String, QuoteSnapshot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+/// One cached stats row with the timestamps for the TTL and LRU policies.
+struct StatsEntry {
+    stats: crate::data::quote::QuoteStats,
+    fetched: Instant,
+    last_used: Instant,
+}
+
+/// Quote-stats map with a short freshness TTL and a bounded LRU cap. Display
+/// reads may show stale entries; only `get_fresh` gates refetching.
+#[derive(Default)]
+struct StatsCache {
+    entries: HashMap<String, StatsEntry>,
+}
+
+impl StatsCache {
+    fn get(&mut self, symbol: &str, now: Instant) -> Option<&crate::data::quote::QuoteStats> {
+        let entry = self.entries.get_mut(symbol)?;
+        entry.last_used = now;
+        Some(&entry.stats)
+    }
+
+    /// Cached stats only when younger than [`STATS_TTL`].
+    fn get_fresh(
+        &mut self,
+        symbol: &str,
+        now: Instant,
+    ) -> Option<&crate::data::quote::QuoteStats> {
+        let fresh = self
+            .entries
+            .get(symbol)
+            .is_some_and(|entry| now.saturating_duration_since(entry.fetched) < STATS_TTL);
+        if fresh {
+            self.get(symbol, now)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: &str, stats: crate::data::quote::QuoteStats, now: Instant) {
+        self.entries.insert(
+            key.to_owned(),
+            StatsEntry {
+                stats,
+                fetched: now,
+                last_used: now,
+            },
+        );
+    }
+
+    /// Drop least-recently-used entries above the cap, never protected ones.
+    fn prune(&mut self, cap: usize, protected: impl Fn(&str) -> bool) {
+        while self.entries.len() > cap {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(symbol, _)| !protected(symbol))
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(symbol, _)| symbol.clone());
+            match victim {
+                Some(symbol) => {
+                    self.entries.remove(&symbol);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Worker-local headline cache: keyed by symbol (`""` = Business News) and
+/// expired on read. Failures come back as empty feeds and are never stored.
+#[derive(Default)]
+struct NewsCache {
+    entries: HashMap<String, (Vec<news::NewsItem>, Instant)>,
+}
+
+impl NewsCache {
+    fn get(&mut self, key: &str, now: Instant) -> Option<Vec<news::NewsItem>> {
+        self.entries
+            .retain(|_, (_, fetched)| now.saturating_duration_since(*fetched) < NEWS_TTL);
+        self.entries.get(key).map(|(items, _)| items.clone())
+    }
+
+    fn insert(&mut self, key: &str, items: &[news::NewsItem], now: Instant) {
+        if items.is_empty() {
+            return;
+        }
+        self.entries.insert(key.to_owned(), (items.to_vec(), now));
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
 }
 
 fn range_at(index: i32) -> ChartRange {
@@ -253,12 +440,12 @@ fn placeholder_row(symbol: &str) -> RowPrepared {
 /// Rows in DISPLAY order: the current watchlist's saved order arranged by the
 /// active display sort. `WatchlistStore` itself is never reordered here.
 fn build_rows(
-    store: &WatchlistStore,
+    symbols: &[String],
     snapshots: &HashMap<String, QuoteSnapshot>,
     mode: ChangeMode,
     sort: SortState,
 ) -> Vec<RowPrepared> {
-    sort_symbols(&store.current().symbols, sort, snapshots)
+    sort_symbols(symbols, sort, snapshots)
         .iter()
         .map(|sym| {
             snapshots
@@ -292,7 +479,7 @@ struct SeriesPrepared {
 /// worker: exchange UTC offset for labels and the previous REGULAR close for
 /// the 1D dotted baseline. A missing/zero/non-finite close becomes `None`.
 fn series_context(
-    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    snapshots: &Shared<SnapshotCache>,
     symbol: &str,
 ) -> (Option<i32>, Option<f64>) {
     let map = snapshots.lock().unwrap();
@@ -732,8 +919,8 @@ fn clear_chart(app: &MainWindow) {
 
 fn show_symbol(
     app: &MainWindow,
-    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
-    quote_stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+    snapshots: &Shared<SnapshotCache>,
+    quote_stats: &Shared<StatsCache>,
     focus: &Shared<DetailFocus>,
     tx: &Sender<Request>,
     symbol: &str,
@@ -766,7 +953,11 @@ fn show_symbol(
     if !symbol.is_empty() {
         tx.send(Request::Preview(symbol.to_owned())).ok();
         tx.send(Request::Series(symbol.to_owned(), range)).ok();
-        tx.send(Request::News(symbol.to_owned())).ok();
+        tx.send(Request::News {
+            symbol: symbol.to_owned(),
+            force: false,
+        })
+        .ok();
     }
 }
 
@@ -850,15 +1041,15 @@ fn stats_model(stats: Option<&crate::data::quote::QuoteStats>) -> ModelRc<StatIt
 fn apply_cached_stats(
     app: &MainWindow,
     symbol: &str,
-    stats: &Shared<HashMap<String, crate::data::quote::QuoteStats>>,
+    stats: &Shared<StatsCache>,
 ) {
     let (model, earnings) = {
-        let map = stats.lock().unwrap();
-        let earnings = map
-            .get(symbol)
+        let mut map = stats.lock().unwrap();
+        let entry = map.get(symbol, Instant::now());
+        let earnings = entry
             .and_then(|q| q.earnings_date.as_deref())
             .map(str::to_owned);
-        (stats_model(map.get(symbol)), earnings)
+        (stats_model(entry), earnings)
     };
     app.set_detail_stats(model);
     let today = chrono::Utc::now().date_naive();
@@ -871,21 +1062,25 @@ fn apply_cached_stats(
 /// Module-level so every watchlist handler (including row removal and the
 /// membership dialog) can apply store changes immediately instead of waiting
 /// for the next refresh tick.
+///
+/// Everything needed is copied under the individual locks and built after
+/// they are released, so a slow row build never blocks the quote worker.
 fn rebuild_rows(
     app: &MainWindow,
     store: &Shared<WatchlistStore>,
-    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    snapshots: &Shared<SnapshotCache>,
     change_mode: &Shared<ChangeMode>,
     sort: &Shared<SortState>,
 ) {
-    let st = store.lock().unwrap();
+    let (name, symbols) = {
+        let st = store.lock().unwrap();
+        (st.current().name.clone(), st.current().symbols.clone())
+    };
+    let map = snapshots.lock().unwrap().to_map();
     let mode = *change_mode.lock().unwrap();
     let sort_state = *sort.lock().unwrap();
-    let map = snapshots.lock().unwrap();
-    let prepared = build_rows(&st, &map, mode, sort_state);
-    app.set_watchlist_name(st.current().name.clone().into());
-    drop(map);
-    drop(st);
+    let prepared = build_rows(&symbols, &map, mode, sort_state);
+    app.set_watchlist_name(name.into());
     set_rows(app, prepared);
 }
 
@@ -893,7 +1088,7 @@ fn rebuild_rows(
 fn reload_watchlist(
     app: &MainWindow,
     store: &Shared<WatchlistStore>,
-    snapshots: &Shared<HashMap<String, QuoteSnapshot>>,
+    snapshots: &Shared<SnapshotCache>,
     change_mode: &Shared<ChangeMode>,
     sort: &Shared<SortState>,
 ) {
@@ -999,10 +1194,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // membership dialog targets list 0 (the global union) instead.
     let pending_removal_list: Shared<usize> = Arc::new(Mutex::new(0));
     let client = Arc::new(YahooClient::new());
-    let snapshots: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(HashMap::new()));
+    let snapshots: Shared<SnapshotCache> = Arc::new(Mutex::new(SnapshotCache::default()));
     // Per-symbol quote stats (crumb endpoint) for the detail stats grid.
-    let quote_stats: Shared<HashMap<String, crate::data::quote::QuoteStats>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let quote_stats: Shared<StatsCache> = Arc::new(Mutex::new(StatsCache::default()));
     // Global watchlist change display mode (FW2-D: cycles on badge click).
     let change_mode: Shared<ChangeMode> = Arc::new(Mutex::new(session.change_mode));
     // Display sort for the current watchlist ("View > Sort Watchlist By").
@@ -1129,7 +1323,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         if let Some(sym) = st.current().symbols.first() {
             app.set_selected_symbol(sym.as_str().into());
         }
-        let prepared = build_rows(&st, &HashMap::new(), session.change_mode, *sort.lock().unwrap());
+        let prepared = build_rows(
+            &st.current().symbols,
+            &HashMap::new(),
+            session.change_mode,
+            *sort.lock().unwrap(),
+        );
         set_rows(&app, prepared);
         let initial = launch
             .symbol
@@ -1354,7 +1553,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let symbol = weak.unwrap().get_selected_symbol();
             let Some(symbol) = crate::cli::normalize_symbol(&symbol) else { return };
             let now = chrono::Utc::now();
-            let date = stats.lock().unwrap().get(&symbol)
+            let date = stats
+                .lock()
+                .unwrap()
+                .get(&symbol, Instant::now())
                 .and_then(|quote| quote.earnings_date.as_deref())
                 .and_then(|date| crate::data::quote::upcoming_earnings_date(date.trim(), now.date_naive()));
             let Some(date) = date else { return };
@@ -1383,7 +1585,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             app.set_news_page(page);
             if page == 1 {
                 app.set_page_news(ModelRc::default());
-                tx.send(Request::News(String::new())).ok();
+                // Reopening the page is an explicit refresh: bypass the cache.
+                tx.send(Request::News {
+                    symbol: String::new(),
+                    force: true,
+                })
+                .ok();
             } else if page == 2 {
                 // Another window may have saved or removed a story meanwhile.
                 if let Some(path) = &saved_path {
@@ -2237,6 +2444,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let focus_w = focus.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
+        let mut news_cache = NewsCache::default();
         while let Ok(req) = rx.recv() {
             // Drain everything already queued and drop superseded detail work
             // before spending any network calls on it.
@@ -2253,7 +2461,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // if selection changed while this request was queued.
                         let selected = focus_w.lock().unwrap().symbol.clone();
                         let symbols = refresh_symbols_with_selected(symbols, &selected);
-                        let (mut snaps, _failed) = match client.fetch_snapshots(&symbols) {
+                        let (snaps, _failed) = match client.fetch_snapshots(&symbols) {
                             Ok(fetched) => fetched,
                             // A network failure says nothing about the market
                             // session; keep the last known status and retry soon
@@ -2279,6 +2487,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         *last_refresh_w.lock().unwrap() = (now_ms(), interval);
 
                         let weak = weak.clone();
+                        let weak_stats = weak.clone();
                         let snapshots_c = snapshots_w.clone();
                         let store_c = store_w.clone();
                         let mode_c = mode_w.clone();
@@ -2296,80 +2505,132 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         } else {
                             "Market Closed"
                         };
-                        // One batched crumb-auth quote call per refresh feeds the
-                        // stats grid (FW2-F). Failures are non-fatal.
-                        if let Ok(stats) =
-                            crate::data::quote::fetch_quote_stats(&search_client, &symbols)
-                        {
-                            let mut map = quote_stats_w.lock().unwrap();
-                            for s in stats {
-                                map.insert(s.symbol.clone(), s);
-                            }
-                        }
-                        {
-                            let stats = quote_stats_w.lock().unwrap();
-                            for snap in &mut snaps {
-                                snap.market_cap = stats.get(&snap.symbol).and_then(|q| q.market_cap);
-                            }
-                        }
+                        // Publish quotes, rows and the chart FIRST: the stats
+                        // call below needs crumb auth and must never delay them.
                         let _ = invoke_from_event_loop(move || {
                             let app = weak.unwrap();
                             app.set_market_status(market_status.into());
+                            let protected =
+                                protected_symbols(&store_c, &app.get_selected_symbol());
                             {
                                 let mut map = snapshots_c.lock().unwrap();
                                 for s in &snaps {
                                     map.insert(s.symbol.clone(), s.clone());
                                 }
+                                map.prune(CACHE_CAP, |symbol| is_protected(&protected, symbol));
                             }
                             // Rows follow the DISPLAY order (manual order plus the
                             // active sort); selection is re-derived by symbol.
-                            let st = store_c.lock().unwrap();
-                            let map = snapshots_c.lock().unwrap();
-                            let mode = *mode_c.lock().unwrap();
-                            let sort_state = *sort_c.lock().unwrap();
-                            let prepared = build_rows(&st, &map, mode, sort_state);
-                            drop(map);
-                            drop(st);
-                            set_rows(&app, prepared);
+                            rebuild_rows(&app, &store_c, &snapshots_c, &mode_c, &sort_c);
                             let selected = app.get_selected_symbol().to_string();
                             if !selected.is_empty() {
-                                let map = snapshots_c.lock().unwrap();
-                                if let Some(q) = map.get(&selected) {
-                                    let q = q.clone();
-                                    drop(map);
+                                if let Some(q) =
+                                    snapshots_c.lock().unwrap().get(&selected).cloned()
+                                {
                                     update_detail_header(&app, &q);
-                                } else {
-                                    drop(map);
                                 }
                                 apply_cached_stats(&app, &selected, &quote_stats_c);
                                 let range = range_at(app.get_selected_range());
-                                // Keep the intraday chart live with the quotes.
-                                tx_c.send(Request::Series(selected, range)).ok();
+                                // Keep the live ranges in step with the quotes;
+                                // longer ranges reload on selection/range change.
+                                if matches!(range, ChartRange::D1 | ChartRange::W1) {
+                                    tx_c.send(Request::Series(selected, range)).ok();
+                                }
                             }
                         });
+
+                        // One batched crumb-auth quote call per refresh feeds the
+                        // stats grid (FW2-F). Failures are non-fatal and run after
+                        // the rows are already on screen.
+                        if let Ok(stats) =
+                            crate::data::quote::fetch_quote_stats(&search_client, &symbols)
+                        {
+                            let now = Instant::now();
+                            let market_caps: Vec<(String, Option<f64>)> = stats
+                                .iter()
+                                .map(|s| (s.symbol.clone(), s.market_cap))
+                                .collect();
+                            let weak = weak_stats.clone();
+                            let snapshots_c = snapshots_w.clone();
+                            let store_c = store_w.clone();
+                            let mode_c = mode_w.clone();
+                            let sort_c = sort_w.clone();
+                            let quote_stats_c = quote_stats_w.clone();
+                            let _ = invoke_from_event_loop(move || {
+                                let app = weak.unwrap();
+                                let protected =
+                                    protected_symbols(&store_c, &app.get_selected_symbol());
+                                {
+                                    let mut map = quote_stats_c.lock().unwrap();
+                                    for s in stats {
+                                        let symbol = s.symbol.clone();
+                                        map.insert(&symbol, s, now);
+                                    }
+                                    map.prune(CACHE_CAP, |symbol| {
+                                        is_protected(&protected, symbol)
+                                    });
+                                }
+                                // Market cap also feeds the column and its sort:
+                                // fold it into the cached snapshots, then repaint.
+                                {
+                                    let mut map = snapshots_c.lock().unwrap();
+                                    for (symbol, market_cap) in &market_caps {
+                                        if let Some(snapshot) = map.get_mut(symbol) {
+                                            snapshot.market_cap = *market_cap;
+                                        }
+                                    }
+                                }
+                                rebuild_rows(&app, &store_c, &snapshots_c, &mode_c, &sort_c);
+                                let selected = app.get_selected_symbol().to_string();
+                                if !selected.is_empty()
+                                    && market_caps
+                                        .iter()
+                                        .any(|(s, _)| s.eq_ignore_ascii_case(&selected))
+                                {
+                                    apply_cached_stats(&app, &selected, &quote_stats_c);
+                                }
+                            });
+                        }
                     }
                     Request::Preview(symbol) => {
                         if !focus_w.lock().unwrap().matches_symbol(&symbol) {
                             continue;
                         }
-                        // Always refresh the selected symbol's stats: a preview
-                        // outside the watchlist must not keep stale values.
-                        let mut stats = None;
-                        if let Ok(fetched) = crate::data::quote::fetch_quote_stats(
-                            &search_client,
-                            std::slice::from_ref(&symbol),
-                        ) {
-                            if let Some(q) = fetched
-                                .into_iter()
-                                .find(|q| q.symbol.eq_ignore_ascii_case(&symbol))
-                            {
-                                let mut map = quote_stats_w.lock().unwrap();
-                                map.insert(symbol.clone(), q.clone());
-                                if q.symbol != symbol {
-                                    map.insert(q.symbol.clone(), q.clone());
+                        // Reuse recent stats instead of refetching on every
+                        // preview; the periodic refresh keeps the selected
+                        // symbol's entry current. Only a stale/missing entry
+                        // costs a crumb-authenticated request.
+                        let now = Instant::now();
+                        let mut stats = quote_stats_w
+                            .lock()
+                            .unwrap()
+                            .get_fresh(&symbol, now)
+                            .cloned();
+                        if stats.is_none() {
+                            if let Ok(fetched) = crate::data::quote::fetch_quote_stats(
+                                &search_client,
+                                std::slice::from_ref(&symbol),
+                            ) {
+                                if let Some(q) = fetched
+                                    .into_iter()
+                                    .find(|q| q.symbol.eq_ignore_ascii_case(&symbol))
+                                {
+                                    let now = Instant::now();
+                                    // Protect the CURRENT selection: it may have
+                                    // moved on while the request was in flight.
+                                    let selected = focus_w.lock().unwrap().symbol.clone();
+                                    let protected = protected_symbols(&store_w, &selected);
+                                    let mut map = quote_stats_w.lock().unwrap();
+                                    map.insert(&q.symbol, q.clone(), now);
+                                    if q.symbol != symbol {
+                                        map.insert(&symbol, q.clone(), now);
+                                    }
+                                    map.prune(CACHE_CAP, |cached| {
+                                        is_protected(&protected, cached)
+                                    });
+                                    drop(map);
+                                    stats = Some(q);
                                 }
-                                drop(map);
-                                stats = Some(q);
                             }
                         }
                         // Selection moved on while stats were in flight: don't
@@ -2393,7 +2654,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                     q.market_cap = s.market_cap;
                                 }
                             }
-                            snapshots_w.lock().unwrap().insert(symbol.clone(), q.clone());
+                            let protected = protected_symbols(&store_w, &symbol);
+                            let mut map = snapshots_w.lock().unwrap();
+                            map.insert(symbol.clone(), q.clone());
+                            map.prune(CACHE_CAP, |cached| is_protected(&protected, cached));
                         }
                         let quote_for_ui = quote.clone();
                         let weak_p = weak.clone();
@@ -2442,7 +2706,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 client.fetch_snapshots(std::slice::from_ref(&symbol))
                             {
                                 if let Some(quote) = quotes.into_iter().next() {
-                                    snapshots_w.lock().unwrap().insert(symbol.clone(), quote.clone());
+                                    let protected = protected_symbols(&store_w, &symbol);
+                                    {
+                                        let mut map = snapshots_w.lock().unwrap();
+                                        map.insert(symbol.clone(), quote.clone());
+                                        map.prune(CACHE_CAP, |cached| {
+                                            is_protected(&protected, cached)
+                                        });
+                                    }
                                     let weak = weak.clone();
                                     let ui_symbol = symbol.clone();
                                     let _ = invoke_from_event_loop(move || {
@@ -2461,15 +2732,30 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             }
                         }
                     }
-                    Request::News(symbol) => {
+                    Request::News { symbol, force } => {
                         let business = symbol.is_empty();
                         if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
                             continue;
                         }
-                        let items = if business {
-                            news::fetch_business_news(&search_client)
-                        } else {
-                            news::fetch_news(&search_client, &symbol)
+                        // Explicit refreshes drop the cached feed; otherwise a
+                        // recent fetch is reused for a few minutes.
+                        let now = Instant::now();
+                        if force {
+                            news_cache.remove(&symbol);
+                        }
+                        let items = match news_cache.get(&symbol, now) {
+                            Some(items) => items,
+                            None => {
+                                let items = if business {
+                                    news::fetch_business_news(&search_client)
+                                } else {
+                                    news::fetch_news(&search_client, &symbol)
+                                };
+                                // Empty feeds mean a failure (or no news) and
+                                // are never cached, so they are retried.
+                                news_cache.insert(&symbol, &items, now);
+                                items
+                            }
                         };
                         if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
                             continue;
@@ -2556,8 +2842,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 {
                     let mut cache = search_cache_s.lock().unwrap();
                     cache.insert(&query, results.clone());
-                    // At most one write per completed fetch, never per keystroke.
-                    let _ = cache.save_if_dirty();
+                    // At most one write per completed fetch, never per keystroke,
+                    // and throttled so a burst of fetches writes once.
+                    let _ = cache.save_if_dirty_throttled(search_cache::MIN_SAVE_INTERVAL);
                 }
                 let weak_c = weak.clone();
                 let seq_c = search_seq_s.clone();
@@ -2585,6 +2872,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         let search_seq = search_seq.clone();
         let quote_stats = quote_stats.clone();
+        let store = store.clone();
+        let focus = focus.clone();
         std::thread::spawn(move || {
             let client = search::default_client();
             while let Ok(job) = search_quotes_rx.recv() {
@@ -2593,19 +2882,24 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     continue;
                 }
                 let mut quotes: HashMap<_, _> = {
-                    let cached = quote_stats.lock().unwrap();
+                    let now = Instant::now();
+                    let mut cached = quote_stats.lock().unwrap();
                     symbols.iter().filter_map(|symbol| {
-                        cached.get(symbol).cloned().map(|q| (symbol.clone(), q))
+                        cached.get(symbol, now).cloned().map(|q| (symbol.clone(), q))
                     }).collect()
                 };
                 let missing: Vec<_> = symbols.into_iter().filter(|symbol| !quotes.contains_key(symbol)).collect();
                 if !missing.is_empty() {
                     if let Ok(stats) = crate::data::quote::fetch_quote_stats(&client, &missing) {
+                        let selected = focus.lock().unwrap().symbol.clone();
+                        let protected = protected_symbols(&store, &selected);
+                        let now = Instant::now();
                         {
                             let mut cached = quote_stats.lock().unwrap();
                             for q in &stats {
-                                cached.insert(q.symbol.clone(), q.clone());
+                                cached.insert(&q.symbol, q.clone(), now);
                             }
+                            cached.prune(CACHE_CAP, |symbol| is_protected(&protected, symbol));
                         }
                         quotes.extend(stats.into_iter().map(|q| (q.symbol.clone(), q)));
                     }
@@ -2678,7 +2972,11 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let selected = app.get_selected_symbol().to_string();
         if !selected.is_empty() {
             tx.send(Request::Series(selected.clone(), range_at(app.get_selected_range()))).ok();
-            tx.send(Request::News(selected)).ok();
+            tx.send(Request::News {
+                symbol: selected,
+                force: false,
+            })
+            .ok();
         }
     }
 
@@ -2790,6 +3088,13 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn news(symbol: &str) -> Request {
+        Request::News {
+            symbol: symbol.into(),
+            force: false,
+        }
+    }
 
     fn scratch_store(tag: &str) -> (PathBuf, WatchlistStore) {
         let dir = std::env::temp_dir().join(format!(
@@ -2927,14 +3232,14 @@ mod tests {
 
     #[test]
     fn series_context_reads_offset_and_usable_previous_close() {
-        let mut snapshots = HashMap::new();
+        let mut snapshots = SnapshotCache::default();
         let mut quote = QuoteSnapshot {
             gmtoffset_sec: -14_400,
             regular_prev_close: 326.57,
             ..Default::default()
         };
         snapshots.insert("AAPL".to_string(), quote.clone());
-        let shared: Shared<HashMap<String, QuoteSnapshot>> = Arc::new(Mutex::new(snapshots));
+        let shared: Shared<SnapshotCache> = Arc::new(Mutex::new(snapshots));
         assert_eq!(series_context(&shared, "AAPL"), (Some(-14_400), Some(326.57)));
         assert_eq!(series_context(&shared, "MSFT"), (None, None));
         quote.regular_prev_close = 0.0;
@@ -3057,12 +3362,12 @@ mod tests {
         let pending = vec![
             Request::Preview("AAPL".into()),
             Request::Series("AAPL".into(), ChartRange::D1),
-            Request::News("AAPL".into()),
+            news("AAPL"),
             Request::Preview("NVDA".into()),
             Request::Series("NVDA".into(), ChartRange::M1),
-            Request::News("NVDA".into()),
+            news("NVDA"),
             Request::Series("NVDA".into(), ChartRange::D1),
-            Request::News(String::new()),
+            news(""),
         ];
         let kept = coalesce_requests(pending, &focus);
         assert_eq!(
@@ -3070,8 +3375,8 @@ mod tests {
             vec![
                 Request::Series("NVDA".into(), ChartRange::D1),
                 Request::Preview("NVDA".into()),
-                Request::News("NVDA".into()),
-                Request::News(String::new()),
+                news("NVDA"),
+                news(""),
             ]
         );
     }
@@ -3086,8 +3391,8 @@ mod tests {
             Request::Refresh(syms(&["AAPL"])),
             Request::Preview("NVDA".into()),
             Request::Series("NVDA".into(), ChartRange::D1),
-            Request::News("NVDA".into()),
-            Request::News(String::new()),
+            news("NVDA"),
+            news(""),
             Request::Refresh(syms(&["MSFT", "NVDA"])),
         ];
         let kept = coalesce_requests(pending, &focus);
@@ -3095,8 +3400,8 @@ mod tests {
             kept,
             vec![
                 Request::Refresh(syms(&["MSFT", "NVDA"])),
-                Request::News("NVDA".into()),
-                Request::News(String::new()),
+                news("NVDA"),
+                news(""),
             ]
         );
     }
@@ -3111,7 +3416,7 @@ mod tests {
             Request::Refresh(syms(&["AAPL"])),
             Request::Preview("NVDA".into()),
             Request::Series("NVDA".into(), ChartRange::D1),
-            Request::News("NVDA".into()),
+            news("NVDA"),
         ];
         let kept = coalesce_requests(pending, &focus);
         assert_eq!(
@@ -3120,7 +3425,29 @@ mod tests {
                 Request::Refresh(syms(&["AAPL"])),
                 Request::Series("NVDA".into(), ChartRange::D1),
                 Request::Preview("NVDA".into()),
-                Request::News("NVDA".into()),
+                news("NVDA"),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_long_range_series_next_to_a_refresh() {
+        let focus = DetailFocus {
+            symbol: "NVDA".into(),
+            range: ChartRange::M1,
+        };
+        let pending = vec![
+            Request::Refresh(syms(&["MSFT", "NVDA"])),
+            Request::Series("NVDA".into(), ChartRange::M1),
+        ];
+        let kept = coalesce_requests(pending, &focus);
+        // A refresh only re-requests 1D/1W series, so the long-range chart
+        // request must survive (it is the only thing that will load it).
+        assert_eq!(
+            kept,
+            vec![
+                Request::Refresh(syms(&["MSFT", "NVDA"])),
+                Request::Series("NVDA".into(), ChartRange::M1),
             ]
         );
     }
@@ -3164,5 +3491,110 @@ mod tests {
         assert!(disk.contains("https://b"));
         assert_eq!(window_b.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stats_for(symbol: &str, market_cap: f64) -> crate::data::quote::QuoteStats {
+        crate::data::quote::QuoteStats {
+            symbol: symbol.into(),
+            open: None,
+            day_high: None,
+            day_low: None,
+            volume: None,
+            pe_ratio: None,
+            market_cap: Some(market_cap),
+            avg_vol_3m: None,
+            fifty_two_week_high: None,
+            fifty_two_week_low: None,
+            yield_pct: None,
+            beta: None,
+            eps: None,
+            price: None,
+            change_abs: None,
+            currency: None,
+            earnings_date: None,
+        }
+    }
+
+    fn snapshot(symbol: &str) -> QuoteSnapshot {
+        QuoteSnapshot {
+            symbol: symbol.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn snapshot_cache_prunes_oldest_but_keeps_protected() {
+        let mut cache = SnapshotCache::default();
+        for symbol in ["A", "B", "C", "D"] {
+            cache.insert(symbol.into(), snapshot(symbol));
+        }
+        let protected = vec!["A".to_string()];
+        cache.prune(2, |symbol| is_protected(&protected, symbol));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("A"), "protected symbol survives");
+        assert!(cache.contains_key("D"), "newest unprotected survives");
+        assert!(!cache.contains_key("B") && !cache.contains_key("C"));
+
+        // A re-insert moves the symbol to the back, so it is no longer oldest.
+        cache.insert("B".into(), snapshot("B"));
+        cache.prune(2, |symbol| is_protected(&protected, symbol));
+        assert!(cache.contains_key("B"));
+        assert!(!cache.contains_key("D"));
+
+        // When everything left is protected the cap yields to correctness.
+        cache.prune(0, |_| true);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn stats_cache_reuses_only_fresh_entries_and_prunes_lru() {
+        let now = Instant::now();
+        let mut cache = StatsCache::default();
+        cache.insert("AAPL", stats_for("AAPL", 1.0), now);
+
+        let just_before = now.checked_add(STATS_TTL).unwrap() - Duration::from_secs(1);
+        assert!(cache.get_fresh("AAPL", just_before).is_some());
+        let at_ttl = now.checked_add(STATS_TTL).unwrap();
+        assert!(cache.get_fresh("AAPL", at_ttl).is_none(), "TTL expired");
+        assert!(cache.get("AAPL", at_ttl).is_some(), "stale entry still displays");
+
+        // LRU: MSFT was read later than NVDA, so NVDA goes first.
+        cache.insert("MSFT", stats_for("MSFT", 2.0), now);
+        cache.insert("NVDA", stats_for("NVDA", 3.0), now);
+        cache.get("MSFT", now + Duration::from_secs(1));
+        cache.prune(2, |symbol| symbol == "AAPL");
+        assert!(cache.get("AAPL", now).is_some(), "protected never evicted");
+        assert!(cache.get("MSFT", now).is_some());
+        assert!(cache.get("NVDA", now).is_none());
+    }
+
+    #[test]
+    fn news_cache_expires_and_never_stores_failures() {
+        let now = Instant::now();
+        let item = |title: &str| news::NewsItem {
+            title: title.into(),
+            publisher: String::new(),
+            published: String::new(),
+            url: String::new(),
+            image: None,
+        };
+        let mut cache = NewsCache::default();
+
+        // An empty feed is a failure (or no news): not cached.
+        cache.insert("AAPL", &[], now);
+        assert!(cache.get("AAPL", now).is_none());
+
+        cache.insert("AAPL", &[item("Headline")], now);
+        let just_before = now.checked_add(NEWS_TTL).unwrap() - Duration::from_secs(1);
+        assert_eq!(cache.get("AAPL", just_before).unwrap().len(), 1);
+        let at_ttl = now.checked_add(NEWS_TTL).unwrap();
+        assert!(cache.get("AAPL", at_ttl).is_none(), "expired");
+
+        // The business feed uses "" as its key and can be dropped for an
+        // explicit refresh.
+        cache.insert("", &[item("Market")], now);
+        assert!(cache.get("", now).is_some());
+        cache.remove("");
+        assert!(cache.get("", now).is_none());
     }
 }

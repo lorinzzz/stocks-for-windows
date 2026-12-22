@@ -47,6 +47,11 @@ pub const MAX_RESULTS_PER_QUERY: usize = 8;
 /// How long a cached query stays usable.
 pub const TTL: Duration = Duration::from_secs(300);
 
+/// Minimum spacing between background snapshot writes. The worker inserts at
+/// most one entry per completed fetch; this throttles bursts of fetches while
+/// keeping the exit-path flush unthrottled.
+pub const MIN_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Largest file we are willing to read back. A full cache is ~30 KiB; anything
 /// far beyond that is not ours and is ignored rather than parsed.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -67,6 +72,8 @@ pub struct SearchCache {
     entries: VecDeque<Entry>,
     /// Set when an insert changed the contents; cleared by a successful save.
     dirty: bool,
+    /// When the last successful save happened (throttles background writes).
+    last_save: Option<Instant>,
 }
 
 impl SearchCache {
@@ -79,6 +86,7 @@ impl SearchCache {
             path,
             entries,
             dirty: false,
+            last_save: None,
         }
     }
 
@@ -120,7 +128,20 @@ impl SearchCache {
         }
         self.save()?;
         self.dirty = false;
+        self.last_save = Some(Instant::now());
         Ok(true)
+    }
+
+    /// Like [`Self::save_if_dirty`], but writes at most once per
+    /// `min_interval`. A skipped write keeps the dirty flag, so the
+    /// unthrottled call on the exit path still flushes the newest entry.
+    pub fn save_if_dirty_throttled(&mut self, min_interval: Duration) -> io::Result<bool> {
+        if let Some(last) = self.last_save {
+            if last.elapsed() < min_interval {
+                return Ok(false);
+            }
+        }
+        self.save_if_dirty()
     }
 
     /// Write the snapshot atomically, skipping entries that expired meanwhile
@@ -405,6 +426,28 @@ mod tests {
             "newest query is first"
         );
         assert_eq!(reloaded.get("MSFT").unwrap()[0].name, "MSFT Inc.");
+    }
+
+    #[test]
+    fn throttled_save_keeps_the_newest_entry_dirty_for_the_exit_flush() {
+        let (dir, mut cache) = seeded("throttle");
+        cache.insert("aapl", vec![result("AAPL")]);
+        assert!(cache
+            .save_if_dirty_throttled(MIN_SAVE_INTERVAL)
+            .unwrap());
+
+        cache.insert("msft", vec![result("MSFT")]);
+        assert!(
+            !cache.save_if_dirty_throttled(MIN_SAVE_INTERVAL).unwrap(),
+            "second write inside the interval is skipped"
+        );
+        let on_disk = fs::read_to_string(dir.file()).unwrap();
+        assert!(!on_disk.contains("msft"), "throttled entry not on disk yet");
+
+        // The exit path is unthrottled and flushes the pending entry.
+        assert!(cache.save_if_dirty().unwrap());
+        let on_disk = fs::read_to_string(dir.file()).unwrap();
+        assert!(on_disk.contains("msft"));
     }
 
     #[test]
