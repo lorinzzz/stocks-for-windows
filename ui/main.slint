@@ -127,6 +127,15 @@ export component MainWindow inherits Window {
     in-out property <[TabData]> tabs;
     in-out property <int> active-tab;
 
+    // --- pane layout (persisted with the view state) ---
+    // Watchlist width; the divider next to it drags within 200..460 while
+    // keeping at least 450px for the detail pane.
+    in-out property <length> sidebar-width: 260px;
+    private property <length> sidebar-max-width:
+        max(200px, min(460px, root.width - 6px - 450px));
+    // News feed's share of the chart/news split (see ui/detail.slint).
+    in-out property <float> news-share: 0.4;
+
     // Any menu or dialog is up. The overlays own the keyboard while open;
     // the sidebar's global shortcuts (Ctrl+F/R/Tab, arrows, Delete) are
     // blocked, and focus returns to the sidebar when the last one closes.
@@ -168,6 +177,7 @@ export component MainWindow inherits Window {
     callback refresh();
     callback change-mode-clicked();          // cycles Price -> % -> Cap (global)
     callback currency-display-changed();
+    callback layout-changed();              // a pane divider was released -> persist
     callback watchlist-menu-clicked();      // opens the watchlist popup
     callback sort-key-selected(int);        // 0 Manual .. 5 Name (display only)
     callback sort-direction-selected(bool); // true = ascending
@@ -235,6 +245,48 @@ export component MainWindow inherits Window {
             window-minimize-requested => { root.minimize-window-requested(); }
             window-maximize-requested => { root.maximize-window-requested(); }
             window-drag(phase) => { root.drag-window(phase); }
+            sidebar-width: root.sidebar-width;
+        }
+
+        // 6px drag handle between the watchlist and the detail pane. The
+        // hairline is invisible at rest and only colors on hover/drag, so the
+        // reserved gutter never shifts the layout.
+        split-handle := TouchArea {
+            width: 6px;
+            mouse-cursor: ew-resize;
+            private property <length> press-x: 0px;
+            private property <length> start-width: 0px;
+            private property <bool> dragging: false;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    self.dragging = true;
+                    // Window-space pointer x: the handle moves with the pane,
+                    // so mouse-x alone is not a stable origin during a drag.
+                    self.press-x = self.absolute-position.x + self.mouse-x;
+                    self.start-width = min(root.sidebar-width, root.sidebar-max-width);
+                    root.sidebar-width = self.start-width;
+                } else if (ev.kind == PointerEventKind.move && self.dragging) {
+                    root.sidebar-width = (self.start-width
+                        + self.absolute-position.x + self.mouse-x - self.press-x)
+                        .clamp(200px, root.sidebar-max-width);
+                } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
+                    && self.dragging) {
+                    self.dragging = false;
+                    root.layout-changed();
+                }
+            }
+            double-clicked => {
+                root.sidebar-width = 260px;
+                root.layout-changed();
+            }
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                width: 1px;
+                height: parent.height;
+                background: split-handle.dragging ? Theme.separator
+                    : split-handle.has-hover ? Theme.separator.with-alpha(0.45)
+                    : transparent;
+            }
         }
 
         VerticalLayout {
@@ -284,6 +336,8 @@ export component MainWindow inherits Window {
             series: root.detail-series;
             series-commands: root.detail-series-commands;
             baseline-y: root.detail-baseline-y;
+            news-share <=> root.news-share;
+            news-share-committed => { root.layout-changed(); }
             range-selected(i) => {
                 root.selected-range = i;
                 // Clear the old range's performance immediately; the bridge

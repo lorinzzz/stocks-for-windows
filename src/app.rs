@@ -956,6 +956,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             change_mode: session.change_mode,
             range: session.range,
             show_currency: session.show_currency,
+            // Pane sizes are window layout, not window geometry: secondary
+            // windows inherit them but never write them back.
+            sidebar_width: session.sidebar_width,
+            news_share: session.news_share,
             ..Default::default()
         };
     }
@@ -978,6 +982,16 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     ));
     app.set_selected_range(range_at(session.range as i32).index() as i32);
     app.set_show_currency(session.show_currency);
+    // The watchlist never takes the space the detail pane needs: apply the
+    // same 200..460 / 450px-for-detail limit the divider enforces while
+    // dragging, using the restored window width.
+    let restored_width = session.size.map_or(1000.0, |(width, _)| width);
+    app.set_sidebar_width(
+        session
+            .sidebar_width
+            .min((restored_width - 6.0 - 450.0).clamp(200.0, 460.0)),
+    );
+    app.set_news_share(session.news_share);
 
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
     // Which list a pending "Remove Symbol" confirmation will remove from. The
@@ -1039,6 +1053,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 size: Some(size),
                 position: Some(position),
                 maximized,
+                sidebar_width: app.get_sidebar_width(),
+                news_share: app.get_news_share(),
             };
             if let Err(error) = state.save(&session_path) {
                 eprintln!("Couldn't save Stocks view state: {error}");
@@ -1885,6 +1901,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         let persist_view = persist_view.clone();
         app.on_currency_display_changed(move || persist_view(&weak.unwrap()));
+    }
+
+    // A pane divider finished a drag (or was double-clicked to reset): the
+    // Slint properties already hold the new sizes, so one save per gesture.
+    {
+        let weak = app.as_weak();
+        let persist_view = persist_view.clone();
+        app.on_layout_changed(move || persist_view(&weak.unwrap()));
     }
 
     // ---- Display sorting (View > Sort Watchlist By) ------------------------

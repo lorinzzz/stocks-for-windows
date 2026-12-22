@@ -316,6 +316,9 @@ component WatchRow inherits Rectangle {
 
 export component Sidebar inherits Rectangle {
     in property <bool> show-currency;
+    // Watchlist pane width, owned and persisted by the app shell
+    // (ui/main.slint): the divider next to this pane drags it.
+    in property <length> sidebar-width: 260px;
     in property <string> watchlist-name;
     in property <[RowData]> rows;
     in property <int> selected-index;
@@ -368,7 +371,7 @@ export component Sidebar inherits Rectangle {
     // pointer delta into a target row. Keep in sync with WatchRow.height.
     private property <length> row-pitch: 90px;
 
-    width: 260px;
+    width: root.sidebar-width;
     background: Theme.panel-bg;
 
     function clear-search() {
