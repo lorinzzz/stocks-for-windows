@@ -1,3 +1,7 @@
+// Release builds are a GUI app: no console window when launched from
+// Explorer or a shortcut. Debug builds keep the console for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 mod app;
