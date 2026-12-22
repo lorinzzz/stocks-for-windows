@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 450.0;
+// Sidebar minimum (200) + divider (6) + detail minimum (450), with a little
+// slack for the rounded window edges.
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 700.0;
 // Tall enough for the fixed detail strips (header, ranges, axis, stats, link)
 // plus the chart/news minimums and the tab strip.
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 620.0;
@@ -16,8 +18,8 @@ pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 460.0;
 pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 // The News feed's share of the chart/news split: a deliberately narrow range
-// around the 0.4 default. The UI additionally clamps by pixels (chart >=
-// ~240, news >= ~120).
+// around the 0.4 default. The pair is sized by the window, so the two panes
+// scale together rather than having fixed pixel floors.
 pub(crate) const MIN_NEWS_SHARE: f32 = 0.35;
 pub(crate) const MAX_NEWS_SHARE: f32 = 0.45;
 pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;

@@ -1825,6 +1825,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             match phase {
                 0 => {
                     let app = weak.unwrap();
+                    // Resizing a maximized (or minimized) window from a grip
+                    // would unmaximize it while keeping the other axis at the
+                    // screen size, leaving the window off-screen and persisted
+                    // that way. Restore it first instead.
+                    if app.window().is_maximized() || app.window().is_minimized() {
+                        *state = None;
+                        return;
+                    }
                     let scale = app.window().scale_factor().max(0.1);
                     let size = app.window().size().to_logical(scale);
                     let position = app.window().position();
@@ -3775,7 +3783,7 @@ mod tests {
         // Clamping at the minimum keeps the opposite (right) edge fixed.
         assert_eq!(
             resized_geometry(4, 1000.0, 0.0, w, h, x, y, scale),
-            ((450.0, 700.0), (1200, 50))
+            ((700.0, 700.0), (700, 50))
         );
     }
 
