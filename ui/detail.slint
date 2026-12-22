@@ -374,9 +374,20 @@ export component DetailPane inherits Rectangle {
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
-    // Graph/news split, persisted by the app shell (0.3..0.5).
+    // Graph/news split, persisted by the app shell (0.35..0.45).
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
+    // Per-tab news scroll. `pending-news-scroll` holds a positive offset that
+    // is applied once the feed knows its content height (restoring a tab).
+    in-out property <length> news-content-y: 0px;
+    in-out property <length> pending-news-scroll: -1px;
+    private property <length> feed-content-height: news-feed.content-height;
+    changed feed-content-height => {
+        if (root.pending-news-scroll >= 0px) {
+            root.news-content-y = -root.pending-news-scroll;
+            root.pending-news-scroll = -1px;
+        }
+    }
     // Space left for the chart + divider + feed after every fixed strip. The
     // header is content-sized now that Share/More live in the toolbar.
     private property <length> pair-space: max(200px,
@@ -850,6 +861,7 @@ export component DetailPane inherits Rectangle {
             stretch-weight: root.news-share * 100;
             feed-preferred-height: 0px;
             feed-min-height: 0px;
+            content-y <=> root.news-content-y;
             news: root.news;
             opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }

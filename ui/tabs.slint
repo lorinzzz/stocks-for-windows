@@ -196,6 +196,7 @@ export component Tabs inherits Rectangle {
                 } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                     && self.tracking) {
                     self.tracking = false;
+                    debug("tab-release", self.release-index, self.release-x, root.segment-width);
                     if (!self.drag-active && ev.kind == PointerEventKind.up
                         && self.release-index >= 0 && self.release-index < root.tabs.length) {
                         if (self.release-close) {

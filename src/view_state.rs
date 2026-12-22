@@ -24,10 +24,73 @@ pub(crate) const MIN_NEWS_SHARE: f32 = 0.35;
 pub(crate) const MAX_NEWS_SHARE: f32 = 0.45;
 pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;
 
+/// One tab's view context. Market data and the chart range stay shared; the
+/// symbol, which news page is showing, and that feed's scroll offset belong to
+/// the tab.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "TabStateRepr", into = "TabStateRepr")]
+pub struct TabState {
+    pub symbol: String,
+    pub news_page: i32,
+    /// Positive scroll offset of the news feed, in logical pixels.
+    pub news_scroll: f32,
+}
+
+impl TabState {
+    pub fn new(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Old files stored tabs as bare symbols: `["AAPL", "MSFT"]`. New files store
+/// the full context, but always read both.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum TabStateRepr {
+    Legacy(String),
+    Current {
+        symbol: String,
+        #[serde(default)]
+        news_page: i32,
+        #[serde(default)]
+        news_scroll: f32,
+    },
+}
+
+impl From<TabStateRepr> for TabState {
+    fn from(value: TabStateRepr) -> Self {
+        match value {
+            TabStateRepr::Legacy(symbol) => TabState::new(symbol),
+            TabStateRepr::Current {
+                symbol,
+                news_page,
+                news_scroll,
+            } => TabState {
+                symbol,
+                news_page,
+                news_scroll,
+            },
+        }
+    }
+}
+
+impl From<TabState> for TabStateRepr {
+    fn from(value: TabState) -> Self {
+        TabStateRepr::Current {
+            symbol: value.symbol,
+            news_page: value.news_page,
+            news_scroll: value.news_scroll,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct ViewState {
-    pub tabs: Vec<String>,
+    pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub sort_key: usize,
     pub sort_ascending: Option<bool>,
@@ -174,7 +237,7 @@ mod tests {
             change_mode: ChangeMode::PercentageChange,
             show_currency: true,
             maximized: true,
-            tabs: vec!["AAPL".into(), "NVDA".into()],
+            tabs: vec![TabState::new("AAPL"), TabState::new("NVDA")],
             active_tab: 1,
             ..Default::default()
         };
@@ -185,7 +248,31 @@ mod tests {
         assert_eq!(restored.change_mode, ChangeMode::PercentageChange);
         assert!(restored.show_currency);
         assert!(restored.maximized);
-        assert_eq!(restored.tabs[restored.active_tab], "NVDA");
+        assert_eq!(restored.tabs[restored.active_tab].symbol, "NVDA");
+    }
+
+    #[test]
+    fn legacy_tab_symbols_migrate_and_round_trip() {
+        // Old shape: a bare array of symbols.
+        let old: ViewState =
+            serde_json::from_str(r#"{"tabs":["AAPL","MSFT"],"active_tab":1}"#).unwrap();
+        assert_eq!(old.tabs, vec![TabState::new("AAPL"), TabState::new("MSFT")]);
+        assert_eq!(old.tabs[old.active_tab].symbol, "MSFT");
+
+        let encoded = serde_json::to_string(&old).unwrap();
+        assert!(encoded.contains("\"news_page\""), "new shape is written");
+        let restored: ViewState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.tabs, old.tabs);
+        assert_eq!(restored.active_tab, 1);
+
+        // New shape keeps each tab's context.
+        let with_context: ViewState = serde_json::from_str(
+            r#"{"tabs":[{"symbol":"NVDA","news_page":1,"news_scroll":42.5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_context.tabs[0].symbol, "NVDA");
+        assert_eq!(with_context.tabs[0].news_page, 1);
+        assert_eq!(with_context.tabs[0].news_scroll, 42.5);
     }
 
     #[test]

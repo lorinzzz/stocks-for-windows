@@ -95,6 +95,10 @@ export component MainWindow inherits Window {
     in-out property <[NewsItem]> detail-news;              // live per-symbol headlines
     in-out property <int> news-page;                      // 0 ticker, 1 business, 2 saved
     in-out property <[NewsItem]> page-news;
+    // Per-tab news context: the detail feed's scroll position and a pending
+    // value applied once the feed has laid out its content.
+    in-out property <length> news-content-y: 0px;
+    in-out property <length> pending-news-scroll: -1px;
     in-out property <string> pending-removal;
     private property <string> share-symbol;
     private property <length> share-x: root.width - 200px;
@@ -187,6 +191,7 @@ export component MainWindow inherits Window {
     callback news-opened(string, string, string);   // url, title, publisher
     callback story-action(string, string, string, bool);
     callback news-page-requested(int);
+    callback tab-cycle-requested(bool); // true = backward
     callback more-data();
     callback open-quote(string);
     callback add-earnings-event();
@@ -258,12 +263,7 @@ export component MainWindow inherits Window {
             search-status: root.search-status;
             business-news-clicked => { root.news-page-requested(1); }
             refresh-requested => { root.refresh(); }
-            cycle-tab(backward) => {
-                if root.tabs.length > 1 {
-                    root.active-tab = mod(root.active-tab + (backward ? -1 : 1) + root.tabs.length, root.tabs.length);
-                    root.tab-selected(root.active-tab);
-                }
-            }
+            cycle-tab(backward) => { root.tab-cycle-requested(backward); }
             row-selected(i, from-search) => { root.row-selected(i, from-search); }
             row-reordered(symbol, target) => { root.row-reordered(symbol, target); }
             remove-requested(i) => { root.remove-requested(i); }
@@ -358,7 +358,9 @@ export component MainWindow inherits Window {
             Tabs {
                 tabs: root.tabs;
                 active-tab: root.active-tab;
-                tab-selected(i) => { root.active-tab = i; root.tab-selected(i); }
+                // The active index is set by the bridge after it saves the
+                // outgoing tab's context.
+                tab-selected(i) => { root.tab-selected(i); }
                 tab-closed(i) => { root.tab-closed(i); }
                 new-tab-clicked => { root.new-tab-opened(); }
             }
@@ -395,6 +397,8 @@ export component MainWindow inherits Window {
             baseline-y: root.detail-baseline-y;
             news-share <=> root.news-share;
             news-share-committed => { root.layout-changed(); }
+            news-content-y <=> root.news-content-y;
+            pending-news-scroll <=> root.pending-news-scroll;
             range-selected(i) => {
                 root.selected-range = i;
                 // Clear the old range's performance immediately; the bridge

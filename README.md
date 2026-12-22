@@ -42,6 +42,14 @@ cargo run --locked
 `--symbol` only changes what this window shows; it does not add the symbol to a
 watchlist or persist it.
 
+## Tabs
+
+Each tab keeps its own symbol, news page and ticker-news scroll position.
+The chart range is shared across tabs and symbols. Closing an inactive tab
+does not change what is displayed; closing the active tab selects its
+neighbour. Existing view-state files with `tabs: ["AAPL", …]` are migrated on
+load.
+
 ## Test
 
 ```powershell

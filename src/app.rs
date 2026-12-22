@@ -18,6 +18,7 @@ use crate::data::types::{self, ChartRange, MarketSession, QuoteSnapshot};
 use crate::data::yahoo::YahooClient;
 use crate::sort::{SortKey, SortState, sort_symbols};
 use crate::store::{Watchlist, WatchlistStore};
+use crate::view_state::TabState;
 use crate::{ListCheck, MainWindow, PointData, RowData, StatItem, TabData};
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -1052,6 +1053,77 @@ fn show_symbol(
     }
 }
 
+/// Store the active tab's view context (news page and, on the ticker page, its
+/// feed scroll) before the tab list or the active index changes.
+fn save_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>) {
+    let active = app.get_active_tab().max(0) as usize;
+    let page = app.get_news_page();
+    if let Some(tab) = tabs.lock().unwrap().get_mut(active) {
+        tab.news_page = page;
+        if page == 0 {
+            tab.news_scroll = -app.get_news_content_y();
+        }
+    }
+}
+
+/// Rebuild the tab strip from the tab states.
+fn sync_tabs(app: &MainWindow, tabs: &Shared<Vec<TabState>>, active: i32) {
+    let model: ModelRc<TabData> = ModelRc::new(VecModel::from(
+        tabs.lock()
+            .unwrap()
+            .iter()
+            .map(|tab| TabData {
+                symbol: tab.symbol.as_str().into(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    app.set_tabs(model);
+    app.set_active_tab(active);
+}
+
+/// Update the ACTIVE tab's symbol (row/search selection follows the tab).
+fn update_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>, symbol: &str) {
+    let (active, changed) = {
+        let mut t = tabs.lock().unwrap();
+        let active = (app.get_active_tab().max(0) as usize).min(t.len().saturating_sub(1));
+        let changed = match t.get_mut(active) {
+            Some(tab) if tab.symbol != symbol => {
+                tab.symbol = symbol.to_string();
+                true
+            }
+            _ => false,
+        };
+        (active, changed)
+    };
+    if changed {
+        sync_tabs(app, tabs, active as i32);
+    }
+}
+
+/// Load a tab's symbol and restore its news page/scroll.
+fn activate_tab(
+    app: &MainWindow,
+    tabs: &Shared<Vec<TabState>>,
+    index: usize,
+    snapshots: &Shared<SnapshotCache>,
+    quote_stats: &Shared<StatsCache>,
+    focus: &Shared<DetailFocus>,
+    tx: &Sender<Request>,
+) {
+    let (active, tab) = {
+        let t = tabs.lock().unwrap();
+        let active = index.min(t.len().saturating_sub(1));
+        (active, t.get(active).cloned().unwrap_or_default())
+    };
+    show_symbol(app, snapshots, quote_stats, focus, tx, &tab.symbol);
+    sync_tabs(app, tabs, active as i32);
+    app.set_pending_news_scroll(tab.news_scroll);
+    app.set_news_content_y(-tab.news_scroll);
+    if tab.news_page != 0 {
+        app.invoke_news_page_requested(tab.news_page);
+    }
+}
+
 /// Stats grid labels, row-major (docs/reference-notes.md §4): the model is
 /// 4 columns x 3 visual rows; items 0-3 = row 1, 4-7 = row 2, 8-11 = row 3.
 const STATS_LABELS: [&str; 12] = [
@@ -1385,8 +1457,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }));
     app.set_sort_key(sort.lock().unwrap().key.index() as i32);
     app.set_sort_ascending(sort.lock().unwrap().ascending);
-    // WP7: per-tab selected symbols ("" = a fresh, symbol-less tab).
-    let tabs: Shared<Vec<String>> = Arc::new(Mutex::new(vec![String::new()]));
+    // WP7: per-tab view context ("" = a fresh, symbol-less tab).
+    let tabs: Shared<Vec<TabState>> = Arc::new(Mutex::new(vec![TabState::default()]));
     let persist_view = {
         let writable = session_owner.is_some();
         let tabs = tabs.clone();
@@ -1397,6 +1469,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if !writable {
                 return;
             }
+            // The active tab's page/scroll live in the UI until now.
+            save_active_tab(app, &tabs);
             let sort = *sort.lock().unwrap();
             let window = app.window();
             let maximized = window.is_maximized();
@@ -1508,7 +1582,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let initial = launch
             .symbol
             .clone()
-            .or_else(|| session.tabs.get(session.active_tab).cloned())
+            .or_else(|| session.tabs.get(session.active_tab).map(|tab| tab.symbol.clone()))
             .or_else(|| st.current().symbols.first().cloned());
         if let Some(sym) = initial {
             app.set_selected_symbol(sym.as_str().into());
@@ -1524,55 +1598,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     // ---- UI callbacks ----------------------------------------------------
 
-    // Sync the tab strip model to the shared state.
-    let sync_tabs = |app: &MainWindow, tabs: &Shared<Vec<String>>, active: i32| {
-        let model: ModelRc<TabData> = ModelRc::new(VecModel::from(
-            tabs.lock()
-                .unwrap()
-                .iter()
-                .map(|s| TabData {
-                    symbol: s.as_str().into(),
-                })
-                .collect::<Vec<_>>(),
-        ));
-        app.set_tabs(model);
-        app.set_active_tab(active);
-    };
-
-    // Update the ACTIVE tab's symbol (row/search selection follows the tab).
-    // (Inlines sync_tabs' model rebuild — a small closure can't borrow it.)
-    let update_active_tab = |app: &MainWindow, tabs: &Shared<Vec<String>>, symbol: &str| {
-        let mut t = tabs.lock().unwrap();
-        let active = (app.get_active_tab().max(0) as usize).min(t.len().saturating_sub(1));
-        let changed = t.get(active).map(|s| s.as_str()) != Some(symbol);
-        if changed {
-            t[active] = symbol.to_string();
-        }
-        drop(t);
-        if changed {
-            let model: ModelRc<TabData> = ModelRc::new(VecModel::from(
-                tabs.lock()
-                    .unwrap()
-                    .iter()
-                    .map(|s| TabData {
-                        symbol: s.as_str().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            app.set_tabs(model);
-        }
-    };
-
     // Seed the initial tab with the preselected symbol.
-    {
-        let active = session.active_tab as i32;
-        *tabs.lock().unwrap() = if session.tabs.is_empty() {
-            vec![app.get_selected_symbol().to_string()]
+    let initial_active = {
+        let mut t = tabs.lock().unwrap();
+        *t = if session.tabs.is_empty() {
+            vec![TabState::new(app.get_selected_symbol().to_string())]
         } else {
-            session.tabs
+            std::mem::take(&mut session.tabs)
         };
-        sync_tabs(&app, &tabs, active);
-    }
+        (session.active_tab.min(t.len().saturating_sub(1))) as i32
+    };
+    sync_tabs(&app, &tabs, initial_active);
 
     // The detail focus is shared with the worker so queued requests for an
     // older selection/range can be dropped before they hit the network.
@@ -2194,14 +2230,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_open_symbol_in_new_tab(move |symbol| {
             let app = weak.unwrap();
-            let symbol = symbol.to_string();
-            let mut t = tabs.lock().unwrap();
-            t.push(symbol.clone());
-            let active = (t.len() - 1) as i32;
-            drop(t);
-            app.set_active_tab(active);
-            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
-            sync_tabs(&app, &tabs, active);
+            save_active_tab(&app, &tabs);
+            let active = {
+                let mut t = tabs.lock().unwrap();
+                t.push(TabState::new(symbol.to_string()));
+                t.len() - 1
+            };
+            activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
         });
     }
 
@@ -2216,11 +2251,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_tab_selected(move |i| {
             let app = weak.unwrap();
-            let t = tabs.lock().unwrap();
-            let idx = (i.max(0) as usize).min(t.len().saturating_sub(1));
-            let symbol = t.get(idx).cloned().unwrap_or_default();
-            drop(t);
-            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
+            save_active_tab(&app, &tabs);
+            activate_tab(&app, &tabs, i.max(0) as usize, &snapshots, &quote_stats, &focus, &tx);
         });
     }
 
@@ -2233,12 +2265,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_new_tab_opened(move || {
             let app = weak.unwrap();
-            let mut t = tabs.lock().unwrap();
-            t.push(String::new());
-            let active = (t.len() - 1) as i32;
-            drop(t);
-            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, "");
-            sync_tabs(&app, &tabs, active);
+            save_active_tab(&app, &tabs);
+            let active = {
+                let mut t = tabs.lock().unwrap();
+                t.push(TabState::default());
+                t.len() - 1
+            };
+            activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
         });
     }
 
@@ -2251,29 +2284,52 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_tab_closed(move |i| {
             let app = weak.unwrap();
-            let mut t = tabs.lock().unwrap();
-            if t.len() <= 1 {
-                // Never close the last tab: it becomes an empty one.
-                t[0] = String::new();
-                let active = 0;
-                drop(t);
-                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, "");
-                sync_tabs(&app, &tabs, active);
-                return;
-            }
             let Ok(idx) = usize::try_from(i) else { return };
-            if idx >= t.len() {
+            if idx >= tabs.lock().unwrap().len() {
                 return;
             }
-            let previous_active = app.get_active_tab() as usize;
-            t.remove(idx);
-            let active = (previous_active - usize::from(idx < previous_active)).min(t.len() - 1);
-            let symbol = (idx == previous_active).then(|| t[active].clone());
-            drop(t);
-            if let Some(symbol) = symbol {
-                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &symbol);
+            if tabs.lock().unwrap().len() <= 1 {
+                // Never close the last tab: it becomes an empty one.
+                tabs.lock().unwrap()[0] = TabState::default();
+                activate_tab(&app, &tabs, 0, &snapshots, &quote_stats, &focus, &tx);
+                return;
             }
-            sync_tabs(&app, &tabs, active as i32);
+            let previous_active = app.get_active_tab().max(0) as usize;
+            save_active_tab(&app, &tabs);
+            let (active, closed_active) = {
+                let mut t = tabs.lock().unwrap();
+                t.remove(idx);
+                let active =
+                    (previous_active - usize::from(idx < previous_active)).min(t.len() - 1);
+                (active, idx == previous_active)
+            };
+            if closed_active {
+                activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
+            } else {
+                // The displayed tab did not change; only its index did.
+                sync_tabs(&app, &tabs, active as i32);
+            }
+        });
+    }
+
+    {
+        let tabs = tabs.clone();
+        let snapshots = snapshots.clone();
+        let quote_stats = quote_stats.clone();
+        let focus = focus.clone();
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_tab_cycle_requested(move |backward| {
+            let app = weak.unwrap();
+            let len = tabs.lock().unwrap().len();
+            if len <= 1 {
+                return;
+            }
+            let active = (app.get_active_tab().max(0) as usize) % len;
+            let step = if backward { -1 } else { 1 };
+            let next = ((active as i32 + step + len as i32) % len as i32) as usize;
+            save_active_tab(&app, &tabs);
+            activate_tab(&app, &tabs, next, &snapshots, &quote_stats, &focus, &tx);
         });
     }
 
@@ -3197,6 +3253,23 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 }
             },
         );
+    }
+
+    // Restore the first tab's page/scroll. The detail feed applies the pending
+    // scroll after it has laid out; a non-ticker page loads here once.
+    {
+        let active = app.get_active_tab().max(0) as usize;
+        let tab = tabs
+            .lock()
+            .unwrap()
+            .get(active)
+            .cloned()
+            .unwrap_or_default();
+        app.set_pending_news_scroll(tab.news_scroll);
+        app.set_news_content_y(-tab.news_scroll);
+        if tab.news_page != 0 {
+            app.invoke_news_page_requested(tab.news_page);
+        }
     }
 
     // Initial load + initial series for the preselected symbol. A `--symbol`
