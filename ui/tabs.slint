@@ -23,17 +23,21 @@ component TabItem inherits Rectangle {
     in property <TabData> tab-data;
     in property <bool> is-active;
     in property <bool> is-last;
-    callback selected();
-    callback closed();
-    // Wheel delta while the strip overflows; the parent maps it to content-x.
-    callback scrolled(length);
+    // Input lives in one fixed overlay in Tabs, so hover is derived from the
+    // pointer position in content coordinates instead of a local TouchArea.
+    in property <bool> strip-hovered: false;
+    in property <length> pointer-track-x: -1px;
 
     private property <string> title: root.tab-data.symbol == "" ? "New Tab" : root.tab-data.symbol;
     // Close disc (16px) + right margin: the clickable close zone is 26px wide.
     private property <length> close-zone: 26px;
-    private property <bool> over-close:
-        touch.has-hover && touch.mouse-x >= root.width - root.close-zone;
+    private property <bool> hovered: root.strip-hovered
+        && root.pointer-track-x >= root.x && root.pointer-track-x < root.x + root.width;
+    private property <bool> over-close: root.hovered
+        && root.pointer-track-x >= root.x + root.width - root.close-zone;
 
+    accessible-role: button;
+    accessible-label: root.title;
     height: 26px;
     pill := Rectangle {
         x: 4px;
@@ -42,7 +46,7 @@ component TabItem inherits Rectangle {
         height: 24px;
         border-radius: self.height / 2;
         background: root.is-active ? Theme.elevated-card.brighter(0.22)
-            : touch.has-hover ? Theme.elevated-card.transparentize(0.55)
+            : root.hovered ? Theme.elevated-card.transparentize(0.55)
             : transparent;
         animate background { duration: 120ms; }
     }
@@ -71,31 +75,12 @@ component TabItem inherits Rectangle {
             width: 16px;
             height: 16px;
             border-radius: 8px;
-            opacity: touch.has-hover ? 1 : 0;
+            opacity: root.hovered ? 1 : 0;
             background: root.over-close ? Theme.text-primary : Theme.text-secondary;
             animate background { duration: 120ms; }
             ControlMark {
                 close: true;
                 ink: Theme.window-bg;
-            }
-        }
-    }
-
-    // Last child = on top: receives the click, the pill and labels below it
-    // still render (a TouchArea draws nothing).
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        accessible-role: button;
-        accessible-label: root.title;
-        scroll-event(ev) => {
-            root.scrolled(ev.delta-y);
-            return accept;
-        }
-        clicked => {
-            if (root.over-close) {
-                root.closed();
-            } else {
-                root.selected();
             }
         }
     }
@@ -170,16 +155,69 @@ export component Tabs inherits Rectangle {
                 tab-data: tab;
                 is-active: i == root.active-tab;
                 is-last: i == root.tabs.length - 1;
-                selected => { root.tab-selected(i); }
-                closed => { root.tab-closed(i); }
-                scrolled(dy) => {
-                    tab-scroll.content-x = min(0px,
-                        max(tab-scroll.width - tab-scroll.content-width,
-                            tab-scroll.content-x - dy));
+                strip-hovered: root.strip-hovered;
+                pointer-track-x: root.pointer-track-x;
+            }
+        }
+        // One fixed input layer over the scrolling tabs: it owns clicks,
+        // hover, wheel and horizontal drags. A per-tab TouchArea clamped its
+        // mouse-x once the pointer left the moving tab, which made dragging
+        // move the strip only a fraction of the pointer distance.
+        drag-area := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: self.drag-active ? grabbing : pointer;
+            private property <length> press-x: 0px;
+            private property <length> start-content-x: 0px;
+            private property <bool> tracking: false;
+            private property <bool> drag-active: false;
+            private property <length> release-x: tab-scroll.content-x + self.mouse-x;
+            private property <int> release-index:
+                floor(self.release-x / max(1px, root.segment-width));
+            private property <bool> release-close: self.release-index >= 0
+                && self.release-index < root.tabs.length
+                && self.release-x
+                    >= (self.release-index + 1) * root.segment-width - 26px;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    self.tracking = true;
+                    self.drag-active = false;
+                    self.press-x = self.mouse-x;
+                    self.start-content-x = tab-scroll.content-x;
+                } else if (ev.kind == PointerEventKind.move && self.tracking) {
+                    if (!self.drag-active && abs(self.mouse-x - self.press-x) >= 4px) {
+                        self.drag-active = true;
+                    }
+                    if (self.drag-active) {
+                        tab-scroll.content-x = (self.start-content-x + self.mouse-x - self.press-x)
+                            .clamp(tab-scroll.width - tab-scroll.content-width, 0px);
+                    }
+                } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
+                    && self.tracking) {
+                    self.tracking = false;
+                    if (!self.drag-active && ev.kind == PointerEventKind.up
+                        && self.release-index >= 0 && self.release-index < root.tabs.length) {
+                        if (self.release-close) {
+                            root.tab-closed(self.release-index);
+                        } else {
+                            root.tab-selected(self.release-index);
+                        }
+                    }
+                    self.drag-active = false;
                 }
+            }
+            scroll-event(ev) => {
+                tab-scroll.content-x = (tab-scroll.content-x - ev.delta-y)
+                    .clamp(tab-scroll.width - tab-scroll.content-width, 0px);
+                return accept;
             }
         }
     }
+
+    private property <bool> strip-hovered: drag-area.has-hover;
+    private property <length> pointer-track-x: drag-area.has-hover
+        ? drag-area.mouse-x - tab-scroll.content-x
+        : -1px;
 
     // Keep the active tab inside the scrollable strip (Ctrl+Tab, clicks and
     // closes). Segments are evenly distributed, so the active range is known.
