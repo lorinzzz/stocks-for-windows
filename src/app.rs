@@ -579,8 +579,10 @@ fn prepare_series(
             .candles
             .iter()
             .map(|c| {
+                // Square root keeps ordinary bars visible next to one huge
+                // outlier (linear scaling flattened almost the whole band).
                 c.volume
-                    .map(|v| if vmax > 0.0 { (v / vmax) as f32 } else { 0.0 })
+                    .map(|v| if vmax > 0.0 { (v / vmax).sqrt() as f32 } else { 0.0 })
                     .unwrap_or(0.0)
             })
             .collect()
@@ -1053,7 +1055,7 @@ fn show_symbol(
 /// Stats grid labels, row-major (docs/reference-notes.md §4): the model is
 /// 4 columns x 3 visual rows; items 0-3 = row 1, 4-7 = row 2, 8-11 = row 3.
 const STATS_LABELS: [&str; 12] = [
-    "Open", "Vol", "52W H", "Yield", "High", "P-E", "52W L", "Beta", "Low", "Mkt Cap", "Avg Vol",
+    "Open", "Vol", "52W H", "Yield", "High", "P/E", "52W L", "Beta", "Low", "Mkt Cap", "Avg Vol",
     "EPS",
 ];
 
@@ -1100,7 +1102,7 @@ fn stats_model(stats: Option<&crate::data::quote::QuoteStats>) -> ModelRc<StatIt
             .map(session::format_price)
             .unwrap_or_else(dash),
         s.yield_pct
-            .map(|v| format!("{}%", session::format_price(v)))
+            .map(|v| format!("{v:.2}%"))
             .unwrap_or_else(dash),
         s.day_high.map(session::format_price).unwrap_or_else(dash),
         s.pe_ratio.map(session::format_price).unwrap_or_else(dash),
@@ -3448,7 +3450,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = prepare_series(&down, 0, None);
-        assert_eq!(prepared.period_change, "-16.67%");
+        assert_eq!(prepared.period_change, "−16.67%");
         assert_eq!(prepared.period_gain, Some(false));
 
         // 1D keeps the quote's daily change: no period text, real baseline.

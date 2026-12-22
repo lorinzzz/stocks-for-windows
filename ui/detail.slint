@@ -430,6 +430,9 @@ export component DetailPane inherits Rectangle {
                     HorizontalLayout {
                         height: 50px;
                         spacing: 12px;
+                        // Share a baseline: a centered 19px name floats ~9px
+                        // above the 40px symbol's baseline.
+                        cross-axis-alignment: end;
                         Text {
                             text: root.symbol;
                             font-family: Theme.font-display;
@@ -442,7 +445,7 @@ export component DetailPane inherits Rectangle {
                         Text {
                             text: root.name;
                             font-family: Theme.font-text;
-                            font-size: 19px;
+                            font-size: 20px;
                             color: Theme.text-secondary;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
@@ -770,8 +773,9 @@ export component DetailPane inherits Rectangle {
                 x: root.snap(root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1));
                 y: parent.height - self.height;
                 width: 1px;
-                height: volume.clamp(0, 1) * parent.height;
-                background: Theme.text-secondary.with-alpha(0.4);
+                // A tiny share must still leave a visible mark.
+                height: volume > 0 ? max(1px, volume.clamp(0, 1) * parent.height) : 0px;
+                background: Theme.text-secondary.with-alpha(0.55);
             }
         }
 

@@ -9,7 +9,7 @@
 //!   pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String;
 //!       every range: "Dec 15, 2025 at 4:00 PM". Offset supplied by caller
 //!       (Yahoo meta gmtoffset); implemented with chrono's FixedOffset (no chrono-tz).
-//!   pub fn secondary_line(q: &QuoteSnapshot) -> String;    // "After hours -0.60%" (PostMarket or Closed, when extended data exists) / "Pre-market +0.31%" / ""
+//!   pub fn secondary_line(q: &QuoteSnapshot) -> String;    // "After hours −0.60%" (PostMarket or Closed, when extended data exists) / "Pre-market +0.31%" / ""
 //!   pub fn row_display(q: &QuoteSnapshot, mode: ChangeMode) -> RowDisplay;
 //!
 //!   pub enum ChangeMode { PriceChange, PercentageChange, MarketCap }  // Apple's cycling order
@@ -104,7 +104,9 @@ pub fn format_change_pct(v: f64) -> String {
     }
     let rounded = (v * 100.0).round() / 100.0;
     // `rounded < 0.0` is false for -0.0, so values that round to zero get "+".
-    let sign = if rounded < 0.0 { '-' } else { '+' };
+    // U+2212 (true minus) is vertically centered like Apple's glyph; a plain
+    // hyphen sits visibly lower.
+    let sign = if rounded < 0.0 { '\u{2212}' } else { '+' };
     format!("{sign}{:.2}%", rounded.abs())
 }
 
@@ -116,7 +118,7 @@ pub fn format_change_abs(v: f64, _currency: &str) -> String {
         return DASH.to_string();
     }
     let rounded = (v * 100.0).round() / 100.0;
-    let sign = if rounded < 0.0 { '-' } else { '+' };
+    let sign = if rounded < 0.0 { '\u{2212}' } else { '+' };
     format!("{sign}{}", format_fixed_abs(rounded.abs()))
 }
 
@@ -223,12 +225,12 @@ pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String
 /// Secondary extended-hours line for a watchlist row.
 ///
 /// PreMarket -> `"Pre-market +0.31%"`; PostMarket **or Closed** ->
-/// `"After hours -0.60%"`; Regular -> `""`; no usable extended quote -> `""`.
+/// `"After hours −0.60%"`; Regular -> `""`; no usable extended quote -> `""`.
 ///
 /// The `Closed` arm is deliberate: after 8 PM ET (and over weekends) the
 /// session is closed, but the last post-market move stays visible beneath the
 /// regular-session number until a new pre-market quote replaces it (e.g. at
-/// 9 PM ET the row still shows the regular `+2.40%` with `After hours -0.60%`
+/// 9 PM ET the row still shows the regular `+2.40%` with `After hours −0.60%`
 /// below it). The percentage is the extended-hours move from
 /// `QuoteSnapshot::extended_change_pct()`; the primary regular-session number
 /// is never touched here.
@@ -425,9 +427,9 @@ mod tests {
         let row = row_display(&q, ChangeMode::PercentageChange);
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
 
-        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        assert_eq!(secondary_line(&q), "After hours −0.60%");
     }
 
     #[test]
@@ -462,8 +464,8 @@ mod tests {
         let q = acceptance_stock(MarketSession::PostMarket);
         let ext = q.extended_change_pct().expect("extended pct is defined");
         assert!((ext - (-0.6015625)).abs() < 1e-9, "extended pct = {ext}");
-        assert_eq!(format_change_pct(ext), "-0.60%");
-        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        assert_eq!(format_change_pct(ext), "−0.60%");
+        assert_eq!(secondary_line(&q), "After hours −0.60%");
 
         // Without `extended_prev_close`, types.rs falls back to
         // regular_prev_close (100.00) -> +1.78%; secondary_line just mirrors it.
@@ -493,7 +495,7 @@ mod tests {
         let row = row_display(&q, ChangeMode::PercentageChange);
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
     }
 
     #[test]
@@ -569,11 +571,11 @@ mod tests {
     fn closed_session_keeps_after_hours_secondary_when_extended_data_exists() {
         // Closed with usable extended data: the last post-market move stays visible.
         let q = acceptance_stock(MarketSession::Closed);
-        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        assert_eq!(secondary_line(&q), "After hours −0.60%");
         let row = row_display(&q, ChangeMode::PercentageChange);
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
 
         // Closed with NO usable extended data: empty secondary (not "After hours —").
         let mut no_ext = acceptance_stock(MarketSession::Closed);
@@ -621,11 +623,11 @@ mod tests {
             last_updated_ms: Some(at_9pm_et),
             spark: Vec::new(),
         };
-        assert_eq!(secondary_line(&q), "After hours -0.60%");
+        assert_eq!(secondary_line(&q), "After hours −0.60%");
         let row = row_display(&q, ChangeMode::PercentageChange);
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
 
         // Same row one hour earlier, 21:00 UTC (still PostMarket): identical secondary.
         let at_9pm_utc = day_start_ms() + hours_ms(21);
@@ -633,11 +635,11 @@ mod tests {
         let mut post_q = q.clone();
         post_q.session = classify_session(at_9pm_utc, &w);
         post_q.last_updated_ms = Some(at_9pm_utc);
-        assert_eq!(secondary_line(&post_q), "After hours -0.60%");
+        assert_eq!(secondary_line(&post_q), "After hours −0.60%");
         let post_row = row_display(&post_q, ChangeMode::PercentageChange);
         assert_eq!(post_row.change, "+2.40%");
         assert!(post_row.gain);
-        assert_eq!(post_row.secondary, "After hours -0.60%");
+        assert_eq!(post_row.secondary, "After hours −0.60%");
     }
 
     #[test]
@@ -652,11 +654,11 @@ mod tests {
         // Weekend snapshot still holding Friday's post-market data: the
         // after-hours line remains visible under the regular change.
         let friday_data = acceptance_stock(MarketSession::Closed);
-        assert_eq!(secondary_line(&friday_data), "After hours -0.60%");
+        assert_eq!(secondary_line(&friday_data), "After hours −0.60%");
         let row = row_display(&friday_data, ChangeMode::PercentageChange);
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
 
         // Weekend snapshot without extended data: empty secondary.
         let mut no_ext = acceptance_stock(MarketSession::Closed);
@@ -755,12 +757,12 @@ mod tests {
     fn format_change_pct_cases() {
         assert_eq!(format_change_pct(1.25), "+1.25%");
         assert_eq!(format_change_pct(2.4), "+2.40%");
-        assert_eq!(format_change_pct(-0.6), "-0.60%");
+        assert_eq!(format_change_pct(-0.6), "−0.60%");
         assert_eq!(format_change_pct(0.0), "+0.00%");
         assert_eq!(format_change_pct(-0.0), "+0.00%");
         assert_eq!(format_change_pct(-0.001), "+0.00%"); // never "-0.00%"
         assert_eq!(format_change_pct(0.006), "+0.01%");
-        assert_eq!(format_change_pct(-0.006), "-0.01%");
+        assert_eq!(format_change_pct(-0.006), "−0.01%");
         assert_eq!(format_change_pct(f64::NAN), "—");
         assert_eq!(format_change_pct(f64::INFINITY), "—");
         assert_eq!(format_change_pct(f64::NEG_INFINITY), "—");
@@ -770,12 +772,12 @@ mod tests {
     fn format_change_abs_cases() {
         assert_eq!(format_change_abs(2.4, "USD"), "+2.40");
         assert_eq!(format_change_abs(2.86, "USD"), "+2.86");
-        assert_eq!(format_change_abs(-0.5, "USD"), "-0.50");
+        assert_eq!(format_change_abs(-0.5, "USD"), "−0.50");
         assert_eq!(format_change_abs(0.0, "USD"), "+0.00");
         assert_eq!(format_change_abs(-0.0, "USD"), "+0.00");
         assert_eq!(format_change_abs(-0.001, "USD"), "+0.00");
         assert_eq!(format_change_abs(1234.5, "USD"), "+1,234.50");
-        assert_eq!(format_change_abs(-1234.5, "USD"), "-1,234.50");
+        assert_eq!(format_change_abs(-1234.5, "USD"), "−1,234.50");
         assert_eq!(format_change_abs(f64::NAN, "USD"), "—");
     }
 
@@ -941,11 +943,11 @@ mod tests {
             ..QuoteSnapshot::default()
         };
         let loser_pct = row_display(&loser, ChangeMode::PercentageChange);
-        assert_eq!(loser_pct.change, "-0.50%");
+        assert_eq!(loser_pct.change, "−0.50%");
         assert!(!loser_pct.gain);
         assert_eq!(loser_pct.secondary, "After hours +0.10%");
         let loser_abs = row_display(&loser, ChangeMode::PriceChange);
-        assert_eq!(loser_abs.change, "-0.50");
+        assert_eq!(loser_abs.change, "−0.50");
         assert!(!loser_abs.gain);
         // Market cap mode changes only the primary text, never the gain flag or secondary.
         let loser_cap = row_display(&loser, ChangeMode::MarketCap);
@@ -988,7 +990,7 @@ mod tests {
         let d = custom_range_display(Some(145.10), Some(141.22));
         assert_eq!(d.start_price, "145.10");
         assert_eq!(d.end_price, "141.22");
-        assert_eq!(d.change, "-2.67%"); // 141.22 / 145.10 - 1 = -2.6736%
+        assert_eq!(d.change, "−2.67%"); // 141.22 / 145.10 - 1 = -2.6736%
         assert!(!d.gain);
     }
 

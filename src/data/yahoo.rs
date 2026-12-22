@@ -54,7 +54,7 @@
 //!     * Closed (after the post close / overnight / weekend, with post-session candles or
 //!       meta.postMarketPrice present in the fetched session) -> the last post-market price
 //!       is KEPT, `extended_prev_close` = Some(regular_price). WP2-B's `secondary_line`
-//!       relies on this to keep showing "After hours -0.60%" beneath the regular number
+//!       relies on this to keep showing "After hours −0.60%" beneath the regular number
 //!       until a new pre-market quote replaces it.
 //!     * PreMarket -> last candle in the pre window; `extended_prev_close` =
 //!       Some(regular_price) — the MOST RECENT regular close (e.g. Friday
@@ -1467,7 +1467,7 @@ mod tests {
     fn post_market_secondary_matches_acceptance_scenario() {
         // Acceptance scenario from WP2-B: regular close 102.4 vs prior close 100.0
         // (+2.40%); the last post-market candle is 101.784, so the secondary line must
-        // show "After hours -0.60%" measured from 102.4 (NOT from 100.0).
+        // show "After hours −0.60%" measured from 102.4 (NOT from 100.0).
         let base = 1_780_000_000i64;
         let payload = json!({
             "chart": {
@@ -1504,14 +1504,14 @@ mod tests {
         approx(q.extended_change_pct().unwrap(), -0.6015625);
 
         let secondary = super::super::session::secondary_line(&q);
-        assert_eq!(secondary, "After hours -0.60%");
+        assert_eq!(secondary, "After hours −0.60%");
         let row = super::super::session::row_display(
             &q,
             super::super::session::ChangeMode::PercentageChange,
         );
         assert_eq!(row.change, "+2.40%");
         assert!(row.gain);
-        assert_eq!(row.secondary, "After hours -0.60%");
+        assert_eq!(row.secondary, "After hours −0.60%");
 
         // Directly constructed field shape pins the contract independent of parsing.
         let direct = QuoteSnapshot {
