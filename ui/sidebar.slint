@@ -501,8 +501,9 @@ export component Sidebar inherits Rectangle {
         }
 
         VerticalLayout {
-            // Top row aligned with the tab strip: the ⋯⌄ window-options
+            // Top row aligned with the detail toolbar: the ⋯⌄ window-options
             // capsule lives here on the Mac, not beside the watchlist title.
+            // The tab strip occupies its own row below the toolbar.
             Rectangle {
                 height: 38px;
                 // Dragging this strip moves the window; double-click maximizes.

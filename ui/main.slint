@@ -56,7 +56,7 @@ component ResizeHandle inherits TouchArea {
         }
     }
 }
-import { DetailPane, NewsFeed } from "detail.slint";
+import { DetailPane, NewsFeed, DetailToolbar } from "detail.slint";
 import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
 import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu, RemoveSymbolDialog, ShareMenu } from "menus.slint";
@@ -338,6 +338,23 @@ export component MainWindow inherits Window {
         VerticalLayout {
             horizontal-stretch: 1;
 
+            // Mac toolbar row: Share/More at the detail edge, level with the
+            // sidebar's traffic lights and window-options capsule. The tab
+            // strip keeps its own row below it.
+            DetailToolbar {
+                symbol: root.selected-symbol;
+                share-clicked => {
+                    root.share-x = root.width - 222px;
+                    root.share-y = 40px;
+                    root.share-symbol = root.selected-symbol;
+                }
+                more-clicked => {
+                    root.window-menu-x = root.width - 220px;
+                    root.window-menu-y = 40px;
+                    root.window-menu-open = !root.window-menu-open;
+                }
+            }
+
             Tabs {
                 tabs: root.tabs;
                 active-tab: root.active-tab;
@@ -366,12 +383,6 @@ export component MainWindow inherits Window {
             story-action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
             more-data => { root.more-data(); }
             add-earnings-event => { root.add-earnings-event(); }
-            share-clicked => {
-                root.share-x = root.width - 200px;
-                root.share-y = 90px;
-                root.share-symbol = root.selected-symbol;
-            }
-            more-clicked => { root.window-menu-x = root.width - 220px; root.window-menu-y = 90px; root.window-menu-open = !root.window-menu-open; }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
             axis-labels: root.detail-axis-labels;

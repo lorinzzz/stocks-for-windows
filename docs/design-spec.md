@@ -52,8 +52,9 @@ Region metrics (top → bottom):
 | Watchlist header | 42 px |
 | Watchlist rows | 90 px each in a scrollable list |
 | Sidebar footer | 34 px below a 1 px hairline |
-| Tab strip | 38 px, detail column only |
-| Detail header | 94 px (114 px when an extended-hours line is present) |
+| Detail toolbar | 38 px, detail column only; Share/More right-aligned, level with the sidebar top row |
+| Tab strip | 38 px, detail column only, below the toolbar |
+| Detail header | Content-sized: about 87 px (about 103 px when an extended-hours line is present) |
 | Range strip / hover readout | 40 px |
 | Chart | Flexible; min 140 px, preferred 235 px |
 | X-axis labels | 30 px |
@@ -77,8 +78,9 @@ The sidebar is always visible (no show/hide control ships).
 | **Watchlist header** | Above the list | List name 15/700 + stacked `⌃⌄`; opens the watchlist popup |
 | **Watchlist row** | List | 90 px; see §5 |
 | **Sidebar footer** | Bottom | `yahoo!finance` wordmark left, market status right, 11 px secondary |
-| **Tab strip** | Detail column top | 38 px; segmented rounded track, evenly distributed segments, capsule active pill, `+` button; see §2.1 |
-| **Detail header** | Detail pane | Symbol 40/800, name 19, `EXCHANGE · CURRENCY` 13 uppercase; share and `⋯` circular buttons (34 px); price 18/700, change 15/600, range caption 12 |
+| **Tab strip** | Detail column, below the toolbar | 38 px; segmented rounded track, evenly distributed segments, capsule active pill, `+` button; see §2.1 |
+| **Detail toolbar** | Detail column top | 38 px; share and `⋯` circular buttons (34 px) right-aligned with the tab strip's 6 px right inset |
+| **Detail header** | Detail pane | Symbol 40/800, name 19, `EXCHANGE · CURRENCY` 13 uppercase; price 18/700, change 15/600, range caption 12 |
 | **Earnings banner** | Above the range strip | 28 px accent-tinted banner: `Earnings Report <date>` + `Add to Calendar`; shown only within 14 days of the report |
 | **Range strip** | Under the header | 11 ranges `1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL`, 14 px, spread edge to edge; selection is global and persisted |
 | **Chart** | Main body | 2 px trend-colored line, 22% area gradient, up to 5 × 5 gridlines, dotted baseline on 1D only, volume band, axis labels; 13% headroom above and 8% below the observed span |
@@ -91,7 +93,7 @@ The sidebar is always visible (no show/hide control ships).
 
 ### 2.1 Tab strip
 
-- 38 px tall on the window background with a bottom hairline; sits **only over the detail pane**, not over the sidebar.
+- 38 px tall on the window background with a bottom hairline; sits **only over the detail pane**, below the detail toolbar, not over the sidebar.
 - Track: 26 px rounded capsule (`elevated-card` at 55% alpha), 6 px inset, horizontally flickable when tabs overflow.
 - Segments are evenly distributed across the track (`content width / tab count`; 112 px minimum per tab when the strip overflows and scrolls).
 - Active segment: capsule pill (`elevated-card` brightened 22%) with bold 13 px primary text; inactive tabs are 13 px secondary; hover shows a soft pill.

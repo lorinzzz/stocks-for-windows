@@ -72,13 +72,16 @@ Sources: reference stills and video frames analyzed at
 
 ## 4. Detail pane
 
+- Toolbar (38 px, above the tab strip): two 34 px circular bordered buttons
+  (share, ⋯) right-aligned 6 px from the edge, level with the sidebar's
+  traffic-light row.
 - Header: **symbol 40 px / weight 800** · inline 19 px gray company name ·
-  own line: `EXCHANGE · CURRENCY` 13 px gray uppercase · right column: two
-  34 px circular bordered buttons (share, ⋯) above the quote · bold 18 px
-  price + 15 px semibold signed gain/loss change BESIDE it · 12 px gray range
-  sublabel under the price (`Past 10 Years` on long ranges; absent on 1D) ·
-  full-width hairline. Header height 94 px, or 114 px with an extended-hours
-  line.
+  own line: `EXCHANGE · CURRENCY` 13 px gray uppercase · right column: quote
+  block centered on the symbol row · bold 18 px price + 15 px semibold signed
+  gain/loss change BESIDE it · 12 px gray range sublabel under the price
+  (`Past 10 Years` on long ranges; absent on 1D) · full-width hairline.
+  Header height follows its content (about 87 px, about 103 px with an
+  extended-hours line).
 - Range selector: 11 options spread edge-to-edge (percent positions, 14 px).
   Selected = **28 px rounded pill** (`elevated-card` brightened 55%, bold
   primary text); unselected show a plain hover pill. Selection is global and
@@ -143,9 +146,9 @@ Sources: reference stills and video frames analyzed at
   Watchlist · Add to Favorite Watchlist… · gap · Saved Stories · Close
   Window.
 - **Share menu**: Copy Link · Open in Browser.
-- **Tab strip** (over the detail pane only, 38 px): rounded segmented track
-  (`elevated-card` 55%), evenly distributed segments, capsule active pill,
-  hover close disc, circular `+`.
+- **Tab strip** (over the detail pane only, 38 px, below the toolbar): rounded
+  segmented track (`elevated-card` 55%), evenly distributed segments, capsule
+  active pill, hover close disc, circular `+`.
 
 ## 6. Menus, dialogs, animation
 

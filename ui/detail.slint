@@ -4,7 +4,7 @@ import { CustomRangeOverlay } from "custom-range-overlay.slint";
 import { NewsItem } from "common.slint";
 import { PointData, StatItem } from "common.slint";
 
-// Purely visual header affordances (share / more). The real actions are v2.
+// Restrained circular toolbar affordances (share / more), as on the Mac.
 component HeaderButton inherits Rectangle {
     width: 34px;
     height: 34px;
@@ -40,6 +40,44 @@ component MoreGlyph inherits Rectangle {
             height: 2px;
             border-radius: 1px;
             background: Theme.text-secondary;
+        }
+    }
+}
+
+// Detail toolbar: on macOS Share and More sit in their own 38 px row above
+// the tab strip, level with the sidebar's traffic-light row. The tab strip
+// keeps the row below it.
+export component DetailToolbar inherits Rectangle {
+    in property <string> symbol;
+    callback share-clicked();
+    callback more-clicked();
+
+    height: 38px;
+    HorizontalLayout {
+        // Same 6 px right inset as the tab strip's + button, so both rows
+        // end on one right edge.
+        padding-right: 6px;
+        spacing: 8px;
+        alignment: end;
+        cross-axis-alignment: center;
+
+        HeaderButton {
+            accessible-role: button;
+            accessible-label: "Copy link for " + root.symbol;
+            ShareGlyph { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.share-clicked(); }
+            }
+        }
+        HeaderButton {
+            accessible-role: button;
+            accessible-label: "More actions";
+            MoreGlyph { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.more-clicked(); }
+            }
         }
     }
 }
@@ -318,15 +356,13 @@ export component DetailPane inherits Rectangle {
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
-    callback share-clicked();
-    callback more-clicked();
     // Graph/news split, persisted by the app shell (0.3..0.5).
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
-    private property <length> header-height: root.secondary.is-empty ? 94px : 114px;
-    // Space left for the chart + divider + feed after every fixed strip.
+    // Space left for the chart + divider + feed after every fixed strip. The
+    // header is content-sized now that Share/More live in the toolbar.
     private property <length> pair-space: max(200px,
-        root.height - root.header-height - 1px - 40px
+        root.height - header.height - 1px - 40px
             - (root.earnings-text.is-empty ? 0px : 40px)
             - (root.x-count > 0 ? 30px : 0px)
             - (root.volume-bars.length > 0 ? 18px : 0px)
@@ -414,15 +450,15 @@ export component DetailPane inherits Rectangle {
     VerticalLayout {
         visible: !root.symbol.is-empty;
         // The flexible company name yields space to the quote on the right.
-        VerticalLayout {
+        // Share/More moved to the 38 px toolbar above the tab strip, so the
+        // header sizes to its content and the chart keeps the reclaimed height.
+        header := VerticalLayout {
             padding-left: root.inset;
             padding-right: root.inset;
             padding-top: 10px;
             padding-bottom: 10px;
-            height: root.secondary.is-empty ? 94px : 114px;
 
             HorizontalLayout {
-                height: 74px;
                 spacing: 16px;
 
                 VerticalLayout {
@@ -465,29 +501,9 @@ export component DetailPane inherits Rectangle {
                 VerticalLayout {
                     alignment: start;
                     spacing: 0px;
-                    // Visual-only circular affordances, kept above the quote line.
-                    HorizontalLayout {
-                        height: 34px;
-                        spacing: 8px;
-                        Rectangle { horizontal-stretch: 1; }
-                        HeaderButton {
-                            accessible-role: button;
-                            accessible-label: "Copy link for " + root.symbol;
-                            ShareGlyph { }
-                            touche := TouchArea {
-                                clicked => { root.share-clicked(); }
-                            }
-                        }
-                        HeaderButton {
-                            MoreGlyph { }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                accessible-role: button;
-                                accessible-label: "More actions";
-                                clicked => { root.more-clicked(); }
-                            }
-                        }
-                    }
+                    // Center the quote row on the 50 px symbol row, where the
+                    // Mac puts it; the period caption stays right under it.
+                    padding-top: (50px - 24px) / 2;
                     HorizontalLayout {
                         height: 24px;
                         spacing: 10px;
