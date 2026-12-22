@@ -298,23 +298,26 @@ component WatchRow inherits Rectangle {
         badge := Rectangle {
             x: root.right-edge - self.width;
             y: root.line-y + 24px;
-            // One width for every value, like Apple's column; the text is
-            // right-aligned inside it.
-            width: 72px;
+            // One width for every value, like Apple's column (measured 68px);
+            // the text is right-aligned inside it.
+            width: 68px;
             height: 21px;
             // A rounded rectangle, not a capsule.
-            border-radius: 5px;
+            border-radius: 4px;
             visible: root.row-data.change != "";
             background: root.row-data.change == "—" ? Theme.text-secondary : root.trend;
             change := Text {
-                width: parent.width;
-                height: 100%;
+                // Mac reference: right-aligned with ~5px padding, optically
+                // lifted 1px inside the badge.
+                y: -1px;
+                width: parent.width - 5px;
+                height: parent.height;
                 text: root.row-data.change;
                 font-family: Theme.font-text;
                 font-size: 14px;
                 font-weight: 700;
                 color: Theme.text-primary.brighter(0.05);
-                horizontal-alignment: center;
+                horizontal-alignment: right;
                 vertical-alignment: center;
                 overflow: elide;
             }

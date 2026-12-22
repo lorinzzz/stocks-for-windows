@@ -23,8 +23,11 @@ component ResizeHandle inherits TouchArea {
     accessible-label: dir == 1 ? "Resize right edge"
         : dir == 4 ? "Resize left edge"
         : dir == 2 ? "Resize bottom edge"
+        : dir == 8 ? "Resize top edge"
         : dir == 3 ? "Resize bottom right corner"
         : dir == 6 ? "Resize bottom left corner"
+        : dir == 9 ? "Resize top right corner"
+        : dir == 12 ? "Resize top left corner"
         : "Resize window";
     mouse-cursor: dir == 1 ? e-resize
         : dir == 2 ? s-resize
@@ -419,13 +422,19 @@ export component MainWindow inherits Window {
     // border for Windows to hit-test, so edges are handled in the UI.
     if true : Rectangle {
         background: transparent;
-        ResizeHandle { dir: 1; x: root.width - 6px; y: 38px; width: 6px; height: root.height - 50px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
-        ResizeHandle { dir: 4; x: 0px; y: 38px; width: 6px; height: root.height - 50px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        // Edges first, corners last (later siblings win). 6px edges and 12px
+        // corners keep the diagonal cursor close to the actual border.
+        ResizeHandle { dir: 8; x: 6px; y: 0px; width: root.width - 12px; height: 6px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 1; x: root.width - 6px; y: 12px; width: 6px; height: root.height - 24px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 4; x: 0px; y: 12px; width: 6px; height: root.height - 24px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
         ResizeHandle { dir: 2; x: 6px; y: root.height - 6px; width: root.width - 12px; height: 6px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
-        // Corners come last so they win over the edge strips; 18px is much
-        // easier to hit than the old 12px single corner.
-        ResizeHandle { dir: 6; x: 0px; y: root.height - 18px; width: 18px; height: 18px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
-        ResizeHandle { dir: 3; x: root.width - 18px; y: root.height - 18px; width: 18px; height: 18px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 12; x: 0px; y: 0px; width: 12px; height: 12px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        // L-shaped top-right grip: the + button starts 6px from the edge, so
+        // a full square would steal part of its hit area.
+        ResizeHandle { dir: 9; x: root.width - 12px; y: 0px; width: 12px; height: 6px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 9; x: root.width - 6px; y: 0px; width: 6px; height: 12px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 6; x: 0px; y: root.height - 12px; width: 12px; height: 12px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
+        ResizeHandle { dir: 3; x: root.width - 12px; y: root.height - 12px; width: 12px; height: 12px; resize(d, p, x, y) => { root.resize-window(d, p, x, y); } }
     }
 
     // Deferred on purpose: when one overlay closes and another opens in the

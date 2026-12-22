@@ -27,7 +27,7 @@ Sources: reference stills and video frames analyzed at
   of the text** (grows with the sidebar from 43 to 140 px, 30 px tall, 1.5 px
   stroke, soft area fill, dashed baseline at 32% of the trend color; blank
   when no series) · right column: **price 17/700** · **change badge**
-  (72 × 21 px, radius 5, right-aligned near-white bold 14 text on the solid
+  (68 × 21 px, radius 4, right-aligned near-white bold 14 text on the solid
   gain/loss fill, signed value; `—` on gray when unavailable; clicking cycles
   Price → Percentage → Market Cap) · optional **extended-hours line**
   (12 px, right-aligned, e.g. `After hours -0.60%`).
