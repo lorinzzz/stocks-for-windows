@@ -25,6 +25,8 @@ component TabItem inherits Rectangle {
     in property <bool> is-last;
     callback selected();
     callback closed();
+    // Wheel delta while the strip overflows; the parent maps it to content-x.
+    callback scrolled(length);
 
     private property <string> title: root.tab-data.symbol == "" ? "New Tab" : root.tab-data.symbol;
     // Close disc (16px) + right margin: the clickable close zone is 26px wide.
@@ -85,6 +87,10 @@ component TabItem inherits Rectangle {
         mouse-cursor: pointer;
         accessible-role: button;
         accessible-label: root.title;
+        scroll-event(ev) => {
+            root.scrolled(ev.delta-y);
+            return accept;
+        }
         clicked => {
             if (root.over-close) {
                 root.closed();
@@ -166,31 +172,38 @@ export component Tabs inherits Rectangle {
                 is-last: i == root.tabs.length - 1;
                 selected => { root.tab-selected(i); }
                 closed => { root.tab-closed(i); }
+                scrolled(dy) => {
+                    tab-scroll.content-x = min(0px,
+                        max(tab-scroll.width - tab-scroll.content-width,
+                            tab-scroll.content-x - dy));
+                }
             }
         }
     }
 
     // Keep the active tab inside the scrollable strip (Ctrl+Tab, clicks and
     // closes). Segments are evenly distributed, so the active range is known.
+    private property <length> strip-width: tab-scroll.width;
     private property <length> segment-width: root.tabs.length <= 1
-        ? tab-scroll.width
+        ? root.strip-width
         : tab-scroll.content-width / root.tabs.length;
     private property <length> active-left: root.segment-width * max(0, root.active-tab);
     private property <length> active-right: root.active-left + root.segment-width;
-    changed active-tab => {
+    function ensure-active-visible() {
+        // Before the first layout pass the width is 0; scrolling then would
+        // pin the strip to the wrong end.
+        if (tab-scroll.width <= 0px || root.tabs.length <= 1) { return; }
         if (root.active-left < -tab-scroll.content-x) {
-            tab-scroll.content-x = -root.active-left;
+            tab-scroll.content-x = max(tab-scroll.width - tab-scroll.content-width,
+                -root.active-left);
         } else if (root.active-right > -tab-scroll.content-x + tab-scroll.width) {
-            tab-scroll.content-x = tab-scroll.width - root.active-right;
+            tab-scroll.content-x = min(0px, max(tab-scroll.width - tab-scroll.content-width,
+                tab-scroll.width - root.active-right));
         }
     }
-    changed tabs => {
-        if (root.active-left < -tab-scroll.content-x) {
-            tab-scroll.content-x = -root.active-left;
-        } else if (root.active-right > -tab-scroll.content-x + tab-scroll.width) {
-            tab-scroll.content-x = tab-scroll.width - root.active-right;
-        }
-    }
+    changed active-tab => { ensure-active-visible(); }
+    changed tabs => { ensure-active-visible(); }
+    changed strip-width => { ensure-active-visible(); }
 
     PlusButton {
         x: parent.width - 6px - 26px;

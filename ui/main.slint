@@ -45,10 +45,8 @@ export component MainWindow inherits Window {
     no-frame: true;
     preferred-width: 1000px;
     preferred-height: 680px;
-    in property <length> window-width-limit;
-    in property <length> window-height-limit;
-    max-width: root.window-width-limit;
-    max-height: root.window-height-limit;
+    // The native size bounds (450x560 minimum, 3840x2160 maximum) are
+    // enforced by src/window_size.rs and the in-app resize grips.
     background: Theme.window-bg;
 
     // --- app state (Rust writes; UI reads) ---
@@ -116,7 +114,7 @@ export component MainWindow inherits Window {
     in-out property <bool> window-menu-open: false;
     // Where the shared window menu drops: under the sidebar capsule or the
     // detail header's ⋯ button, whichever opened it.
-    in-out property <length> window-menu-x: 202px;
+    in-out property <length> window-menu-x: root.effective-sidebar-width - 58px;
     in-out property <length> window-menu-y: 35px;
     // Watchlist display sort (View > Sort Watchlist By): 0 Manual, 1 Price
     // Change, 2 Percentage Change, 3 Market Cap, 4 Symbol, 5 Name.
@@ -134,6 +132,8 @@ export component MainWindow inherits Window {
     in-out property <length> sidebar-width: 260px;
     private property <length> sidebar-max-width:
         max(200px, min(460px, root.width - 6px - 450px));
+    private property <length> effective-sidebar-width:
+        min(root.sidebar-width, root.sidebar-max-width);
     // News feed's share of the chart/news split (see ui/detail.slint).
     in-out property <float> news-share: 0.4;
 
@@ -240,13 +240,17 @@ export component MainWindow inherits Window {
             }
             new-tab-requested => { root.new-tab-opened(); }
             close-tab-requested => { root.tab-closed(root.active-tab); }
-            window-menu-requested => { root.window-menu-x = 202px; root.window-menu-y = 35px; root.window-menu-open = true; }
+            window-menu-requested => {
+                root.window-menu-x = root.effective-sidebar-width - 58px;
+                root.window-menu-y = 35px;
+                root.window-menu-open = true;
+            }
             save-story-requested => { root.save-story-requested(); }
             window-close-requested => { root.close-window-requested(); }
             window-minimize-requested => { root.minimize-window-requested(); }
             window-maximize-requested => { root.maximize-window-requested(); }
             window-drag(phase) => { root.drag-window(phase); }
-            sidebar-width: root.sidebar-width;
+            sidebar-width: root.effective-sidebar-width;
         }
 
         // 6px drag handle between the watchlist and the detail pane. The

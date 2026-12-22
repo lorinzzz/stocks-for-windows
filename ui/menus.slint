@@ -31,14 +31,18 @@ component Surface inherits Rectangle {
 
 component DialogPanel inherits Surface {
     in property <length> window-width;
+    in property <length> window-height;
     in property <length> panel-width;
     in property <string> title;
     in property <string> subtitle;
 
-    // Center over the detail pane, falling back inside the window on resize.
+    // Centered in the window (independent of the watchlist width), falling
+    // back inside it on resize.
     width: min(root.panel-width, max(0px, root.window-width - 24px));
-    x: ((root.window-width + 260px - self.width) / 2).clamp(12px, root.window-width - self.width - 12px);
+    x: ((root.window-width - self.width) / 2).clamp(12px, root.window-width - self.width - 12px);
     height: content.preferred-height;
+    y: ((root.window-height - self.height) / 2)
+        .clamp(8px, max(8px, root.window-height - self.height - 8px));
     content := VerticalLayout {
         padding: 20px;
         spacing: 16px;
@@ -95,6 +99,9 @@ component MenuRow inherits Rectangle {
     // same whether it was reached with the pointer or the arrow keys.
     in property <bool> highlighted;
     callback clicked();
+    // Lets each menu move its keyboard index to the hovered row, so Enter
+    // never activates a different row than the one under the pointer.
+    callback hovered();
 
     accessible-role: button;
     accessible-label: root.label;
@@ -118,7 +125,10 @@ component MenuRow inherits Rectangle {
         }
         Label { text: root.label; horizontal-stretch: 1; }
     }
-    hit := TouchArea { clicked => { root.clicked(); } }
+    hit := TouchArea {
+        clicked => { root.clicked(); }
+        changed has-hover => { if (self.has-hover) { root.hovered(); } }
+    }
 }
 
 // Inset hairline between groups of menu rows: a 1px Theme.separator line
@@ -310,6 +320,7 @@ export component WatchlistMenu inherits Rectangle {
                             label: entry.name;
                             checked: entry.checked;
                             highlighted: keys.highlighted == i;
+                            hovered => { keys.highlighted = i; }
                             clicked => { root.select-row(i); }
                         }
                     }
@@ -328,11 +339,13 @@ export component WatchlistMenu inherits Rectangle {
                 MenuRow {
                     label: "Manage Watchlists";
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.manage;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.manage; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.manage); }
                 }
                 MenuRow {
                     label: "New Watchlist";
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.create;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.create; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.create); }
                 }
 
@@ -351,36 +364,42 @@ export component WatchlistMenu inherits Rectangle {
                     label: "Manual";
                     checked: root.sort-key == 0;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-manual;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-manual; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-manual); }
                 }
                 MenuRow {
                     label: "Price Change";
                     checked: root.sort-key == 1;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-price-change;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-price-change; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-price-change); }
                 }
                 MenuRow {
                     label: "Percentage Change";
                     checked: root.sort-key == 2;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-percentage-change;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-percentage-change; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-percentage-change); }
                 }
                 MenuRow {
                     label: "Market Cap";
                     checked: root.sort-key == 3;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-market-cap;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-market-cap; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-market-cap); }
                 }
                 MenuRow {
                     label: "Symbol";
                     checked: root.sort-key == 4;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-symbol;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-symbol; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-symbol); }
                 }
                 MenuRow {
                     label: "Name";
                     checked: root.sort-key == 5;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-name;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-name; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-name); }
                 }
                 MenuSeparator { }
@@ -388,12 +407,14 @@ export component WatchlistMenu inherits Rectangle {
                     label: "Ascending";
                     checked: root.sort-ascending;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-ascending;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-ascending; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-ascending); }
                 }
                 MenuRow {
                     label: "Descending";
                     checked: !root.sort-ascending;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-descending;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.sort-descending; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.sort-descending); }
                 }
                 MenuSeparator { }
@@ -401,12 +422,14 @@ export component WatchlistMenu inherits Rectangle {
                     label: "Show Currency";
                     checked: root.show-currency;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.show-currency;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.show-currency; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.show-currency); }
                 }
                 MenuSeparator { }
                 MenuRow {
                     label: "Reset Pane Sizes";
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.reset-layout;
+                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.reset-layout; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.reset-layout); }
                 }
             }
@@ -482,38 +505,45 @@ export component RowContextMenu inherits Rectangle {
             MenuRow {
                 label: "Open in New Tab";
                 highlighted: keys.highlighted == 0;
+                hovered => { keys.highlighted = 0; }
                 clicked => { root.activate-row(0); }
             }
             MenuRow {
                 label: "Open in New Window";
                 highlighted: keys.highlighted == 1;
+                hovered => { keys.highlighted = 1; }
                 clicked => { root.activate-row(1); }
             }
             MenuSeparator { }
             MenuRow {
                 label: "Share…";
                 highlighted: keys.highlighted == 2;
+                hovered => { keys.highlighted = 2; }
                 clicked => { root.activate-row(2); }
             }
             MenuRow {
                 label: "Copy Link";
                 highlighted: keys.highlighted == 3;
+                hovered => { keys.highlighted = 3; }
                 clicked => { root.activate-row(3); }
             }
             MenuRow {
                 label: "Manage Symbol";
                 highlighted: keys.highlighted == 4;
+                hovered => { keys.highlighted = 4; }
                 clicked => { root.activate-row(4); }
             }
             MenuSeparator { }
             MenuRow {
                 label: "Add to Watchlist…";
                 highlighted: keys.highlighted == 5;
+                hovered => { keys.highlighted = 5; }
                 clicked => { root.activate-row(5); }
             }
             MenuRow {
                 label: "Remove from Watchlist";
                 highlighted: keys.highlighted == 6;
+                hovered => { keys.highlighted = 6; }
                 clicked => { root.activate-row(6); }
             }
         }
@@ -581,17 +611,17 @@ export component WindowMenu inherits Rectangle {
         border-radius: 8px;
         menu := VerticalLayout {
             padding: 5px;
-            MenuRow { label: "New Window"; highlighted: keys.highlighted == 0; clicked => { root.activate-row(0); } }
-            MenuRow { label: "New Tab"; highlighted: keys.highlighted == 1; clicked => { root.activate-row(1); } }
-            MenuRow { label: "New Watchlist"; highlighted: keys.highlighted == 2; clicked => { root.activate-row(2); } }
-            MenuRow { label: "Manage Watchlists"; highlighted: keys.highlighted == 3; clicked => { root.activate-row(3); } }
+            MenuRow { label: "New Window"; highlighted: keys.highlighted == 0; hovered => { keys.highlighted = 0; } clicked => { root.activate-row(0); } }
+            MenuRow { label: "New Tab"; highlighted: keys.highlighted == 1; hovered => { keys.highlighted = 1; } clicked => { root.activate-row(1); } }
+            MenuRow { label: "New Watchlist"; highlighted: keys.highlighted == 2; hovered => { keys.highlighted = 2; } clicked => { root.activate-row(2); } }
+            MenuRow { label: "Manage Watchlists"; highlighted: keys.highlighted == 3; hovered => { keys.highlighted = 3; } clicked => { root.activate-row(3); } }
             MenuSeparator { }
-            MenuRow { label: "Share…"; highlighted: keys.highlighted == 4; clicked => { root.activate-row(4); } }
-            MenuRow { label: "Add to Watchlist"; highlighted: keys.highlighted == 5; clicked => { root.activate-row(5); } }
-            MenuRow { label: "Add to Favorite Watchlist…"; highlighted: keys.highlighted == 6; clicked => { root.activate-row(6); } }
+            MenuRow { label: "Share…"; highlighted: keys.highlighted == 4; hovered => { keys.highlighted = 4; } clicked => { root.activate-row(4); } }
+            MenuRow { label: "Add to Watchlist"; highlighted: keys.highlighted == 5; hovered => { keys.highlighted = 5; } clicked => { root.activate-row(5); } }
+            MenuRow { label: "Add to Favorite Watchlist…"; highlighted: keys.highlighted == 6; hovered => { keys.highlighted = 6; } clicked => { root.activate-row(6); } }
             MenuSeparator { }
-            MenuRow { label: "Saved Stories"; highlighted: keys.highlighted == 7; clicked => { root.activate-row(7); } }
-            MenuRow { label: "Close Window"; highlighted: keys.highlighted == 8; clicked => { root.activate-row(8); } }
+            MenuRow { label: "Saved Stories"; highlighted: keys.highlighted == 7; hovered => { keys.highlighted = 7; } clicked => { root.activate-row(7); } }
+            MenuRow { label: "Close Window"; highlighted: keys.highlighted == 8; hovered => { keys.highlighted = 8; } clicked => { root.activate-row(8); } }
         }
     }
 }
@@ -613,6 +643,8 @@ export component RemoveSymbolDialog inherits Rectangle {
     Surface {
         width: min(370px, parent.width - 24px);
         height: body.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
         body := VerticalLayout {
             padding: 18px;
             spacing: 12px;
@@ -659,8 +691,8 @@ export component ShareMenu inherits Rectangle {
         y: clamp(8px, root.anchor-y, root.height - self.height - 8px);
         actions := VerticalLayout {
             padding: 5px;
-            MenuRow { label: "Copy Link"; highlighted: keys.highlighted == 0; clicked => { root.activate-row(0); } }
-            MenuRow { label: "Open in Browser"; highlighted: keys.highlighted == 1; clicked => { root.activate-row(1); } }
+            MenuRow { label: "Copy Link"; highlighted: keys.highlighted == 0; hovered => { keys.highlighted = 0; } clicked => { root.activate-row(0); } }
+            MenuRow { label: "Open in Browser"; highlighted: keys.highlighted == 1; hovered => { keys.highlighted = 1; } clicked => { root.activate-row(1); } }
         }
     }
 }
@@ -768,6 +800,7 @@ export component ManageDialog inherits Rectangle {
         }
         DialogPanel {
             window-width: root.width;
+            window-height: root.height;
             panel-width: 400px;
             title: "Manage Watchlists";
             subtitle: "Create, rename, reorder, and delete watchlists.";
@@ -888,6 +921,7 @@ export component NewListDialog inherits Rectangle {
         }
         DialogPanel {
             window-width: root.width;
+            window-height: root.height;
             panel-width: 350px;
             title: "New Watchlist";
             subtitle: "Enter a name for this watchlist.";
@@ -1000,6 +1034,7 @@ export component AddSymbolDialog inherits Rectangle {
         }
         DialogPanel {
             window-width: root.width;
+            window-height: root.height;
             panel-width: 360px;
             title: "Add to Watchlist";
             subtitle: "Choose which watchlists \{root.symbol} appears in.";

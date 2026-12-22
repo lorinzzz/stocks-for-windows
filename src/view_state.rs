@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 450.0;
+// Tall enough for the fixed detail strips (header, ranges, axis, stats, link)
+// plus the chart/news minimums and the tab strip.
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 620.0;
 pub(crate) const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 
@@ -14,8 +18,8 @@ pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 // The News feed's share of the chart/news split: a deliberately narrow range
 // around the 0.4 default. The UI additionally clamps by pixels (chart >=
 // ~240, news >= ~120).
-pub(crate) const MIN_NEWS_SHARE: f32 = 0.3;
-pub(crate) const MAX_NEWS_SHARE: f32 = 0.5;
+pub(crate) const MIN_NEWS_SHARE: f32 = 0.35;
+pub(crate) const MAX_NEWS_SHARE: f32 = 0.45;
 pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;
 
 #[derive(Deserialize, Serialize)]
@@ -31,9 +35,7 @@ pub struct ViewState {
     pub size: Option<(f32, f32)>,
     pub position: Option<(i32, i32)>,
     pub maximized: bool,
-    #[serde(deserialize_with = "lenient_f32")]
     pub sidebar_width: f32,
-    #[serde(deserialize_with = "lenient_f32")]
     pub news_share: f32,
 }
 
@@ -56,19 +58,6 @@ impl Default for ViewState {
     }
 }
 
-/// A wrong type or null for one of the pane-layout fields must not discard
-/// every other setting in an old file. NaN means "fall back to the default";
-/// load() normalizes it (serde_json would write it as null).
-fn lenient_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<f32>::deserialize(deserializer)
-        .ok()
-        .flatten()
-        .unwrap_or(f32::NAN))
-}
-
 fn clamp_sidebar_width(width: f32) -> f32 {
     if width.is_nan() {
         DEFAULT_SIDEBAR_WIDTH
@@ -87,14 +76,40 @@ fn clamp_news_share(share: f32) -> f32 {
 
 impl ViewState {
     pub fn load(path: &Path) -> Self {
-        let mut state: Self = fs::read(path)
+        // Read field by field: one malformed value must not discard every
+        // other setting in the file.
+        fn field<T: serde::de::DeserializeOwned>(
+            value: Option<&serde_json::Value>,
+            key: &str,
+        ) -> Option<T> {
+            value
+                .and_then(|value| value.get(key))
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+        }
+
+        let value: Option<serde_json::Value> = fs::read(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let mut state = Self::default();
+        state.tabs = field(value.as_ref(), "tabs").unwrap_or_default();
+        state.active_tab = field(value.as_ref(), "active_tab").unwrap_or_default();
+        state.sort_key = field(value.as_ref(), "sort_key").unwrap_or_default();
+        state.sort_ascending = field(value.as_ref(), "sort_ascending").unwrap_or_default();
+        state.change_mode = field(value.as_ref(), "change_mode").unwrap_or_default();
+        state.range = field(value.as_ref(), "range").unwrap_or_default();
+        state.show_currency = field(value.as_ref(), "show_currency").unwrap_or_default();
+        state.size = field(value.as_ref(), "size").unwrap_or_default();
+        state.position = field(value.as_ref(), "position").unwrap_or_default();
+        state.maximized = field(value.as_ref(), "maximized").unwrap_or_default();
+        state.sidebar_width =
+            field(value.as_ref(), "sidebar_width").unwrap_or(DEFAULT_SIDEBAR_WIDTH);
+        state.news_share = field(value.as_ref(), "news_share").unwrap_or(DEFAULT_NEWS_SHARE);
         state.tabs.truncate(64);
         state.active_tab = state.active_tab.min(state.tabs.len().saturating_sub(1));
         state.size = state.size.filter(|(w, h)| {
-            (450.0..=MAX_WINDOW_WIDTH).contains(w) && (400.0..=MAX_WINDOW_HEIGHT).contains(h)
+            (MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(w)
+                && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(h)
         });
         state.sidebar_width = clamp_sidebar_width(state.sidebar_width);
         state.news_share = clamp_news_share(state.news_share);
@@ -242,5 +257,21 @@ mod tests {
         assert_eq!(malformed.news_share, DEFAULT_NEWS_SHARE);
         assert_eq!(malformed.sort_key, 5);
         assert!(malformed.show_currency);
+    }
+
+    #[test]
+    fn one_malformed_field_keeps_every_other_setting() {
+        let state = load_json(
+            "one-field",
+            r#"{"tabs":5,"active_tab":-1,"sort_key":3,"sort_ascending":false,"range":2,"show_currency":true,"sidebar_width":320,"news_share":0.45}"#,
+        );
+        assert!(state.tabs.is_empty());
+        assert_eq!(state.active_tab, 0);
+        assert_eq!(state.sort_key, 3);
+        assert_eq!(state.sort_ascending, Some(false));
+        assert_eq!(state.range, 2);
+        assert!(state.show_currency);
+        assert_eq!(state.sidebar_width, 320.0);
+        assert_eq!(state.news_share, 0.45);
     }
 }

@@ -151,12 +151,17 @@ component NewsCard inherits Rectangle {
 export component NewsFeed inherits Flickable {
     in property <[NewsItem]> news;
     in property <string> empty-message: "No recent headlines available.";
+    // The detail pane tunes the weight and preferred size; other pages keep
+    // the defaults.
+    in property <float> stretch-weight: 2;
+    in property <length> feed-preferred-height: 120px;
+    in property <length> feed-min-height: 90px;
     callback opened(string, string, string);
     callback action(string, string, string, bool);
 
-    min-height: 90px;
-    preferred-height: 120px;
-    vertical-stretch: 2;
+    min-height: root.feed-min-height;
+    preferred-height: root.feed-preferred-height;
+    vertical-stretch: root.stretch-weight;
     content-width: self.width;
     content-height: feed.preferred-height;
     feed := VerticalLayout {
@@ -232,12 +237,13 @@ component StatsGrid inherits Rectangle {
 // feed; the share is persisted by the app shell.
 component NewsDivider inherits Rectangle {
     in-out property <float> share: 0.4;
-    // Approximate height of the chart + news region, for 1:1 pointer tracking.
+    // Live height of the chart + news region, for 1:1 pointer tracking.
     in property <length> split-space: 300px;
     callback committed();
 
     height: 6px;
     private property <length> press-y: 0px;
+    private property <length> start-space: 300px;
     private property <float> start-share: 0.4;
     private property <bool> dragging: false;
 
@@ -256,14 +262,15 @@ component NewsDivider inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                 root.dragging = true;
                 root.press-y = self.absolute-position.y + self.mouse-y;
+                root.start-space = root.split-space;
                 root.start-share = root.share;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
                 // A small range on purpose: the graph/news balance is a fine
-                // adjustment, not a full collapse. Mirrors ViewState's 0.3..0.5.
+                // adjustment, not a full collapse. Mirrors ViewState 0.35..0.45.
                 root.share = (root.start-share
                     - (self.absolute-position.y + self.mouse-y - root.press-y)
-                        / max(1px, root.split-space))
-                    .clamp(0.3, 0.5);
+                        / max(1px, root.start-space))
+                    .clamp(0.35, 0.45);
             } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                 && root.dragging) {
                 root.dragging = false;
@@ -316,7 +323,16 @@ export component DetailPane inherits Rectangle {
     // Graph/news split, persisted by the app shell (0.3..0.5).
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
-    private property <length> split-space: max(200px, root.height - 340px);
+    private property <length> header-height: root.secondary.is-empty ? 94px : 114px;
+    // Space left for the chart + divider + feed after every fixed strip.
+    private property <length> pair-space: max(200px,
+        root.height - root.header-height - 1px - 40px
+            - (root.earnings-text.is-empty ? 0px : 40px)
+            - (root.x-count > 0 ? 30px : 0px)
+            - (root.volume-bars.length > 0 ? 18px : 0px)
+            - (root.stats.length > 0 ? 105px : 0px)
+            - 28px - 6px);
+
 
     private property <[string]> range-labels: [
         "1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "2Y", "5Y", "10Y", "ALL"
@@ -594,12 +610,12 @@ export component DetailPane inherits Rectangle {
             }
         }
 
-        Rectangle {
-            min-height: 140px;
-            preferred-height: 235px;
-            // NewsFeed keeps its built-in stretch of 2; solve for the chart
-            // weight that yields `news-share` of the pair (0.4 -> 3:2).
-            vertical-stretch: 2 * (1 - root.news-share) / max(0.01, root.news-share);
+        chart-area := Rectangle {
+            // Let the stretch weights decide the whole chart/news split; the
+            // pair's total is fixed by the window and the share range is narrow.
+            min-height: 0px;
+            preferred-height: 0px;
+            vertical-stretch: (1 - root.news-share) * 100;
             plot := Rectangle {
                 x: root.inset;
                 width: parent.width - 2 * root.inset - root.gutter;
@@ -783,10 +799,13 @@ export component DetailPane inherits Rectangle {
         }
         news-divider := NewsDivider {
             share <=> root.news-share;
-            split-space: root.split-space;
+            split-space: root.pair-space;
             committed => { root.news-share-committed(); }
         }
-        NewsFeed {
+        news-feed := NewsFeed {
+            stretch-weight: root.news-share * 100;
+            feed-preferred-height: 0px;
+            feed-min-height: 0px;
             news: root.news;
             opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }

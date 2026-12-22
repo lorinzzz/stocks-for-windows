@@ -98,8 +98,11 @@ component WatchRow inherits Rectangle {
     private property <length> right-edge: root.width - 38px;
     private property <length> label-x: 18px;
     // The sparkline grows with the sidebar, but leaves the symbol/name labels
-    // room to stretch too (up to 140px).
-    private property <length> spark-width: min(140px, max(43px, root.width - 253px));
+    // room to stretch too (up to 140px). At the narrowest width it yields
+    // entirely so the ticker stays readable.
+    private property <length> spark-width: root.width < 240px
+        ? 0px
+        : min(140px, max(43px, root.width - 253px));
     private property <length> spark-x: root.right-edge - 82px - 7px - root.spark-width;
     private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
     private property <color> hover-fill: row-touch.has-hover ? Theme.elevated-card : transparent;

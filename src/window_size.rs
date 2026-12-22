@@ -1,4 +1,6 @@
-use crate::view_state::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
+use crate::view_state::{
+    MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use windows_sys::Win32::{
@@ -6,7 +8,9 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING},
+        WindowsAndMessaging::{
+            IsZoomed, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+        },
     },
 };
 
@@ -45,10 +49,18 @@ unsafe extern "system" fn limit_resize(
         // Windows permits adjusting the proposed size before it reaches the
         // renderer. External SetWindowPos calls can bypass track-size limits.
         let proposed = unsafe { &mut *(lparam as *mut WINDOWPOS) };
-        if proposed.flags & SWP_NOSIZE == 0 {
+        // A maximized window may legitimately fill a display larger than the
+        // app's own size limit; only clamp normal windows.
+        if proposed.flags & SWP_NOSIZE == 0 && unsafe { IsZoomed(hwnd) } == 0 {
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            proposed.cx = proposed.cx.min((MAX_WINDOW_WIDTH * scale).round() as i32);
-            proposed.cy = proposed.cy.min((MAX_WINDOW_HEIGHT * scale).round() as i32);
+            proposed.cx = proposed.cx.clamp(
+                (MIN_WINDOW_WIDTH * scale).round() as i32,
+                (MAX_WINDOW_WIDTH * scale).round() as i32,
+            );
+            proposed.cy = proposed.cy.clamp(
+                (MIN_WINDOW_HEIGHT * scale).round() as i32,
+                (MAX_WINDOW_HEIGHT * scale).round() as i32,
+            );
         }
     } else if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(limit_resize), id) };

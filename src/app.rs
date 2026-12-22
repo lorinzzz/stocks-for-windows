@@ -96,6 +96,16 @@ fn refresh_symbols_with_selected(mut symbols: Vec<String>, selected: &str) -> Ve
     symbols
 }
 
+/// A failed refresh no longer fulfils the chart/preview request that
+/// coalescing dropped in its favor, so put that detail work back.
+fn requeue_focused_detail(tx: &Sender<Request>, focus: &DetailFocus) {
+    if focus.symbol.is_empty() {
+        return;
+    }
+    tx.send(Request::Series(focus.symbol.clone(), focus.range)).ok();
+    tx.send(Request::Preview(focus.symbol.clone())).ok();
+}
+
 /// Collapse a burst of queued worker requests before any network call.
 ///
 /// Keep only the newest request of each independent kind: the latest refresh
@@ -1133,11 +1143,11 @@ fn needs_global_remove_confirmation(list_idx: usize, turning_on: bool) -> bool {
 // ---------------------------------------------------------------------------
 
 pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
-    use crate::view_state::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
+    use crate::view_state::{
+        MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    };
 
     let app = MainWindow::new()?;
-    app.set_window_width_limit(MAX_WINDOW_WIDTH);
-    app.set_window_height_limit(MAX_WINDOW_HEIGHT);
     let session_path = WatchlistStore::path().with_file_name("view-state.json");
     let session_owner = launch.symbol.is_none()
         .then(|| crate::view_state::claim(&session_path)).flatten();
@@ -1222,18 +1232,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let sort = *sort.lock().unwrap();
             let window = app.window();
             let maximized = window.is_maximized();
-            let (size, position) = if maximized {
-                // Keep the geometry to restore to when unmaximizing.
-                normal_geometry.lock().unwrap().unwrap_or_else(|| {
-                    let size = window.size().to_logical(window.scale_factor());
-                    let position = window.position();
-                    ((size.width, size.height), (position.x, position.y))
-                })
+            // A maximized or minimized window's live rect is not the geometry
+            // to restore; keep the last normal one (if known).
+            let geometry = if maximized || window.is_minimized() {
+                *normal_geometry.lock().unwrap()
             } else {
                 let size = window.size().to_logical(window.scale_factor());
                 let position = window.position();
-                let geometry = ((size.width, size.height), (position.x, position.y));
-                *normal_geometry.lock().unwrap() = Some(geometry);
+                let geometry = Some(((size.width, size.height), (position.x, position.y)));
+                *normal_geometry.lock().unwrap() = geometry;
                 geometry
             };
             let state = crate::view_state::ViewState {
@@ -1244,8 +1251,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 change_mode: *change_mode.lock().unwrap(),
                 range: app.get_selected_range().max(0) as usize,
                 show_currency: app.get_show_currency(),
-                size: Some(size),
-                position: Some(position),
+                size: geometry.map(|g| g.0),
+                position: geometry.map(|g| g.1),
                 maximized,
                 sidebar_width: app.get_sidebar_width(),
                 news_share: app.get_news_share(),
@@ -1690,8 +1697,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         let dx = if dir & 1 != 0 { cursor.0 - cx } else { 0 };
                         let dy = if dir & 2 != 0 { cursor.1 - cy } else { 0 };
                         // Keep the drawable within the same bounds as native resize.
-                        let width = ((w as i32 + dx) as f32 / scale).clamp(450.0, MAX_WINDOW_WIDTH);
-                        let height = ((h as i32 + dy) as f32 / scale).clamp(400.0, MAX_WINDOW_HEIGHT);
+                        let width = ((w as i32 + dx) as f32 / scale)
+                            .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+                        let height = ((h as i32 + dy) as f32 / scale)
+                            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
                         app.window().set_size(slint::LogicalSize::new(width, height));
                     }
                 }
@@ -2074,7 +2083,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             .iter()
             .enumerate()
             .map(|(i, l)| ListCheck {
-                name: l.name.clone().into(),
+                // The favorite flag has no other surface yet; the star makes
+                // "Add to Favorite Watchlist" visibly do something.
+                name: if l.favorite {
+                    format!("★ {}", l.name).into()
+                } else {
+                    l.name.clone().into()
+                },
                 checked: i == st.current_index(),
             })
             .collect()
@@ -2468,12 +2483,16 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             // instead of showing "Market Closed" for five minutes.
                             Err(_) => {
                                 *last_refresh_w.lock().unwrap() = (now_ms(), RETRY_REFRESH_MS);
+                                let focus = focus_w.lock().unwrap().clone();
+                                requeue_focused_detail(&tx_w, &focus);
                                 continue;
                             }
                         };
                         if snaps.is_empty() && !symbols.is_empty() {
                             // Empty data is throttling, not a closed market.
                             *last_refresh_w.lock().unwrap() = (now_ms(), RETRY_REFRESH_MS);
+                            let focus = focus_w.lock().unwrap().clone();
+                            requeue_focused_detail(&tx_w, &focus);
                             continue;
                         }
                         let any_regular = snaps
@@ -3068,10 +3087,20 @@ fn toggle_saved_story(
     lock.lock().ok()?;
     let mut latest = crate::data::saved::SavedStories::load(path);
     let is_saved = latest.toggle(story);
-    let saved_ok = latest.save(path).ok();
-    *saved.lock().unwrap() = latest;
+    let result = match latest.save(path) {
+        Ok(()) => {
+            // Only publish what reached the disk; otherwise the page shows a
+            // story that vanishes on the next reload.
+            *saved.lock().unwrap() = latest;
+            Some(is_saved)
+        }
+        Err(error) => {
+            eprintln!("Couldn't save Stocks stories: {error}");
+            None
+        }
+    };
     let _ = lock.unlock();
-    saved_ok.map(|()| is_saved)
+    result
 }
 
 fn quote_url(symbol: &str) -> String {
@@ -3491,6 +3520,44 @@ mod tests {
         assert!(disk.contains("https://b"));
         assert_eq!(window_b.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_story_failure_does_not_publish_in_memory() {
+        use crate::data::saved::{SavedStories, SavedStory};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stocks-saved-failure-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        // A directory at the target path makes the final rename fail.
+        let path = dir.join("stories.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let window: Shared<SavedStories> = Arc::new(Mutex::new(SavedStories::load(&path)));
+        let story = SavedStory {
+            title: "Story".into(),
+            url: "https://example.com/story".into(),
+            publisher: "Test".into(),
+            saved_at: 1,
+        };
+        assert_eq!(toggle_saved_story(&window, Some(&path), story), None);
+        assert!(window.lock().unwrap().is_empty(), "failed save is not published");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_refresh_requeues_the_focused_detail() {
+        let (tx, rx) = mpsc::channel();
+        let focus = DetailFocus {
+            symbol: "AAPL".into(),
+            range: ChartRange::M1,
+        };
+        requeue_focused_detail(&tx, &focus);
+        assert_eq!(rx.try_recv().unwrap(), Request::Series("AAPL".into(), ChartRange::M1));
+        assert_eq!(rx.try_recv().unwrap(), Request::Preview("AAPL".into()));
+        requeue_focused_detail(&tx, &DetailFocus::default());
+        assert!(rx.try_recv().is_err());
     }
 
     fn stats_for(symbol: &str, market_cap: f64) -> crate::data::quote::QuoteStats {

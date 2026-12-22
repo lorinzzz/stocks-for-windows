@@ -435,7 +435,20 @@ impl WatchlistStore {
         let _lock = acquire_write_lock(&self.path)?;
 
         let active_name = self.current().name.clone();
-        let mut latest = WatchlistStore::with_path(self.path.clone());
+        let mut latest = match read_persisted_for_update(&self.path)? {
+            Some((lists, current)) => {
+                let mut latest = WatchlistStore {
+                    path: self.path.clone(),
+                    lists,
+                    current,
+                    last_mtime: file_mtime(&self.path),
+                };
+                latest.normalize();
+                latest
+            }
+            // Missing (or empty) file: same defaults as a normal load.
+            None => WatchlistStore::with_path(self.path.clone()),
+        };
         latest.restore_current_identity(Some(&active_name));
 
         let before_lists = latest.lists.clone();
@@ -449,9 +462,10 @@ impl WatchlistStore {
                 *self = latest;
                 return Err(err);
             }
-            // Our own write moved the file: remember it so the next periodic
-            // reload does not re-read it just to find no change.
-            latest.last_mtime = file_mtime(&latest.path);
+            // Another window may write between our rename and this metadata
+            // read. Forget the mtime so the next reload always re-reads
+            // instead of trusting another process's timestamp.
+            latest.last_mtime = None;
         }
         *self = latest;
         Ok(value)
@@ -633,11 +647,34 @@ fn lock_path_for(path: &Path) -> PathBuf {
 /// Read `(lists, current)` from disk. `None` for a missing, unreadable, or
 /// malformed file — the caller then falls back to defaults.
 fn read_persisted(path: &Path) -> Option<(Vec<Watchlist>, usize)> {
-    let text = fs::read_to_string(path).ok()?;
+    parse_persisted(&fs::read_to_string(path).ok()?)
+}
+
+/// Like [`read_persisted`], but a file that exists and cannot be read or
+/// parsed is an error instead of "no file". Mutating callers must not
+/// overwrite a corrupt watchlist with defaults.
+fn read_persisted_for_update(path: &Path) -> io::Result<Option<(Vec<Watchlist>, usize)>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_persisted(&text).map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "watchlists.json is malformed; refusing to overwrite it",
+        )
+    })
+}
+
+fn parse_persisted(text: &str) -> Option<(Vec<Watchlist>, usize)> {
     if text.trim().is_empty() {
         return None;
     }
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let value: Value = serde_json::from_str(text).ok()?;
 
     match value {
         // Bare array of lists: tolerated for hand-edited files.
@@ -1539,5 +1576,20 @@ mod tests {
             "reload records the observed mtime"
         );
         assert!(!window.reload(), "untouched file is skipped");
+    }
+
+    #[test]
+    fn transaction_refuses_to_overwrite_a_corrupt_file() {
+        let dir = TempDir::new("corrupt-transaction");
+        let path = dir.watchlist_file();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{").unwrap();
+
+        // Loading tolerates the corrupt file, but a mutation must not replace
+        // it with defaults.
+        let mut store = WatchlistStore::with_path(&path);
+        let result = store.transact(|latest| latest.add_symbol(0, "AMD"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
     }
 }
