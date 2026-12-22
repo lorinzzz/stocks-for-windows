@@ -7,7 +7,7 @@
 //!   pub fn format_price(v: f64) -> String;                 // 231.45 (2 dp, thousands separators)
 //!   pub fn format_market_cap(v: Option<f64>) -> String;    // "2.40T" / "812.50B" / "45.60M" / "—"
 //!   pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String;
-//!       1D/1W: "Mon, 4:00 PM"; others: "Dec 15, 2025". Offset supplied by caller
+//!       every range: "Dec 15, 2025 at 4:00 PM". Offset supplied by caller
 //!       (Yahoo meta gmtoffset); implemented with chrono's FixedOffset (no chrono-tz).
 //!   pub fn secondary_line(q: &QuoteSnapshot) -> String;    // "After hours -0.60%" (PostMarket or Closed, when extended data exists) / "Pre-market +0.31%" / ""
 //!   pub fn row_display(q: &QuoteSnapshot, mode: ChangeMode) -> RowDisplay;
@@ -32,7 +32,7 @@ pub const DASH: &str = "—";
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 
 /// Apple Stocks' cycling order for the watchlist change column.
 /// Default is the PRICE DELTA (`+145.55`), per both official references
@@ -135,8 +135,12 @@ pub fn format_price(v: f64) -> String {
         4
     } else if abs >= 0.0001 {
         6
-    } else {
+    } else if abs >= 1e-8 {
         8
+    } else if abs >= 1e-10 {
+        10
+    } else {
+        12
     };
     let mut body = format_fixed_abs_with(abs, decimals);
     // Trim insignificant zeros, but keep the familiar two decimals ("0.50").
@@ -184,10 +188,14 @@ pub fn format_market_cap(v: Option<f64>) -> String {
 
 /// Format a chart hover timestamp in the exchange's local time.
 ///
-/// `1D`/`1W` show weekday + 12-hour clock time (`"Mon, 4:00 PM"`); every longer
-/// range shows the calendar date (`"Dec 15, 2025"`). `utc_offset_sec` is the
-/// caller-supplied offset east of UTC (e.g. Yahoo `meta.gmtoffset`); invalid
-/// offsets fall back to UTC, and unrepresentable timestamps render as "—".
+/// Intraday ranges (`1D`, `1W`, `1M` - 1M is 30-minute bars) include the clock
+/// time: `"Dec 18, 2026 at 11:42 AM"`. Daily-and-up ranges show only the date
+/// (`"Dec 18, 2026"`), because a single fixed UTC offset cannot account for DST
+/// across months of history and the time of a daily bar is not meaningful.
+///
+/// `utc_offset_sec` is the caller-supplied offset east of UTC (e.g. Yahoo
+/// `meta.gmtoffset`); invalid offsets fall back to UTC, and unrepresentable
+/// timestamps render as "—".
 pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String {
     let Some(utc) = DateTime::<Utc>::from_timestamp_millis(t_ms) else {
         return DASH.to_string();
@@ -196,29 +204,19 @@ pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset 0 is always valid"));
     let dt = utc.with_timezone(&offset);
 
+    let hour = dt.hour();
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let meridiem = if hour < 12 { "AM" } else { "PM" };
+    let month = MONTHS[(dt.month() - 1) as usize];
+    let date = format!("{month} {}, {}", dt.day(), dt.year());
     match range {
-        ChartRange::D1 | ChartRange::W1 => {
-            let weekday = WEEKDAYS[dt.weekday().num_days_from_monday() as usize];
-            let hour = dt.hour();
-            let hour12 = match hour % 12 {
-                0 => 12,
-                h => h,
-            };
-            let meridiem = if hour < 12 { "AM" } else { "PM" };
-            format!("{weekday}, {hour12}:{:02} {meridiem}", dt.minute())
+        ChartRange::D1 | ChartRange::W1 | ChartRange::M1 => {
+            format!("{date} at {hour12}:{:02} {meridiem}", dt.minute())
         }
-        ChartRange::M1
-        | ChartRange::M3
-        | ChartRange::M6
-        | ChartRange::Ytd
-        | ChartRange::Y1
-        | ChartRange::Y2
-        | ChartRange::Y5
-        | ChartRange::Y10
-        | ChartRange::All => {
-            let month = MONTHS[(dt.month() - 1) as usize];
-            format!("{month} {}, {}", dt.day(), dt.year())
-        }
+        _ => date,
     }
 }
 
@@ -813,16 +811,16 @@ mod tests {
     // ---- 6. hover formatting ----------------------------------------------
 
     #[test]
-    fn format_hover_intraday_uses_weekday_and_time() {
+    fn format_hover_intraday_includes_date_and_time() {
         // Monday 2025-12-15 21:00 UTC = 16:00 EST (UTC-5).
         let t = Utc
             .with_ymd_and_hms(2025, 12, 15, 21, 0, 0)
             .unwrap()
             .timestamp_millis();
-        assert_eq!(format_hover(t, ChartRange::D1, -5 * 3600), "Mon, 4:00 PM");
-        assert_eq!(format_hover(t, ChartRange::W1, -5 * 3600), "Mon, 4:00 PM");
+        assert_eq!(format_hover(t, ChartRange::D1, -5 * 3600), "Dec 15, 2025 at 4:00 PM");
+        assert_eq!(format_hover(t, ChartRange::W1, -5 * 3600), "Dec 15, 2025 at 4:00 PM");
         // Same instant at UTC.
-        assert_eq!(format_hover(t, ChartRange::D1, 0), "Mon, 9:00 PM");
+        assert_eq!(format_hover(t, ChartRange::D1, 0), "Dec 15, 2025 at 9:00 PM");
     }
 
     #[test]
@@ -832,24 +830,24 @@ mod tests {
             .with_ymd_and_hms(2025, 12, 16, 0, 5, 0)
             .unwrap()
             .timestamp_millis();
-        assert_eq!(format_hover(midnight, ChartRange::D1, 0), "Tue, 12:05 AM");
+        assert_eq!(format_hover(midnight, ChartRange::D1, 0), "Dec 16, 2025 at 12:05 AM");
 
         // 12:30 UTC -> "Mon, 12:30 PM".
         let noon = Utc
             .with_ymd_and_hms(2025, 12, 15, 12, 30, 0)
             .unwrap()
             .timestamp_millis();
-        assert_eq!(format_hover(noon, ChartRange::D1, 0), "Mon, 12:30 PM");
+        assert_eq!(format_hover(noon, ChartRange::D1, 0), "Dec 15, 2025 at 12:30 PM");
 
         // 20:00 UTC + 5:30 (IST) -> Tuesday 01:30 local.
         let evening = Utc
             .with_ymd_and_hms(2025, 12, 15, 20, 0, 0)
             .unwrap()
             .timestamp_millis();
-        assert_eq!(format_hover(evening, ChartRange::D1, 19_800), "Tue, 1:30 AM");
-        assert_eq!(format_hover(evening, ChartRange::M1, 19_800), "Dec 16, 2025");
+        assert_eq!(format_hover(evening, ChartRange::D1, 19_800), "Dec 16, 2025 at 1:30 AM");
+        assert_eq!(format_hover(evening, ChartRange::M1, 19_800), "Dec 16, 2025 at 1:30 AM");
         // 20:00 UTC - 5:00 -> still Monday 15:00.
-        assert_eq!(format_hover(evening, ChartRange::D1, -18_000), "Mon, 3:00 PM");
+        assert_eq!(format_hover(evening, ChartRange::D1, -18_000), "Dec 15, 2025 at 3:00 PM");
     }
 
     #[test]
@@ -859,8 +857,9 @@ mod tests {
             .with_ymd_and_hms(2025, 12, 15, 21, 0, 0)
             .unwrap()
             .timestamp_millis();
+        // 1M is 30-minute data, so it keeps the clock time.
+        assert_eq!(format_hover(t, ChartRange::M1, -5 * 3600), "Dec 15, 2025 at 4:00 PM");
         for range in [
-            ChartRange::M1,
             ChartRange::M3,
             ChartRange::M6,
             ChartRange::Ytd,

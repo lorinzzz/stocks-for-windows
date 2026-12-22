@@ -873,6 +873,15 @@ fn parse_series_payload(
     } else {
         view.candles.clone()
     };
+    // Intraday payloads include pre/post-market ticks (a 1W chart can start at
+    // 4 AM). Keep the exchange's regular session for D1/W1; 24-hour markets
+    // and unknown offsets are left alone.
+    let candles = if matches!(range, ChartRange::D1 | ChartRange::W1) {
+        regular_session_candles(candles, view.windows.regular, view.gmtoffset_sec,
+            view.gmtoffset_reported)
+    } else {
+        candles
+    };
     let offset = view.gmtoffset_reported.then_some(view.gmtoffset_sec);
     Ok((
         Series {
@@ -964,6 +973,45 @@ fn d1_series_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
         }
     }
     view.candles.clone()
+}
+
+/// Drop pre/post-market ticks from an intraday series.
+///
+/// Uses the exchange's own regular-session window to learn the local open and
+/// close times, then keeps candles inside that time-of-day band. A 24-hour
+/// market (crypto), an overnight session, an unknown offset, or no window
+/// leaves the candles untouched. Known limit: the band is the current
+/// session's, so a week spanning a DST switch or an early close can be off by
+/// an hour or the shortened afternoon.
+fn regular_session_candles(
+    candles: Vec<Candle>,
+    regular: Option<(i64, i64)>,
+    offset_sec: i32,
+    offset_reported: bool,
+) -> Vec<Candle> {
+    let Some((start, end)) = regular else {
+        return candles;
+    };
+    if !offset_reported || end <= start || end - start >= 20 * 3600 * 1000 {
+        return candles;
+    }
+    let offset = offset_sec as i64;
+    let start_sec = (start / 1000 + offset).rem_euclid(86_400);
+    let end_sec = (end / 1000 + offset).rem_euclid(86_400);
+    if start_sec >= end_sec {
+        // Overnight session: weekday boundaries are ambiguous; keep as-is.
+        return candles;
+    }
+    // No weekday check: exchanges that trade Sunday-Thursday (Tadawul, TASE)
+    // use the same time-of-day band, and Mon-Fri markets have no weekend
+    // candles to keep anyway.
+    candles
+        .into_iter()
+        .filter(|candle| {
+            let day_sec = (candle.t_ms / 1000 + offset).rem_euclid(86_400);
+            (start_sec..end_sec).contains(&day_sec)
+        })
+        .collect()
 }
 
 /// Sparkline candles: ONLY the regular session of the anchor regular session
@@ -2201,5 +2249,39 @@ mod tests {
         assert_eq!(display_exchange("PCX"), "NYSE Arca");
         assert_eq!(display_exchange("TOR"), "TOR");
         assert_eq!(display_exchange(""), "");
+    }
+
+    #[test]
+    fn intraday_candles_keep_only_the_regular_session() {
+        use chrono::{TimeZone, Utc};
+
+        let at = |day: u32, hour: u32, minute: u32| {
+            Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let candle = |t_ms| Candle { t_ms, price: 1.0, volume: None };
+        let offset = -5 * 3600;
+        // Monday Dec 21 2026: 09:30-16:00 ET = 14:30-21:00 UTC.
+        let start = at(21, 14, 30);
+        let end = at(21, 21, 0);
+        let candles = vec![
+            candle(at(21, 9, 0)),   // 4 AM ET pre-market
+            candle(start),         // open
+            candle(at(21, 20, 59)), // 15:59 ET
+            candle(end),           // 16:00 ET close
+            candle(at(26, 13, 0)),  // Saturday 8 AM ET, before the band
+        ];
+        let kept = regular_session_candles(candles.clone(), Some((start, end)), offset, true);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].t_ms, start);
+        assert_eq!(kept[1].t_ms, at(21, 20, 59));
+        // Unknown offset, no window, or a 24-hour market keeps everything.
+        assert_eq!(regular_session_candles(candles.clone(), Some((start, end)), offset, false).len(), 5);
+        assert_eq!(regular_session_candles(candles.clone(), None, offset, true).len(), 5);
+        assert_eq!(
+            regular_session_candles(candles, Some((start, start + 86_400_000)), offset, true).len(),
+            5
+        );
     }
 }

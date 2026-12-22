@@ -307,15 +307,14 @@ component WatchRow inherits Rectangle {
             visible: root.row-data.change != "";
             background: root.row-data.change == "—" ? Theme.text-secondary : root.trend;
             change := Text {
-                x: 5px;
-                width: parent.width - 10px;
+                width: parent.width;
                 height: 100%;
                 text: root.row-data.change;
                 font-family: Theme.font-text;
                 font-size: 14px;
                 font-weight: 700;
                 color: Theme.text-primary.brighter(0.05);
-                horizontal-alignment: right;
+                horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
             }

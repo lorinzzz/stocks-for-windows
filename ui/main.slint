@@ -78,6 +78,11 @@ export component MainWindow inherits Window {
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <bool> search-has-query;
+    // High/low of the visible chart period, formatted. The bridge copies these
+    // into the stats grid's High/Low cells for multi-day ranges.
+    in-out property <string> range-extreme-symbol;
+    in-out property <string> range-high-text;
+    in-out property <string> range-low-text;
     in-out property <[RowData]> rows;
     in-out property <[RowData]> search-results;
     in-out property <string> search-status;

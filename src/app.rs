@@ -483,6 +483,9 @@ struct SeriesPrepared {
     /// The real previous regular close mapped into the path's inverted
     /// 0..100 viewbox Y. `None` means unknown or outside the visible scale.
     baseline_y: Option<f32>,
+    /// Highest and lowest candle in the selected period, for the stats grid.
+    range_high: Option<f64>,
+    range_low: Option<f64>,
 }
 
 /// Context needed for the chart, read from the live quote snapshot on the
@@ -582,6 +585,16 @@ fn prepare_series(
             })
             .collect()
     };
+    let (range_high, range_low) = prices
+        .iter()
+        .copied()
+        .filter(|price| price.is_finite())
+        .fold((None::<f64>, None::<f64>), |(high, low), price| {
+            (
+                Some(high.map_or(price, |h| h.max(price))),
+                Some(low.map_or(price, |l| l.min(price))),
+            )
+        });
     SeriesPrepared {
         commands: path_commands(&prices, DETAIL_TOP_PADDING),
         points: series
@@ -601,6 +614,8 @@ fn prepare_series(
         period_change,
         period_gain,
         baseline_y,
+        range_high,
+        range_low,
     }
 }
 
@@ -882,7 +897,13 @@ fn update_detail_header(app: &MainWindow, q: &QuoteSnapshot) {
     );
 }
 
-fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &SeriesPrepared) {
+fn apply_detail_series(
+    app: &MainWindow,
+    symbol: &str,
+    range: ChartRange,
+    s: &SeriesPrepared,
+    quote_stats: &Shared<StatsCache>,
+) {
     if app.get_selected_symbol().to_string() != symbol || range_at(app.get_selected_range()) != range
     {
         return; // selection moved on — discard stale result
@@ -920,9 +941,32 @@ fn apply_detail_series(app: &MainWindow, symbol: &str, range: ChartRange, s: &Se
         s.period_gain,
         app.get_detail_gain(),
     ));
-    // NOTE: detail-stats are per-SYMBOL quote data — they are applied by the
-    // refresh closure / row selection (apply_cached_stats), NOT here; setting
-    // them from series data would clobber real values with placeholders.
+    // The stats grid is per-symbol quote data, but for multi-day ranges
+    // High/Low must describe the visible period. Remember the period extremes;
+    // apply_cached_stats applies them after every quote update so a later
+    // refresh cannot undo this. 1D keeps the quote's authoritative day range.
+    if range != ChartRange::D1 {
+        if let (Some(high), Some(low)) = (s.range_high, s.range_low) {
+            let high = session::format_price(high);
+            let low = session::format_price(low);
+            app.set_range_extreme_symbol(symbol.into());
+            app.set_range_high_text(high.as_str().into());
+            app.set_range_low_text(low.as_str().into());
+            let stats = app.get_detail_stats();
+            app.set_detail_stats(with_range_extremes(stats, &high, &low));
+            return;
+        }
+    }
+    // 1D, or a series with no usable candles: drop the period override and
+    // put the quote's own High/Low back immediately.
+    clear_range_extremes(app);
+    apply_cached_stats(app, symbol, quote_stats);
+}
+
+fn clear_range_extremes(app: &MainWindow) {
+    app.set_range_extreme_symbol("".into());
+    app.set_range_high_text("".into());
+    app.set_range_low_text("".into());
 }
 
 fn clear_chart(app: &MainWindow) {
@@ -937,6 +981,29 @@ fn clear_chart(app: &MainWindow) {
     app.set_detail_baseline_y(-1.0);
     app.set_detail_period_change("".into());
     app.set_detail_chart_gain(app.get_detail_gain());
+    // The old period's extremes must not relabel the next symbol's stats.
+    clear_range_extremes(app);
+}
+
+/// Replace the High/Low cells (row-major 4 and 8) with the chart period's
+/// extremes, keeping every other stat from the quote.
+fn with_range_extremes(
+    model: ModelRc<StatItem>,
+    high: &str,
+    low: &str,
+) -> ModelRc<StatItem> {
+    if let Some(rows) = model.as_any().downcast_ref::<VecModel<StatItem>>() {
+        for (index, value) in [(4usize, high), (8usize, low)] {
+            if value.is_empty() {
+                continue;
+            }
+            if let Some(mut item) = rows.row_data(index) {
+                item.value = value.into();
+                rows.set_row_data(index, item);
+            }
+        }
+    }
+    model
 }
 
 fn show_symbol(
@@ -1072,6 +1139,13 @@ fn apply_cached_stats(
             .and_then(|q| q.earnings_date.as_deref())
             .map(str::to_owned);
         (stats_model(entry), earnings)
+    };
+    let model = if app.get_range_extreme_symbol().as_str() == symbol {
+        let high = app.get_range_high_text();
+        let low = app.get_range_low_text();
+        with_range_extremes(model, high.as_str(), low.as_str())
+    } else {
+        model
     };
     app.set_detail_stats(model);
     let today = chrono::Utc::now().date_naive();
@@ -1501,6 +1575,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let focus = focus.clone();
+        let quote_stats = quote_stats.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_range_selected(move |i| {
@@ -1516,6 +1591,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 current.range = range;
             }
             clear_chart(&app);
+            // Show the quote's own High/Low while the new period loads (and if
+            // it fails), instead of the previous range's numbers.
+            apply_cached_stats(&app, &symbol, &quote_stats);
             tx.send(Request::Series(symbol, range)).ok();
         });
     }
@@ -2721,9 +2799,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             let prepared = prepare_series(&series, offset, prev_close);
                             let weak_chart = weak.clone();
                             let chart_symbol = symbol.clone();
+                            let chart_stats = quote_stats_w.clone();
                             let _ = invoke_from_event_loop(move || {
                                 let app = weak_chart.unwrap();
-                                apply_detail_series(&app, &chart_symbol, range, &prepared);
+                                apply_detail_series(&app, &chart_symbol, range, &prepared, &chart_stats);
                             });
                         }
                         // A search result need not be in the current watchlist.
@@ -3555,6 +3634,41 @@ mod tests {
         assert_eq!(toggle_saved_story(&window, Some(&path), story), None);
         assert!(window.lock().unwrap().is_empty(), "failed save is not published");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_extremes_replace_only_high_and_low() {
+        let items: Vec<StatItem> = STATS_LABELS
+            .iter()
+            .map(|label| StatItem {
+                label: (*label).into(),
+                value: "1".into(),
+            })
+            .collect();
+        let model: ModelRc<StatItem> = ModelRc::new(VecModel::from(items));
+        let updated = with_range_extremes(model, "109.90", "98.33");
+        assert_eq!(updated.row_data(4).unwrap().value, "109.90");
+        assert_eq!(updated.row_data(8).unwrap().value, "98.33");
+        assert_eq!(updated.row_data(0).unwrap().value, "1");
+        // Empty values leave the quote's own figure alone.
+        let untouched = with_range_extremes(updated, "", "");
+        assert_eq!(untouched.row_data(4).unwrap().value, "109.90");
+    }
+
+    #[test]
+    fn prepared_series_reports_period_extremes() {
+        let series = types::Series {
+            range: ChartRange::M1,
+            candles: vec![
+                types::Candle { t_ms: 1, price: 100.0, volume: None },
+                types::Candle { t_ms: 2, price: 120.0, volume: None },
+                types::Candle { t_ms: 3, price: 90.0, volume: None },
+            ],
+            ..Default::default()
+        };
+        let prepared = prepare_series(&series, 0, None);
+        assert_eq!(prepared.range_high, Some(120.0));
+        assert_eq!(prepared.range_low, Some(90.0));
     }
 
     #[test]
