@@ -23,16 +23,17 @@ Sources: reference stills and video frames analyzed at
   status right, 11 px gray).
 - Rows: pitch **90 px** (the Ventura video measured 66 px on an older version;
   the current design settled at 90).
-  Left→right: **symbol 15/700 over company name 12 gray** · **sparkline RIGHT
-  of the text** (max 56 px wide, 30 px tall, 1.5 px stroke, dashed baseline at
-  32% of the trend color; blank when no series) · right column: **price
-  15/700** · **capsule change badge** (height 20, radius = height/2, near-white
-  bold 12 text on the solid gain/loss fill, signed value; `—` on gray when
-  unavailable; clicking cycles Price → Percentage → Market Cap) · optional
-  **extended-hours line** (11 px, right-aligned, e.g. `After hours -0.60%`).
+  Left→right: **symbol 17/700 over company name 13 gray** · **sparkline RIGHT
+  of the text** (grows with the sidebar from 43 to 140 px, 30 px tall, 1.5 px
+  stroke, soft area fill, dashed baseline at 32% of the trend color; blank
+  when no series) · right column: **price 17/700** · **change badge**
+  (72 × 21 px, radius 5, right-aligned near-white bold 14 text on the solid
+  gain/loss fill, signed value; `—` on gray when unavailable; clicking cycles
+  Price → Percentage → Market Cap) · optional **extended-hours line**
+  (12 px, right-aligned, e.g. `After hours -0.60%`).
 - **Inset hairline separators between rows** (16 px inset each side,
-  separator at 55% alpha).
-- Selection = rounded pill (radius 10, 8 px inset, fill `#0E2A45`, no border).
+  separator at 55% alpha; hidden under the selected row).
+- Selection = rounded pill (radius 10, 12 px inset, fill `#0E2A45`, no border).
   Hover = `#1C1C1E` pill. Rows are 90 px with an animated background (120 ms).
 - Row hover-reveal **✕** exists inside the row pill (24 px hit target, 16 px
   gray disc with dark ✕). Actions otherwise live in the right-click menu.

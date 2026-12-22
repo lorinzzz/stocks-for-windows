@@ -30,7 +30,7 @@ component TabItem inherits Rectangle {
 
     private property <string> title: root.tab-data.symbol == "" ? "New Tab" : root.tab-data.symbol;
     // Close disc (16px) + right margin: the clickable close zone is 26px wide.
-    private property <length> close-zone: 26px;
+    in property <length> close-zone: 26px;
     private property <bool> hovered: root.strip-hovered
         && root.pointer-track-x >= root.x && root.pointer-track-x < root.x + root.width;
     private property <bool> over-close: root.hovered
@@ -155,6 +155,7 @@ export component Tabs inherits Rectangle {
                 tab-data: tab;
                 is-active: i == root.active-tab;
                 is-last: i == root.tabs.length - 1;
+                close-zone: root.close-zone;
                 strip-hovered: root.strip-hovered;
                 pointer-track-x: root.pointer-track-x;
             }
@@ -177,7 +178,7 @@ export component Tabs inherits Rectangle {
             private property <bool> release-close: self.release-index >= 0
                 && self.release-index < root.tabs.length
                 && self.release-x
-                    >= (self.release-index + 1) * root.segment-width - 26px;
+                    >= (self.release-index + 1) * root.segment-width - root.close-zone;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                     self.tracking = true;
@@ -221,9 +222,11 @@ export component Tabs inherits Rectangle {
 
     // Keep the active tab inside the scrollable strip (Ctrl+Tab, clicks and
     // closes). Segments are evenly distributed, so the active range is known.
+    private property <length> close-zone: 26px;
     private property <length> strip-width: tab-scroll.width;
+    // Must match TabItem.width: a lone tab is capped at 200px.
     private property <length> segment-width: root.tabs.length <= 1
-        ? root.strip-width
+        ? min(200px, tab-scroll.content-width)
         : tab-scroll.content-width / root.tabs.length;
     private property <length> active-left: root.segment-width * max(0, root.active-tab);
     private property <length> active-right: root.active-left + root.segment-width;

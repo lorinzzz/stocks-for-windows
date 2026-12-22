@@ -13,9 +13,10 @@ Windows app actually ships.
 
 ## 1. Window Layout
 
-Default window **1000 × 680**, resizable, with the **native Windows title bar**
-(title "Stocks"; no custom window chrome). The sidebar is a fixed **260 px** column
-spanning the full content height; the tab strip and detail pane stack to its right.
+Default window **1000 × 680**, resizable, with a **frameless custom title bar**
+that draws macOS-style traffic lights (no native caption). The sidebar is a
+**260 px** column by default, draggable between 200 and 460 px and persisted in
+view-state; the tab strip and detail pane stack to its right.
 
 ```
 +----------------------------------------------------------------------+
@@ -173,9 +174,9 @@ same family.
 
 **Watchlist row**
 
-- Layout: symbol 15/700 + company name 12 on the left; sparkline (max 56 px wide) right of the text with a dashed baseline; price 15/700 right-aligned; capsule change badge (20 px tall, radius = height/2) under it; extended-hours line 11 px right-aligned beneath.
+- Layout: symbol 17/700 + company name 13 on the left; sparkline growing with the sidebar (43–140 px wide) right of the text with a soft area fill and a dashed baseline; price 17/700 right-aligned; change badge (72 × 21 px, radius 5, right-aligned 14/700 text) under it; extended-hours line 12 px right-aligned beneath.
 - Clicking the badge cycles **Price Change → Percentage Change → Market Cap** (global mode, regular-session value stays primary).
-- Selection: rounded 10 px pill in `#0E2A45`, 8 px inset, no border. Hover: `#1C1C1E` pill. An inset 1 px hairline separates rows.
+- Selection: rounded 10 px pill in `#0E2A45`, 12 px inset, no border. Hover: `#1C1C1E` pill. An inset 1 px hairline separates rows (hidden under the selected row).
 - Hover `✕` (inside the row pill) removes the symbol.
 - Right-click opens the row menu **at the pointer**, clamped inside the window.
 - Drag a row by ≥ 6 px to reorder it in Manual sort: the row lifts (elevated fill, accent outline, shadow) and a 2 px accent insertion line with a leading dot marks the drop position. The gesture is ignored under any display sort.
@@ -257,7 +258,7 @@ Storage (all local JSON, `%APPDATA%\stocks\` unless `STOCKS_CONFIG_DIR` override
 
 Deliberate Windows differences:
 
-- Native Windows title bar and window chrome instead of macOS traffic lights.
+- Custom frameless window chrome with drawn macOS-style traffic lights; native Windows window management differs from macOS.
 - News stories open in the default browser; there is no in-app reader or back stack.
 - Local JSON storage instead of iCloud sync.
 - Yahoo Finance and CNBC feeds instead of Apple News / News+; there is no paywalled content.

@@ -103,8 +103,8 @@ component WatchRow inherits Rectangle {
     private property <length> spark-width: root.width < 240px
         ? 0px
         : min(140px, max(43px, root.width - 253px));
-    private property <length> spark-x: root.right-edge - 82px - 7px - root.spark-width;
-    private property <length> line-y: root.row-data.secondary == "" ? 22px : 14px;
+    private property <length> spark-x: root.right-edge - 82px - root.spark-width;
+    private property <length> line-y: root.row-data.secondary == "" ? 20px : 10px;
     private property <color> hover-fill: row-touch.has-hover ? Theme.elevated-card : transparent;
     animate hover-fill { duration: 120ms; }
 
@@ -129,8 +129,9 @@ component WatchRow inherits Rectangle {
         drop-shadow-offset-y: root.dragging ? 5px : 0px;
     }
 
-    // Inset hairline between rows, like Apple's watchlist rows.
-    Rectangle {
+    // Inset hairline between rows, like Apple's watchlist rows. The selected
+    // row's highlight replaces the line directly under it.
+    if !root.is-selected : Rectangle {
         x: 16px;
         y: parent.height - 1px;
         width: parent.width - 32px;
@@ -168,9 +169,18 @@ component WatchRow inherits Rectangle {
             viewbox-height: 30;
             fit: fill;
             commands: "M 0 29 L 68 29";
-            stroke: root.trend.transparentize(0.32);
+            stroke: root.trend.with-alpha(0.32);
             stroke-width: 1px;
             stroke-dash-array: [4px, 3px];
+        }
+        // Soft area under the line, like Apple's sparkline.
+        Path {
+            viewbox-width: 100;
+            viewbox-height: 100;
+            fit: fill;
+            commands: root.row-data.spark-commands + " L 100 100 L 0 100 Z";
+            fill: @linear-gradient(180deg, root.trend.with-alpha(0.14) 0%,
+                root.trend.with-alpha(0) 100%);
         }
         Path {
             viewbox-width: 100;
@@ -189,10 +199,10 @@ component WatchRow inherits Rectangle {
         x: root.label-x;
         y: root.line-y;
         width: (root.row-data.spark-commands == "" ? price.x : root.spark-x) - self.x - 6px;
-        height: 22px;
+        height: 24px;
         text: root.row-data.symbol;
         font-family: Theme.font-text;
-        font-size: 15px;
+        font-size: 17px;
         font-weight: 700;
         color: Theme.text-primary;
         vertical-alignment: center;
@@ -205,7 +215,7 @@ component WatchRow inherits Rectangle {
         height: badge.height;
         text: root.row-data.name;
         font-family: Theme.font-text;
-        font-size: 12px;
+        font-size: 13px;
         color: Theme.text-secondary;
         vertical-alignment: center;
         overflow: elide;
@@ -214,11 +224,11 @@ component WatchRow inherits Rectangle {
         x: root.right-edge - self.width;
         y: root.line-y;
         width: min(self.preferred-width, 82px);
-        height: 22px;
+        height: 24px;
         text: root.show-currency ? Theme.currency-price(root.row-data.price, root.row-data.currency)
             : root.row-data.price;
         font-family: Theme.font-text;
-        font-size: 15px;
+        font-size: 17px;
         font-weight: 700;
         color: Theme.text-primary;
         horizontal-alignment: right;
@@ -230,10 +240,10 @@ component WatchRow inherits Rectangle {
         x: root.label-x;
         y: badge.y + badge.height + 2px;
         width: root.right-edge - self.x;
-        height: 16px;
+        height: 18px;
         text: root.row-data.secondary;
         font-family: Theme.font-text;
-        font-size: 11px;
+        font-size: 12px;
         color: root.row-data.secondary-gain ? Theme.gain : Theme.loss;
         horizontal-alignment: right;
         vertical-alignment: center;
@@ -287,21 +297,26 @@ component WatchRow inherits Rectangle {
 
         badge := Rectangle {
             x: root.right-edge - self.width;
-            y: root.line-y + 25px;
-            width: min(change.preferred-width + 16px, 82px);
-            height: 20px;
-            // Apple's change value is a capsule, not a rounded rectangle.
-            border-radius: self.height / 2;
+            y: root.line-y + 24px;
+            // One width for every value, like Apple's column; the text is
+            // right-aligned inside it.
+            width: 72px;
+            height: 21px;
+            // A rounded rectangle, not a capsule.
+            border-radius: 5px;
             visible: root.row-data.change != "";
             background: root.row-data.change == "—" ? Theme.text-secondary : root.trend;
             change := Text {
-                width: parent.width - 12px;
+                x: 5px;
+                width: parent.width - 10px;
+                height: 100%;
                 text: root.row-data.change;
                 font-family: Theme.font-text;
-                font-size: 12px;
+                font-size: 14px;
                 font-weight: 700;
                 color: Theme.text-primary.brighter(0.05);
-                horizontal-alignment: center;
+                horizontal-alignment: right;
+                vertical-alignment: center;
                 overflow: elide;
             }
             TouchArea {
@@ -898,7 +913,6 @@ export component Sidebar inherits Rectangle {
                     text: "yahoo!finance";
                     font-family: Theme.font-text;
                     font-size: 11px;
-                    font-weight: 700;
                     color: Theme.text-secondary;
                 }
                 Text {
