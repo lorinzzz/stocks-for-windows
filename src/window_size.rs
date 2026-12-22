@@ -5,6 +5,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    },
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -28,6 +31,17 @@ pub(crate) fn install(window: &slint::Window) {
             });
             if let Some(Some(hwnd)) = hwnd {
                 pending = false;
+                // Let DWM draw the same soft rounded corners as other
+                // Windows 11 windows (it is a no-op on older versions).
+                let preference: i32 = DWMWCP_ROUND;
+                unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        &preference as *const i32 as *const std::ffi::c_void,
+                        std::mem::size_of::<i32>() as u32,
+                    )
+                };
                 if unsafe { SetWindowSubclass(hwnd, Some(limit_resize), 1, 0) } == 0 {
                     eprintln!("Couldn't install the Stocks window size limit.");
                 }

@@ -1277,10 +1277,6 @@ fn resized_geometry(
 }
 
 pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
-    use crate::view_state::{
-        MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    };
-
     let app = MainWindow::new()?;
     let session_path = WatchlistStore::path().with_file_name("view-state.json");
     let session_owner = launch.symbol.is_none()
