@@ -735,9 +735,21 @@ fn set_rows(app: &MainWindow, prepared: Vec<RowPrepared>) {
             .map(|i| i as i32)
             .unwrap_or(-1)
     };
-    let model: ModelRc<RowData> =
-        ModelRc::new(VecModel::from(prepared.into_iter().map(into_row_data).collect::<Vec<_>>()));
-    app.set_rows(model);
+    let rows: Vec<RowData> = prepared.into_iter().map(into_row_data).collect();
+    let current = app.get_rows();
+    if let Some(existing) = current.as_any().downcast_ref::<VecModel<RowData>>() {
+        // Quote refreshes usually keep the same rows; updating them in place
+        // avoids a model reset (and keeps the ListView's scroll position).
+        if existing.row_count() == rows.len() {
+            for (i, row) in rows.into_iter().enumerate() {
+                existing.set_row_data(i, row);
+            }
+        } else {
+            existing.set_vec(rows);
+        }
+    } else {
+        app.set_rows(ModelRc::new(VecModel::from(rows)));
+    }
     app.set_selected_index(selected_index);
 }
 
