@@ -1228,6 +1228,54 @@ fn needs_global_remove_confirmation(list_idx: usize, turning_on: bool) -> bool {
 // App entry
 // ---------------------------------------------------------------------------
 
+/// New logical size and physical window origin after dragging one edge or
+/// corner by `(dx, dy)` logical pixels. `dir` bits: 1 right, 2 bottom,
+/// 4 left, 8 top. Resizing from the left/top moves the origin so the opposite
+/// edge stays put, and a clamped size keeps that opposite edge exact.
+fn resized_geometry(
+    dir: i32,
+    dx: f32,
+    dy: f32,
+    width: f32,
+    height: f32,
+    x: i32,
+    y: i32,
+    scale: f32,
+) -> ((f32, f32), (i32, i32)) {
+    use crate::view_state::{
+        MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    };
+
+    let mut new_width = width;
+    let mut new_height = height;
+    if dir & 1 != 0 {
+        new_width += dx;
+    }
+    if dir & 4 != 0 {
+        new_width -= dx;
+    }
+    if dir & 2 != 0 {
+        new_height += dy;
+    }
+    if dir & 8 != 0 {
+        new_height -= dy;
+    }
+    new_width = new_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+    new_height = new_height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+
+    let new_x = if dir & 4 != 0 {
+        x + ((width - new_width) * scale).round() as i32
+    } else {
+        x
+    };
+    let new_y = if dir & 8 != 0 {
+        y + ((height - new_height) * scale).round() as i32
+    } else {
+        y
+    };
+    ((new_width, new_height), (new_x, new_y))
+}
+
 pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     use crate::view_state::{
         MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -1770,28 +1818,40 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let weak = app.as_weak();
-        let resize: Shared<Option<((i32, i32), (u32, u32))>> = Arc::new(Mutex::new(None));
-        app.on_resize_window(move |dir, phase| {
-            let cursor = cursor_position();
+        // (screen pointer, size, position) at press: pointer and size in
+        // logical pixels, position in physical pixels.
+        let resize: Shared<Option<((f32, f32), (f32, f32), (i32, i32))>> =
+            Arc::new(Mutex::new(None));
+        app.on_resize_window(move |dir, phase, x, y| {
             let mut state = resize.lock().unwrap();
             match phase {
                 0 => {
                     let app = weak.unwrap();
-                    let size = app.window().size();
-                    *state = Some(((cursor.0, cursor.1), (size.width, size.height)));
+                    let scale = app.window().scale_factor().max(0.1);
+                    let size = app.window().size().to_logical(scale);
+                    let position = app.window().position();
+                    // The UI reports pointer positions inside the window; add
+                    // the window origin so the math follows the screen pointer
+                    // even while a left/top drag moves the window.
+                    *state = Some((
+                        (x + position.x as f32 / scale, y + position.y as f32 / scale),
+                        (size.width, size.height),
+                        (position.x, position.y),
+                    ));
                 }
                 1 => {
-                    if let Some(((cx, cy), (w, h))) = *state {
+                    if let Some(((cx, cy), (w, h), (px, py))) = *state {
                         let app = weak.unwrap();
                         let scale = app.window().scale_factor().max(0.1);
-                        let dx = if dir & 1 != 0 { cursor.0 - cx } else { 0 };
-                        let dy = if dir & 2 != 0 { cursor.1 - cy } else { 0 };
-                        // Keep the drawable within the same bounds as native resize.
-                        let width = ((w as i32 + dx) as f32 / scale)
-                            .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
-                        let height = ((h as i32 + dy) as f32 / scale)
-                            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+                        let position = app.window().position();
+                        let dx = x + position.x as f32 / scale - cx;
+                        let dy = y + position.y as f32 / scale - cy;
+                        let ((width, height), (nx, ny)) =
+                            resized_geometry(dir, dx, dy, w, h, px, py, scale);
                         app.window().set_size(slint::LogicalSize::new(width, height));
+                        if nx != px || ny != py {
+                            app.window().set_position(slint::PhysicalPosition::new(nx, ny));
+                        }
                     }
                 }
                 _ => *state = None,
@@ -3683,6 +3743,42 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Request::Preview("AAPL".into()));
         requeue_focused_detail(&tx, &DetailFocus::default());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn resize_geometry_follows_the_dragged_edge_or_corner() {
+        let base = (1000.0_f32, 700.0_f32, 100_i32, 50_i32, 2.0_f32);
+        let (w, h, x, y, scale) = base;
+        // Right edge: grow, origin fixed.
+        assert_eq!(
+            resized_geometry(1, 40.0, 30.0, w, h, x, y, scale),
+            ((1040.0, 700.0), (100, 50))
+        );
+        // Left edge dragged right: shrink, left edge follows the pointer.
+        assert_eq!(
+            resized_geometry(4, 40.0, 0.0, w, h, x, y, scale),
+            ((960.0, 700.0), (180, 50))
+        );
+        // Left edge dragged left: grow leftwards.
+        assert_eq!(
+            resized_geometry(4, -40.0, 0.0, w, h, x, y, scale),
+            ((1040.0, 700.0), (20, 50))
+        );
+        // Bottom-left corner.
+        assert_eq!(
+            resized_geometry(6, 40.0, 30.0, w, h, x, y, scale),
+            ((960.0, 730.0), (180, 50))
+        );
+        // Top-left corner moves both origins.
+        assert_eq!(
+            resized_geometry(12, -40.0, -30.0, w, h, x, y, scale),
+            ((1040.0, 730.0), (20, -10))
+        );
+        // Clamping at the minimum keeps the opposite (right) edge fixed.
+        assert_eq!(
+            resized_geometry(4, 1000.0, 0.0, w, h, x, y, scale),
+            ((450.0, 700.0), (1200, 50))
+        );
     }
 
     fn stats_for(symbol: &str, market_cap: f64) -> crate::data::quote::QuoteStats {
