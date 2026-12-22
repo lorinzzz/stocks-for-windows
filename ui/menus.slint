@@ -91,21 +91,29 @@ component ActionButton inherits Rectangle {
 component MenuRow inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
+    // Keyboard highlight: same treatment as hover so the active row reads the
+    // same whether it was reached with the pointer or the arrow keys.
+    in property <bool> highlighted;
     callback clicked();
 
     accessible-role: button;
     accessible-label: root.label;
     height: 27px;
     border-radius: 5px;
-    background: hit.has-hover ? Theme.accent : transparent;
+    background: hit.has-hover || root.highlighted ? Theme.accent : transparent;
     animate background { duration: 120ms; }
+    // Bring the row into view when a scrolling menu list highlights it. Does
+    // nothing when the row is not inside a Flickable.
+    changed highlighted => {
+        if (root.highlighted) { self.ensure-visible(ScrollBehavior.instant); }
+    }
     HorizontalLayout {
         padding-right: 8px;
         Label {
             width: 24px;
             horizontal-alignment: center;
             text: root.checked ? "✓" : "";
-            color: hit.has-hover ? #FFFFFF : Theme.accent;
+            color: hit.has-hover || root.highlighted ? #FFFFFF : Theme.accent;
             font-weight: FontWeight.bold;
         }
         Label { text: root.label; horizontal-stretch: 1; }
@@ -122,6 +130,83 @@ component MenuSeparator inherits Rectangle {
         width: 100%;
         height: 1px;
         background: Theme.separator;
+    }
+}
+
+// Fixed row offsets in WatchlistMenu, after the dynamic watchlist rows. The
+// keyboard index space follows visual order (separators are not rows), so
+// every reference to a fixed row goes through these names.
+global WatchlistRow {
+    out property <int> manage: 0;
+    out property <int> create: 1;
+    out property <int> sort-manual: 2;
+    out property <int> sort-price-change: 3;
+    out property <int> sort-percentage-change: 4;
+    out property <int> sort-market-cap: 5;
+    out property <int> sort-symbol: 6;
+    out property <int> sort-name: 7;
+    out property <int> sort-ascending: 8;
+    out property <int> sort-descending: 9;
+    out property <int> show-currency: 10;
+    out property <int> fixed-count: 11;
+}
+
+// Shared keyboard handling for the popup menus. Each menu owns one instance as
+// its FocusScope; rows are numbered in visual order and the menu maps an index
+// back to its action.
+component MenuKeyScope inherits FocusScope {
+    in property <int> row-count: 0;
+    // -1 until the first arrow key, like a native menu.
+    in-out property <int> highlighted: -1;
+    callback activate(int);
+    callback dismiss();
+
+    // Wrap at both ends; re-anchor when the rows changed under the highlight.
+    function step(delta: int) -> int {
+        if (root.row-count <= 0) { return -1; }
+        if (root.highlighted < 0 || root.highlighted >= root.row-count) {
+            return delta > 0 ? 0 : root.row-count - 1;
+        }
+        return Math.mod(root.highlighted + delta + root.row-count, root.row-count);
+    }
+
+    changed row-count => {
+        if (root.row-count <= 0) {
+            root.highlighted = -1;
+        } else if (root.highlighted >= root.row-count) {
+            root.highlighted = root.row-count - 1;
+        }
+    }
+
+    capture-key-pressed(ev) => {
+        if (ev.text == Key.Escape) {
+            root.dismiss();
+            return accept;
+        }
+        if (root.row-count <= 0) { return reject; }
+        if (ev.text == Key.DownArrow) {
+            root.highlighted = root.step(1);
+            return accept;
+        }
+        if (ev.text == Key.UpArrow) {
+            root.highlighted = root.step(-1);
+            return accept;
+        }
+        if (ev.text == Key.Home) {
+            root.highlighted = 0;
+            return accept;
+        }
+        if (ev.text == Key.End) {
+            root.highlighted = root.row-count - 1;
+            return accept;
+        }
+        if (ev.text == Key.Return || ev.text == Key.Space) {
+            if (root.highlighted >= 0 && root.highlighted < root.row-count) {
+                root.activate(root.highlighted);
+            }
+            return accept;
+        }
+        return reject;
     }
 }
 
@@ -145,6 +230,38 @@ export component WatchlistMenu inherits Rectangle {
     // main.slint removes the menu on every action, so finish the fade first.
     private property <MenuAction> pending;
     private property <int> list-index;
+    private property <int> row-count: root.lists.length + WatchlistRow.fixed-count;
+    // Single dispatch used by both pointer clicks and keyboard activation, so
+    // the two can never diverge.
+    function select-row(i: int) {
+        if (root.pending != MenuAction.none || i < 0 || i >= root.row-count) { return; }
+        if (i < root.lists.length) {
+            root.list-index = i;
+            root.pending = MenuAction.select;
+        } else if (i == root.lists.length + WatchlistRow.manage) {
+            root.pending = MenuAction.manage;
+        } else if (i == root.lists.length + WatchlistRow.create) {
+            root.pending = MenuAction.create;
+        } else if (i == root.lists.length + WatchlistRow.sort-manual) {
+            root.sort-key-selected(0);
+        } else if (i == root.lists.length + WatchlistRow.sort-price-change) {
+            root.sort-key-selected(1);
+        } else if (i == root.lists.length + WatchlistRow.sort-percentage-change) {
+            root.sort-key-selected(2);
+        } else if (i == root.lists.length + WatchlistRow.sort-market-cap) {
+            root.sort-key-selected(3);
+        } else if (i == root.lists.length + WatchlistRow.sort-symbol) {
+            root.sort-key-selected(4);
+        } else if (i == root.lists.length + WatchlistRow.sort-name) {
+            root.sort-key-selected(5);
+        } else if (i == root.lists.length + WatchlistRow.sort-ascending) {
+            root.sort-direction-selected(true);
+        } else if (i == root.lists.length + WatchlistRow.sort-descending) {
+            root.sort-direction-selected(false);
+        } else if (i == root.lists.length + WatchlistRow.show-currency) {
+            root.toggle-currency();
+        }
+    }
     init => { keys.focus(); }
     Timer {
         interval: 140ms;
@@ -158,13 +275,11 @@ export component WatchlistMenu inherits Rectangle {
         }
     }
 
-    keys := FocusScope {
-        capture-key-pressed(ev) => {
-            if (ev.text == Key.Escape) {
-                if (root.pending == MenuAction.none) { root.pending = MenuAction.dismiss; }
-                return accept;
-            }
-            return reject;
+    keys := MenuKeyScope {
+        row-count: root.row-count;
+        activate(i) => { root.select-row(i); }
+        dismiss => {
+            if (root.pending == MenuAction.none) { root.pending = MenuAction.dismiss; }
         }
         TouchArea {
             clicked => { root.pending = MenuAction.dismiss; }
@@ -190,10 +305,8 @@ export component WatchlistMenu inherits Rectangle {
                         for entry[i] in root.lists : MenuRow {
                             label: entry.name;
                             checked: entry.checked;
-                            clicked => {
-                                root.list-index = i;
-                                root.pending = MenuAction.select;
-                            }
+                            highlighted: keys.highlighted == i;
+                            clicked => { root.select-row(i); }
                         }
                     }
                 }
@@ -208,8 +321,16 @@ export component WatchlistMenu inherits Rectangle {
                         background: Theme.separator;
                     }
                 }
-                MenuRow { label: "Manage Watchlists"; clicked => { root.pending = MenuAction.manage; } }
-                MenuRow { label: "New Watchlist"; clicked => { root.pending = MenuAction.create; } }
+                MenuRow {
+                    label: "Manage Watchlists";
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.manage;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.manage); }
+                }
+                MenuRow {
+                    label: "New Watchlist";
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.create;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.create); }
+                }
 
                 // Display sorting applies and dismisses the popup immediately.
                 MenuSeparator { }
@@ -225,49 +346,58 @@ export component WatchlistMenu inherits Rectangle {
                 MenuRow {
                     label: "Manual";
                     checked: root.sort-key == 0;
-                    clicked => { root.sort-key-selected(0); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-manual;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-manual); }
                 }
                 MenuRow {
                     label: "Price Change";
                     checked: root.sort-key == 1;
-                    clicked => { root.sort-key-selected(1); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-price-change;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-price-change); }
                 }
                 MenuRow {
                     label: "Percentage Change";
                     checked: root.sort-key == 2;
-                    clicked => { root.sort-key-selected(2); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-percentage-change;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-percentage-change); }
                 }
                 MenuRow {
                     label: "Market Cap";
                     checked: root.sort-key == 3;
-                    clicked => { root.sort-key-selected(3); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-market-cap;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-market-cap); }
                 }
                 MenuRow {
                     label: "Symbol";
                     checked: root.sort-key == 4;
-                    clicked => { root.sort-key-selected(4); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-symbol;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-symbol); }
                 }
                 MenuRow {
                     label: "Name";
                     checked: root.sort-key == 5;
-                    clicked => { root.sort-key-selected(5); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-name;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-name); }
                 }
                 MenuSeparator { }
                 MenuRow {
                     label: "Ascending";
                     checked: root.sort-ascending;
-                    clicked => { root.sort-direction-selected(true); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-ascending;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-ascending); }
                 }
                 MenuRow {
                     label: "Descending";
                     checked: !root.sort-ascending;
-                    clicked => { root.sort-direction-selected(false); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.sort-descending;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.sort-descending); }
                 }
                 MenuSeparator { }
                 MenuRow {
                     label: "Show Currency";
                     checked: root.show-currency;
-                    clicked => { root.toggle-currency(); }
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.show-currency;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.show-currency); }
                 }
             }
         }
@@ -295,14 +425,24 @@ export component RowContextMenu inherits Rectangle {
     callback dismissed();
 
     visible: root.open;
+    private property <int> row-count: 7;
+    // Shared by pointer clicks and keyboard activation.
+    function activate-row(i: int) {
+        if (i == 0) { root.open-in-new-tab(root.symbol); }
+        else if (i == 1) { root.open-in-new-window(root.symbol); }
+        else if (i == 2) { root.share(root.symbol); }
+        else if (i == 3) { root.copy-link(root.symbol); }
+        else if (i == 4) { root.manage-symbol(root.symbol); }
+        else if (i == 5) { root.add-to-watchlist(root.symbol); }
+        else if (i == 6) { root.remove-from-watchlist(root.symbol); }
+    }
     // The menu owns the keyboard while it is up (focus returns to the
     // sidebar from main.slint when it closes); Escape dismisses it.
     init => { keys.focus(); }
-    keys := FocusScope {
-        capture-key-pressed(ev) => {
-            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
-            return reject;
-        }
+    keys := MenuKeyScope {
+        row-count: root.row-count;
+        activate(i) => { root.activate-row(i); }
+        dismiss => { root.dismissed(); }
     }
 
     // Full-window backdrop: root fills its parent (the window content), so
@@ -331,33 +471,40 @@ export component RowContextMenu inherits Rectangle {
             padding: 5px;
             MenuRow {
                 label: "Open in New Tab";
-                clicked => { root.open-in-new-tab(root.symbol); }
+                highlighted: keys.highlighted == 0;
+                clicked => { root.activate-row(0); }
             }
             MenuRow {
                 label: "Open in New Window";
-                clicked => { root.open-in-new-window(root.symbol); }
+                highlighted: keys.highlighted == 1;
+                clicked => { root.activate-row(1); }
             }
             MenuSeparator { }
             MenuRow {
                 label: "Share…";
-                clicked => { root.share(root.symbol); }
+                highlighted: keys.highlighted == 2;
+                clicked => { root.activate-row(2); }
             }
             MenuRow {
                 label: "Copy Link";
-                clicked => { root.copy-link(root.symbol); }
+                highlighted: keys.highlighted == 3;
+                clicked => { root.activate-row(3); }
             }
             MenuRow {
                 label: "Manage Symbol";
-                clicked => { root.manage-symbol(root.symbol); }
+                highlighted: keys.highlighted == 4;
+                clicked => { root.activate-row(4); }
             }
             MenuSeparator { }
             MenuRow {
                 label: "Add to Watchlist…";
-                clicked => { root.add-to-watchlist(root.symbol); }
+                highlighted: keys.highlighted == 5;
+                clicked => { root.activate-row(5); }
             }
             MenuRow {
                 label: "Remove from Watchlist";
-                clicked => { root.remove-from-watchlist(root.symbol); }
+                highlighted: keys.highlighted == 6;
+                clicked => { root.activate-row(6); }
             }
         }
     }
@@ -380,14 +527,26 @@ export component WindowMenu inherits Rectangle {
     callback dismissed();
 
     visible: root.open;
+    private property <int> row-count: 9;
+    // Shared by pointer clicks and keyboard activation.
+    function activate-row(i: int) {
+        if (i == 0) { root.new-window(); }
+        else if (i == 1) { root.new-tab(); }
+        else if (i == 2) { root.new-watchlist(); }
+        else if (i == 3) { root.manage-watchlists(); }
+        else if (i == 4) { root.share(); }
+        else if (i == 5) { root.add-to-watchlist(); }
+        else if (i == 6) { root.add-to-favorite(); }
+        else if (i == 7) { root.saved-stories(); }
+        else if (i == 8) { root.close(); }
+    }
     // Same keyboard contract as RowContextMenu: own focus while open,
     // Escape dismisses, focus returns to the sidebar afterwards.
     init => { keys.focus(); }
-    keys := FocusScope {
-        capture-key-pressed(ev) => {
-            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
-            return reject;
-        }
+    keys := MenuKeyScope {
+        row-count: root.row-count;
+        activate(i) => { root.activate-row(i); }
+        dismiss => { root.dismissed(); }
     }
 
     // Full-window backdrop: root fills the window content, so 100% is the
@@ -412,17 +571,17 @@ export component WindowMenu inherits Rectangle {
         border-radius: 8px;
         menu := VerticalLayout {
             padding: 5px;
-            MenuRow { label: "New Window"; clicked => { root.new-window(); } }
-            MenuRow { label: "New Tab"; clicked => { root.new-tab(); } }
-            MenuRow { label: "New Watchlist"; clicked => { root.new-watchlist(); } }
-            MenuRow { label: "Manage Watchlists"; clicked => { root.manage-watchlists(); } }
+            MenuRow { label: "New Window"; highlighted: keys.highlighted == 0; clicked => { root.activate-row(0); } }
+            MenuRow { label: "New Tab"; highlighted: keys.highlighted == 1; clicked => { root.activate-row(1); } }
+            MenuRow { label: "New Watchlist"; highlighted: keys.highlighted == 2; clicked => { root.activate-row(2); } }
+            MenuRow { label: "Manage Watchlists"; highlighted: keys.highlighted == 3; clicked => { root.activate-row(3); } }
             MenuSeparator { }
-            MenuRow { label: "Share…"; clicked => { root.share(); } }
-            MenuRow { label: "Add to Watchlist"; clicked => { root.add-to-watchlist(); } }
-            MenuRow { label: "Add to Favorite Watchlist…"; clicked => { root.add-to-favorite(); } }
+            MenuRow { label: "Share…"; highlighted: keys.highlighted == 4; clicked => { root.activate-row(4); } }
+            MenuRow { label: "Add to Watchlist"; highlighted: keys.highlighted == 5; clicked => { root.activate-row(5); } }
+            MenuRow { label: "Add to Favorite Watchlist…"; highlighted: keys.highlighted == 6; clicked => { root.activate-row(6); } }
             MenuSeparator { }
-            MenuRow { label: "Saved Stories"; clicked => { root.saved-stories(); } }
-            MenuRow { label: "Close Window"; clicked => { root.close(); } }
+            MenuRow { label: "Saved Stories"; highlighted: keys.highlighted == 7; clicked => { root.activate-row(7); } }
+            MenuRow { label: "Close Window"; highlighted: keys.highlighted == 8; clicked => { root.activate-row(8); } }
         }
     }
 }
@@ -470,12 +629,17 @@ export component ShareMenu inherits Rectangle {
     callback copy-link();
     callback open-browser();
     callback dismissed();
+    private property <int> row-count: 2;
+    // Shared by pointer clicks and keyboard activation.
+    function activate-row(i: int) {
+        if (i == 0) { root.copy-link(); }
+        else if (i == 1) { root.open-browser(); }
+    }
     init => { keys.focus(); }
-    keys := FocusScope {
-        capture-key-pressed(ev) => {
-            if (ev.text == Key.Escape) { root.dismissed(); return accept; }
-            return reject;
-        }
+    keys := MenuKeyScope {
+        row-count: root.row-count;
+        activate(i) => { root.activate-row(i); }
+        dismiss => { root.dismissed(); }
     }
     TouchArea { clicked => { root.dismissed(); } }
     Surface {
@@ -485,8 +649,8 @@ export component ShareMenu inherits Rectangle {
         y: clamp(8px, root.anchor-y, root.height - self.height - 8px);
         actions := VerticalLayout {
             padding: 5px;
-            MenuRow { label: "Copy Link"; clicked => { root.copy-link(); } }
-            MenuRow { label: "Open in Browser"; clicked => { root.open-browser(); } }
+            MenuRow { label: "Copy Link"; highlighted: keys.highlighted == 0; clicked => { root.activate-row(0); } }
+            MenuRow { label: "Open in Browser"; highlighted: keys.highlighted == 1; clicked => { root.activate-row(1); } }
         }
     }
 }
@@ -555,6 +719,15 @@ export component ManageDialog inherits Rectangle {
         keys.focus();
     }
 
+    // Wrap through the list; a missing or stale selection anchors at an end.
+    function next-list-index(delta: int) -> int {
+        if (root.list-names.length <= 0) { return -1; }
+        if (root.selected-index < 0 || root.selected-index >= root.list-names.length) {
+            return delta > 0 ? 0 : root.list-names.length - 1;
+        }
+        return Math.mod(root.selected-index + delta + root.list-names.length, root.list-names.length);
+    }
+
     keys := FocusScope {
         capture-key-pressed(ev) => {
             if (ev.text == Key.Escape) {
@@ -563,6 +736,19 @@ export component ManageDialog inherits Rectangle {
                     root.selected(root.selected-index);
                 } else { root.close(); }
                 return accept;
+            }
+            // The list navigates like a menu while it owns the keyboard; the
+            // inline rename input keeps its own arrow/Enter keys while editing.
+            if (!root.editing && root.list-names.length > 0) {
+                if (ev.text == Key.DownArrow) { root.selected(root.next-list-index(1)); return accept; }
+                if (ev.text == Key.UpArrow) { root.selected(root.next-list-index(-1)); return accept; }
+                if (ev.text == Key.Home) { root.selected(0); return accept; }
+                if (ev.text == Key.End) { root.selected(root.list-names.length - 1); return accept; }
+                if (ev.text == Key.Return || ev.text == Key.Space) {
+                    if (root.has-selection) { root.editing = true; }
+                    else { root.selected(0); }
+                    return accept;
+                }
             }
             return reject;
         }
@@ -594,6 +780,10 @@ export component ManageDialog inherits Rectangle {
                         y: i * root.row-height;
                         height: root.row-height;
                         z: row.lifted ? 1 : 0;
+                        // Arrow-key selection can move past the viewport.
+                        changed active => {
+                            if (row.active) { self.ensure-visible(ScrollBehavior.instant); }
+                        }
                         // Keep the hit area stationary while the lifted label follows the pointer.
                         Rectangle {
                             y: row.lifted ? root.drag-offset
