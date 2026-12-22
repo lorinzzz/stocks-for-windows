@@ -1182,6 +1182,15 @@ fn rebuild_rows(
     set_rows(app, prepared);
 }
 
+/// Index of the Manage dialog's selected list after its model was rebuilt.
+/// Selection follows the list NAME, so an insert/delete above it cannot make
+/// a later rename or delete hit a different list.
+fn manage_selection_by_name(names: &[SharedString], selected: Option<&str>) -> i32 {
+    selected
+        .and_then(|name| names.iter().position(|entry| entry.as_str() == name))
+        .unwrap_or(0) as i32
+}
+
 /// Pick up watchlist edits another window persisted, then repaint if needed.
 fn reload_watchlist(
     app: &MainWindow,
@@ -1190,9 +1199,36 @@ fn reload_watchlist(
     change_mode: &Shared<ChangeMode>,
     sort: &Shared<SortState>,
 ) {
+    // The Manage dialog's index must survive a reload by identity: another
+    // window may have inserted or deleted a list above the selected one.
+    let selected_name = if app.get_manage_open() {
+        app.get_manageable_list_names()
+            .row_data(app.get_managed_selected_index().max(0) as usize)
+            .map(|name| name.to_string())
+    } else {
+        None
+    };
     let changed = store.lock().unwrap().reload();
-    if changed {
-        rebuild_rows(app, store, snapshots, change_mode, sort);
+    if !changed {
+        return;
+    }
+    rebuild_rows(app, store, snapshots, change_mode, sort);
+    if app.get_manage_open() {
+        let names: Vec<SharedString> = store
+            .lock()
+            .unwrap()
+            .lists()
+            .iter()
+            .skip(1)
+            .map(|list| list.name.as_str().into())
+            .collect();
+        let selected = manage_selection_by_name(&names, selected_name.as_deref());
+        app.set_manageable_list_names(ModelRc::new(VecModel::from(names)));
+        app.set_managed_selected_index(selected);
+    }
+    if app.get_add_symbol_open() {
+        let target = app.get_add_symbol_target();
+        sync_membership_checks(app, store, &target);
     }
 }
 
@@ -1893,9 +1929,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let weak = app.as_weak();
         app.on_manage_requested(move || {
             let app = weak.unwrap();
+            // Another window may have changed the lists since the last tick.
+            reload_watchlist(&app, &store, &snapshots, &change_mode, &sort);
             let names: Vec<SharedString> = {
                 let st = store.lock().unwrap();
                 st.lists().iter().skip(1).map(|l| l.name.clone().into()).collect()
@@ -1979,6 +2020,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let seq = search_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let query = q.trim().to_lowercase();
             app.set_search_has_query(!query.is_empty());
+            app.set_search_error("".into());
             if query.is_empty() {
                 set_search_results(&app, Vec::new());
                 app.set_search_status("".into());
@@ -2011,24 +2053,30 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if sym.is_empty() {
                 return;
             }
+            let app = weak.unwrap();
             let (added, symbols) = {
                 let mut st = store.lock().unwrap();
                 let active_name = st.current().name.clone();
-                let added = st
-                    .transact(|latest| {
-                        if latest.list_index_by_name(&active_name).is_none() {
-                            return false;
-                        }
-                        let idx = latest.current_index();
-                        latest.add_symbol(idx, &sym)
-                    })
-                    .unwrap_or(false);
+                let added = match st.transact(|latest| {
+                    if latest.list_index_by_name(&active_name).is_none() {
+                        return false;
+                    }
+                    let idx = latest.current_index();
+                    latest.add_symbol(idx, &sym)
+                }) {
+                    Ok(added) => added,
+                    Err(_) => {
+                        // The file is unreadable or corrupt; it was left
+                        // untouched, so tell the user instead of doing nothing.
+                        app.set_search_error("Couldn't update the watchlist file.".into());
+                        return;
+                    }
+                };
                 (added, st.current().symbols.clone())
             };
             if !added {
                 return;
             }
-            let app = weak.unwrap();
             let rows = app.get_search_results();
             if let Some((i, mut row)) = rows.iter().enumerate().find(|(_, row)| row.symbol == symbol) {
                 row.added = true;
@@ -2337,9 +2385,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let store = store.clone();
+        let snapshots = snapshots.clone();
+        let change_mode = change_mode.clone();
+        let sort = sort.clone();
         let weak = app.as_weak();
         app.on_watchlist_menu_clicked(move || {
             let app = weak.unwrap();
+            // Pick up lists created in another window before showing them.
+            reload_watchlist(&app, &store, &snapshots, &change_mode, &sort);
             let checks: ModelRc<ListCheck> = ModelRc::new(VecModel::from(list_checks(&store)));
             app.set_watchlist_checks(checks);
             // Pre-populate the Manage dialog's list so "Manage Watchlists"
@@ -2399,22 +2452,33 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let app = weak.unwrap();
             let (created, symbols) = {
                 let mut st = store.lock().unwrap();
-                let created = st
-                    .transact(|latest| {
-                        let created = latest.new_list(&name);
-                        if created {
-                            // Switch to the newly created (last user) list only when
-                            // creation actually succeeded (empty/duplicate names fail).
-                            let new_idx = latest.lists().len().saturating_sub(1);
-                            latest.set_current(new_idx);
-                        }
-                        created
-                    })
-                    .unwrap_or(false);
+                let created = st.transact(|latest| {
+                    let created = latest.new_list(&name);
+                    if created {
+                        // Switch to the newly created (last user) list only when
+                        // creation actually succeeded (empty/duplicate names fail).
+                        let new_idx = latest.lists().len().saturating_sub(1);
+                        latest.set_current(new_idx);
+                    }
+                    created
+                });
                 (created, st.current().symbols.clone())
+            };
+            let created = match created {
+                Ok(true) => true,
+                Ok(false) => {
+                    app.set_new_list_error("A watchlist with that name already exists.".into());
+                    false
+                }
+                Err(_) => {
+                    app.set_new_list_error("Couldn't update the watchlist file.".into());
+                    false
+                }
             };
             rebuild_rows(&app, &store, &snapshots, &change_mode, &sort);
             if created {
+                app.set_new_list_open(false);
+                app.set_new_list_error("".into());
                 // A Manage or Add-to-Watchlist dialog may still be open behind
                 // the New Watchlist sheet; show the new list there too.
                 if app.get_manage_open() {
@@ -3676,6 +3740,19 @@ mod tests {
         assert!(disk.contains("https://b"));
         assert_eq!(window_b.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_selection_follows_the_list_name() {
+        let names = |values: &[&str]| -> Vec<SharedString> {
+            values.iter().map(|name| SharedString::from(*name)).collect()
+        };
+        assert_eq!(manage_selection_by_name(&names(&["D1", "D2", "D3"]), Some("D2")), 1);
+        // D1 was deleted in another window: D2 is now first, not missing.
+        assert_eq!(manage_selection_by_name(&names(&["D2", "D3"]), Some("D2")), 0);
+        // The selected list disappeared: fall back to the first row.
+        assert_eq!(manage_selection_by_name(&names(&["D3"]), Some("D2")), 0);
+        assert_eq!(manage_selection_by_name(&names(&["D3"]), None), 0);
     }
 
     #[test]

@@ -102,6 +102,7 @@ export component MainWindow inherits Window {
     in-out property <int> selected-range;                // index into ChartRange::ALL
     in-out property <bool> search-open: false;
     in-out property <bool> search-has-query;
+    in-out property <string> search-error;
     // High/low of the visible chart period, formatted. The bridge copies these
     // into the stats grid's High/Low cells for multi-day ranges.
     in-out property <string> range-extreme-symbol;
@@ -132,6 +133,7 @@ export component MainWindow inherits Window {
     in-out property <int> managed-selected-index;
     in-out property <string> managed-rename-target;
     in-out property <bool> new-list-open: false;
+    in-out property <string> new-list-error;
     in-out property <bool> add-symbol-open: false;
     in-out property <string> add-symbol-target;
     in-out property <[ListCheck]> add-symbol-checks;
@@ -229,6 +231,11 @@ export component MainWindow inherits Window {
     // must use the dark palette instead of the system light one.
     init => { Palette.color-scheme = dark; }
 
+    function open-new-list() {
+        root.new-list-error = "";
+        root.new-list-open = true;
+    }
+
     // Explicit origin breaks the size feedback loop
     // (sidebar width -> layout -> window width -> sidebar max width).
     HorizontalLayout {
@@ -246,6 +253,7 @@ export component MainWindow inherits Window {
             drag-enabled: root.sort-key == 0;
             search-open: root.search-open;
             search-has-query: root.search-has-query;
+            search-error: root.search-error;
             search-results: root.search-results;
             search-status: root.search-status;
             business-news-clicked => { root.news-page-requested(1); }
@@ -260,7 +268,7 @@ export component MainWindow inherits Window {
             row-reordered(symbol, target) => { root.row-reordered(symbol, target); }
             remove-requested(i) => { root.remove-requested(i); }
             search-clicked => { root.search-open = true; }
-            search-exited => { root.search-open = false; root.search-close(); }
+            search-exited => { root.search-open = false; root.search-error = ""; root.search-close(); }
             search-query-changed(s) => { root.search-query-changed(s); }
             search-add-requested(sym) => { root.search-add-requested(sym); }
             change-mode-clicked => { root.change-mode-clicked(); }
@@ -484,7 +492,7 @@ export component MainWindow inherits Window {
             sidebar.restore-key-focus();
         }
         manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }
-        new-list-clicked => { root.watchlist-menu-open = false; root.new-list-open = true; }
+        new-list-clicked => { root.watchlist-menu-open = false; root.open-new-list(); }
         close => { root.watchlist-menu-open = false; sidebar.restore-key-focus(); }
     }
 
@@ -494,7 +502,7 @@ export component MainWindow inherits Window {
         rename-target: root.managed-rename-target;
         covered: root.new-list-open;
         selected(i) => { root.managed-selected-index = i; root.managed-rename-target = ""; }
-        add-clicked => { root.new-list-open = true; }
+        add-clicked => { root.open-new-list(); }
         remove-clicked => { root.list-deleted(root.managed-selected-index); }
         rename-submitted(i, name) => { root.list-renamed(i, name); root.managed-rename-target = ""; }
         move-list(from, to) => { root.list-moved(from, to); }
@@ -509,7 +517,7 @@ export component MainWindow inherits Window {
         // open above this dialog; take focus back when either closes.
         covered: root.new-list-open || !root.pending-removal.is-empty;
         membership-toggled(i, on) => { root.membership-toggled(i, root.add-symbol-target, on); }
-        new-list-clicked => { root.new-list-open = true; }
+        new-list-clicked => { root.open-new-list(); }
         close => { root.add-symbol-open = false; }
     }
 
@@ -560,7 +568,7 @@ export component MainWindow inherits Window {
         dismissed => { root.window-menu-open = false; }
         new-window => { root.window-menu-open = false; root.new-window-requested(); }
         new-tab => { root.window-menu-open = false; root.new-tab-opened(); }
-        new-watchlist => { root.window-menu-open = false; root.new-list-open = true; }
+        new-watchlist => { root.window-menu-open = false; root.open-new-list(); }
         manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
         saved-stories => { root.window-menu-open = false; root.news-page-requested(2); }
         share => {
@@ -592,7 +600,9 @@ export component MainWindow inherits Window {
     // Instantiated AFTER AddSymbolDialog so "New Watchlist" opened from it
     // renders on top (FW2-E integration note).
     if root.new-list-open : NewListDialog {
-        submitted(name) => { root.new-list-open = false; root.new-list-submitted(name); }
-        cancelled => { root.new-list-open = false; }
+        error: root.new-list-error;
+        // Stays open with an inline error when the name is rejected.
+        submitted(name) => { root.new-list-submitted(name); }
+        cancelled => { root.new-list-open = false; root.new-list-error = ""; }
     }
 }

@@ -901,6 +901,8 @@ export component ManageDialog inherits Rectangle {
 }
 
 export component NewListDialog inherits Rectangle {
+    // Inline validation message; empty hides it.
+    in property <string> error;
     callback submitted(string);
     callback cancelled();
 
@@ -947,6 +949,12 @@ export component NewListDialog inherits Rectangle {
                         accessible-label: "Name";
                         accepted => { if (self.text != "") { root.submitted(self.text); } }
                     }
+                }
+                if root.error != "" : Label {
+                    text: root.error;
+                    color: Theme.loss;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
             }
             HorizontalLayout {

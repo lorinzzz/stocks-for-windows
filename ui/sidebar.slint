@@ -347,6 +347,7 @@ export component Sidebar inherits Rectangle {
     in property <string> market-status;
     in property <bool> search-open;
     in property <bool> search-has-query;
+    in property <string> search-error;
     in property <[RowData]> search-results;
     in property <string> search-status;
     private property <bool> showing-search-results: root.search-open && root.search-has-query;
@@ -711,10 +712,14 @@ export component Sidebar inherits Rectangle {
                 height: 24px;
                 Text {
                     width: parent.width - 36px;
-                    text: "Add symbols to \"" + root.watchlist-name + "\".";
+                    // A failed write (e.g. a corrupt watchlist file) takes the
+                    // hint's place instead of failing silently.
+                    text: root.search-error != ""
+                        ? root.search-error
+                        : "Add symbols to \"" + root.watchlist-name + "\".";
                     font-family: Theme.font-text;
                     font-size: 12px;
-                    color: Theme.text-secondary;
+                    color: root.search-error != "" ? Theme.loss : Theme.text-secondary;
                     overflow: elide;
                 }
             }
