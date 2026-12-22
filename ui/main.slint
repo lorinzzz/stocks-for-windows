@@ -200,7 +200,11 @@ export component MainWindow inherits Window {
     // must use the dark palette instead of the system light one.
     init => { Palette.color-scheme = dark; }
 
+    // Explicit origin breaks the size feedback loop
+    // (sidebar width -> layout -> window width -> sidebar max width).
     HorizontalLayout {
+        x: 0;
+        y: 0;
         sidebar := Sidebar {
             overlay-open: root.overlay-open;
             show-currency: root.show-currency;

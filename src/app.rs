@@ -1768,7 +1768,6 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     {
-        let weak = app.as_weak();
         app.on_close_window_requested(move || {
             // Ends the event loop; view state is saved after run() returns.
             let _ = slint::quit_event_loop();
