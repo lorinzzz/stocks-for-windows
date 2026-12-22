@@ -11,11 +11,11 @@ pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 460.0;
 pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
-// The News feed's share of the chart/news split. The UI additionally clamps
-// by pixels (chart >= ~240, news >= ~120); this is only a sanity range so a
-// hand-edited file cannot pin the split to an extreme.
-pub(crate) const MIN_NEWS_SHARE: f32 = 0.1;
-pub(crate) const MAX_NEWS_SHARE: f32 = 0.9;
+// The News feed's share of the chart/news split: a deliberately narrow range
+// around the 0.4 default. The UI additionally clamps by pixels (chart >=
+// ~240, news >= ~120).
+pub(crate) const MIN_NEWS_SHARE: f32 = 0.3;
+pub(crate) const MAX_NEWS_SHARE: f32 = 0.5;
 pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;
 
 #[derive(Deserialize, Serialize)]

@@ -129,7 +129,8 @@ export component MainWindow inherits Window {
 
     // --- pane layout (persisted with the view state) ---
     // Watchlist width; the divider next to it drags within 200..460 while
-    // keeping at least 450px for the detail pane.
+    // keeping at least 450px for the detail pane. 460 keeps the stats grid
+    // readable, unlike half the window on a 1000px-wide window.
     in-out property <length> sidebar-width: 260px;
     private property <length> sidebar-max-width:
         max(200px, min(460px, root.width - 6px - 450px));
@@ -426,6 +427,13 @@ export component MainWindow inherits Window {
             root.watchlist-menu-open = false;
             root.sort-ascending = asc;
             root.sort-direction-selected(asc);
+            sidebar.restore-key-focus();
+        }
+        reset-layout => {
+            root.watchlist-menu-open = false;
+            root.sidebar-width = 260px;
+            root.news-share = 0.4;
+            root.layout-changed();
             sidebar.restore-key-focus();
         }
         manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }

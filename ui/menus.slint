@@ -148,7 +148,8 @@ global WatchlistRow {
     out property <int> sort-ascending: 8;
     out property <int> sort-descending: 9;
     out property <int> show-currency: 10;
-    out property <int> fixed-count: 11;
+    out property <int> reset-layout: 11;
+    out property <int> fixed-count: 12;
 }
 
 // Shared keyboard handling for the popup menus. Each menu owns one instance as
@@ -225,6 +226,7 @@ export component WatchlistMenu inherits Rectangle {
     callback sort-direction-selected(bool); // true = ascending
     callback manage-clicked();
     callback new-list-clicked();
+    callback reset-layout();
     callback close();
 
     // main.slint removes the menu on every action, so finish the fade first.
@@ -260,6 +262,8 @@ export component WatchlistMenu inherits Rectangle {
             root.sort-direction-selected(false);
         } else if (i == root.lists.length + WatchlistRow.show-currency) {
             root.toggle-currency();
+        } else if (i == root.lists.length + WatchlistRow.reset-layout) {
+            root.reset-layout();
         }
     }
     init => { keys.focus(); }
@@ -298,7 +302,7 @@ export component WatchlistMenu inherits Rectangle {
                 Flickable {
                     // Reserve room for the actions and the sort section below
                     // so the popup never grows past the window bottom.
-                    height: min(lists-layout.preferred-height, max(27px, root.height - 410px));
+                    height: min(lists-layout.preferred-height, max(27px, root.height - 437px));
                     content-width: self.width;
                     content-height: lists-layout.preferred-height;
                     lists-layout := VerticalLayout {
@@ -398,6 +402,12 @@ export component WatchlistMenu inherits Rectangle {
                     checked: root.show-currency;
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.show-currency;
                     clicked => { root.select-row(root.lists.length + WatchlistRow.show-currency); }
+                }
+                MenuSeparator { }
+                MenuRow {
+                    label: "Reset Pane Sizes";
+                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.reset-layout;
+                    clicked => { root.select-row(root.lists.length + WatchlistRow.reset-layout); }
                 }
             }
         }

@@ -228,20 +228,17 @@ component StatsGrid inherits Rectangle {
     }
 }
 
-// 6px grab strip between the chart region and the News feed. It is invisible
-// at rest (the 6px is always reserved, so nothing jumps), shows a hairline on
-// hover and a solid line while dragging. Double-click restores the default.
+// 6px drag strip between the chart and the News feed. Dragging up grows the
+// feed; the share is persisted by the app shell.
 component NewsDivider inherits Rectangle {
-    in property <length> pane-size: 0px; // News height before the drag
-    in property <length> min-size: 120px;
-    in property <length> max-size: 9999px;
-    callback resized(length);
+    in-out property <float> share: 0.4;
+    // Approximate height of the chart + news region, for 1:1 pointer tracking.
+    in property <length> split-space: 300px;
     callback committed();
-    callback reset-requested();
 
     height: 6px;
     private property <length> press-y: 0px;
-    private property <length> start-size: 0px;
+    private property <float> start-share: 0.4;
     private property <bool> dragging: false;
 
     Rectangle {
@@ -259,19 +256,21 @@ component NewsDivider inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                 root.dragging = true;
                 root.press-y = self.absolute-position.y + self.mouse-y;
-                root.start-size = root.pane-size;
+                root.start-share = root.share;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                // Dragging down grows the chart, so the News height shrinks.
-                root.resized((root.start-size
-                    - (self.absolute-position.y + self.mouse-y - root.press-y))
-                    .clamp(root.min-size, max(root.min-size, root.max-size)));
+                // A small range on purpose: the graph/news balance is a fine
+                // adjustment, not a full collapse. Mirrors ViewState's 0.3..0.5.
+                root.share = (root.start-share
+                    - (self.absolute-position.y + self.mouse-y - root.press-y)
+                        / max(1px, root.split-space))
+                    .clamp(0.3, 0.5);
             } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                 && root.dragging) {
                 root.dragging = false;
                 root.committed();
             }
         }
-        double-clicked => { root.reset-requested(); }
+        double-clicked => { root.share = 0.4; root.committed(); }
     }
 }
 
@@ -314,6 +313,10 @@ export component DetailPane inherits Rectangle {
     callback add-earnings-event();
     callback share-clicked();
     callback more-clicked();
+    // Graph/news split, persisted by the app shell (0.3..0.5).
+    in-out property <float> news-share: 0.4;
+    callback news-share-committed();
+    private property <length> split-space: max(200px, root.height - 340px);
 
     private property <[string]> range-labels: [
         "1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "2Y", "5Y", "10Y", "ALL"
@@ -331,38 +334,6 @@ export component DetailPane inherits Rectangle {
     private property <length> gutter: 74px;
     private property <int> x-count: min(5, root.axis-x-labels.length);
     private property <int> y-count: min(5, root.axis-labels.length);
-
-    // --- chart / news split -------------------------------------------------
-    // news-share is the News feed's share of the flexible region; the divider
-    // above the feed drags it and the app shell persists it.
-    in-out property <float> news-share: 0.4;
-    callback news-share-committed();
-    private property <length> axis-height: root.x-count > 0 ? 30px : 0px;
-    private property <length> volume-height: root.volume-bars.length > 0 ? 18px : 0px;
-    private property <length> stats-height: root.stats.length > 0 ? 105px : 0px;
-    private property <length> more-height: 28px;
-    private property <length> handle-height: 6px;
-    private property <length> min-chart-height: 240px;
-    private property <length> min-news-height: 120px;
-    // Space left for chart + news after the fixed strips below the chart.
-    private property <length> flexible:
-        max(0px, split.height - root.axis-height - root.volume-height
-            - root.stats-height - root.more-height - root.handle-height);
-    // Target floors are 120/240; a short window relaxes them proportionally
-    // (keeping the old 90/140 hard minimums) so the divider never goes dead.
-    private property <length> news-floor:
-        min(root.min-news-height, max(90px, root.flexible * 0.30));
-    private property <length> chart-floor:
-        min(root.min-chart-height, max(140px, root.flexible * 0.50));
-    private property <length> news-height:
-        min(root.flexible,
-            (root.flexible * root.news-share)
-                .clamp(root.news-floor,
-                    max(root.news-floor, root.flexible - root.chart-floor)));
-    private property <length> chart-height: max(0px, root.flexible - root.news-height);
-    private property <length> chart-news-y:
-        root.chart-height + root.axis-height + root.volume-height
-        + root.stats-height + root.more-height;
 
     // Custom-range drag state, kept in the UI; the bridge formats the readout.
     private property <bool> dragging: false;
@@ -623,227 +594,202 @@ export component DetailPane inherits Rectangle {
             }
         }
 
-        // Chart + News share one flexible region. The 6px divider above
-        // the feed drags the split; the shell persists the share.
-        split := Rectangle {
-            vertical-stretch: 1;
-            min-height: 0px;
-            preferred-height: 0px;
-            Rectangle {
-                height: root.chart-height;
-                plot := Rectangle {
-                    x: root.inset;
-                    width: parent.width - 2 * root.inset - root.gutter;
+        Rectangle {
+            min-height: 140px;
+            preferred-height: 235px;
+            // NewsFeed keeps its built-in stretch of 2; solve for the chart
+            // weight that yields `news-share` of the pair (0.4 -> 3:2).
+            vertical-stretch: 2 * (1 - root.news-share) / max(0.01, root.news-share);
+            plot := Rectangle {
+                x: root.inset;
+                width: parent.width - 2 * root.inset - root.gutter;
 
-                    for i in root.y-count : Rectangle {
-                        y: root.snap(plot.absolute-position.y + root.tick-y(i).clamp(0px, plot.height - 1phx))
-                            - plot.absolute-position.y;
-                        height: 1phx;
-                        background: root.grid-color;
-                    }
-                    for i in root.x-count : Rectangle {
-                        x: root.snap(plot.absolute-position.x + root.tick-x(i).clamp(0px, plot.width - 1phx))
-                            - plot.absolute-position.x;
-                        width: 1phx;
-                        background: root.grid-color;
-                    }
+                for i in root.y-count : Rectangle {
+                    y: root.snap(plot.absolute-position.y + root.tick-y(i).clamp(0px, plot.height - 1phx))
+                        - plot.absolute-position.y;
+                    height: 1phx;
+                    background: root.grid-color;
+                }
+                for i in root.x-count : Rectangle {
+                    x: root.snap(plot.absolute-position.x + root.tick-x(i).clamp(0px, plot.width - 1phx))
+                        - plot.absolute-position.x;
+                    width: 1phx;
+                    background: root.grid-color;
+                }
 
-                    // Close only the fill to the baseline, never the stroke. The
-                    // same viewbox and stroke inset keep the two paths registered.
-                    Path {
-                        commands: root.series.length < 2 || root.series-commands.is-empty ? ""
-                            : root.series-commands + " L 100 100 L 0 100 Z";
-                        viewbox-width: 100;
-                        viewbox-height: 100;
-                        fit: ImageFit.fill;
-                        stroke-width: 2px;
-                        fill: @linear-gradient(180deg, root.trend.with-alpha(0.22) 0%,
-                            root.trend.with-alpha(0) 100%);
-                    }
-                    // Previous-close baseline: dotted on 1D only (Apple's
-                    // convention); longer ranges use the plain bottom axis line.
-                    // The bridge maps the REAL previous regular close into the
-                    // same padded 0..100 viewbox as the path; -1 means unknown or
-                    // outside the visible scale, so no fake bottom-line dots.
-                    for i in floor(plot.width / 6px) : Rectangle {
-                        x: i * 6px;
-                        y: root.snap(plot.absolute-position.y + 1px
-                            + (plot.height - 2px) * root.baseline-y / 100)
-                            - plot.absolute-position.y;
-                        width: 2px;
-                        height: 1px;
-                        visible: root.range-index == 0 && root.baseline-y >= 0
-                            && root.baseline-y <= 100;
-                        background: Theme.text-secondary.with-alpha(0.65);
-                    }
-                    line := Path {
-                        commands: root.series-commands;
-                        viewbox-width: 100;
-                        viewbox-height: 100;
-                        fit: ImageFit.fill;
-                        stroke: root.trend;
-                        stroke-width: 2px;
-                        stroke-line-cap: LineCap.round;
-                        stroke-line-join: LineJoin.round;
-                    }
+                // Close only the fill to the baseline, never the stroke. The
+                // same viewbox and stroke inset keep the two paths registered.
+                Path {
+                    commands: root.series.length < 2 || root.series-commands.is-empty ? ""
+                        : root.series-commands + " L 100 100 L 0 100 Z";
+                    viewbox-width: 100;
+                    viewbox-height: 100;
+                    fit: ImageFit.fill;
+                    stroke-width: 2px;
+                    fill: @linear-gradient(180deg, root.trend.with-alpha(0.22) 0%,
+                        root.trend.with-alpha(0) 100%);
+                }
+                // Previous-close baseline: dotted on 1D only (Apple's
+                // convention); longer ranges use the plain bottom axis line.
+                // The bridge maps the REAL previous regular close into the
+                // same padded 0..100 viewbox as the path; -1 means unknown or
+                // outside the visible scale, so no fake bottom-line dots.
+                for i in floor(plot.width / 6px) : Rectangle {
+                    x: i * 6px;
+                    y: root.snap(plot.absolute-position.y + 1px
+                        + (plot.height - 2px) * root.baseline-y / 100)
+                        - plot.absolute-position.y;
+                    width: 2px;
+                    height: 1px;
+                    visible: root.range-index == 0 && root.baseline-y >= 0
+                        && root.baseline-y <= 100;
+                    background: Theme.text-secondary.with-alpha(0.65);
+                }
+                line := Path {
+                    commands: root.series-commands;
+                    viewbox-width: 100;
+                    viewbox-height: 100;
+                    fit: ImageFit.fill;
+                    stroke: root.trend;
+                    stroke-width: 2px;
+                    stroke-line-cap: LineCap.round;
+                    stroke-line-join: LineJoin.round;
+                }
 
-                    if root.hovering : Rectangle {
-                        // Crosshair spans the FULL plot height through the dot,
-                        // in accent blue (vision-verified against Apple's
-                        // hover-point.png: one continuous top-to-bottom line,
-                        // ~3px, same blue as the dot; the dot's ring interrupts
-                        // it only at the dot's edge).
-                        x: root.cross-x - 1px;
-                        y: 1px;
-                        width: 2px;
-                        height: plot.height - 2px;
-                        background: Theme.accent;
-                    }
-                    // Leave the plot unclipped so the marker survives at the edges.
-                    if root.hovering : Rectangle {
-                        x: root.cross-x - self.width / 2;
-                        y: root.cross-y - self.height / 2;
-                        width: 21px;
-                        height: 21px;
-                        border-radius: 11px;
-                        background: Theme.accent;
-                        border-width: 1px;
-                        border-color: Theme.window-bg;
-                    }
-                    // Custom-range selection: drag across the plot. The overlay is
-                    // input-transparent, so this TouchArea keeps every pointer event.
-                    if root.show-custom-range && root.series.length > 0 : CustomRangeOverlay {
-                        x: 0;
-                        y: 0;
-                        width: parent.width;
-                        height: parent.height;
-                        active: root.show-custom-range;
-                        start-x: root.index-x(root.range-start-index);
-                        end-x: root.index-x(root.range-end-index);
-                        range-text: root.custom-range-text;
-                    }
+                if root.hovering : Rectangle {
+                    // Crosshair spans the FULL plot height through the dot,
+                    // in accent blue (vision-verified against Apple's
+                    // hover-point.png: one continuous top-to-bottom line,
+                    // ~3px, same blue as the dot; the dot's ring interrupts
+                    // it only at the dot's edge).
+                    x: root.cross-x - 1px;
+                    y: 1px;
+                    width: 2px;
+                    height: plot.height - 2px;
+                    background: Theme.accent;
+                }
+                // Leave the plot unclipped so the marker survives at the edges.
+                if root.hovering : Rectangle {
+                    x: root.cross-x - self.width / 2;
+                    y: root.cross-y - self.height / 2;
+                    width: 21px;
+                    height: 21px;
+                    border-radius: 11px;
+                    background: Theme.accent;
+                    border-width: 1px;
+                    border-color: Theme.window-bg;
+                }
+                // Custom-range selection: drag across the plot. The overlay is
+                // input-transparent, so this TouchArea keeps every pointer event.
+                if root.show-custom-range && root.series.length > 0 : CustomRangeOverlay {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    active: root.show-custom-range;
+                    start-x: root.index-x(root.range-start-index);
+                    end-x: root.index-x(root.range-end-index);
+                    range-text: root.custom-range-text;
+                }
 
-                    plot-ta := TouchArea {
-                        mouse-cursor: crosshair;
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                root.drag-start-index = root.hover-index;
+                plot-ta := TouchArea {
+                    mouse-cursor: crosshair;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.drag-start-index = root.hover-index;
+                            root.drag-end-index = root.hover-index;
+                            root.range-start-index = root.hover-index;
+                            root.range-end-index = root.hover-index;
+                            root.dragging = root.hover-index >= 0;
+                        } else if (ev.kind == PointerEventKind.move && root.dragging) {
+                            if root.hover-index >= 0 && root.hover-index != root.drag-end-index {
                                 root.drag-end-index = root.hover-index;
-                                root.range-start-index = root.hover-index;
-                                root.range-end-index = root.hover-index;
-                                root.dragging = root.hover-index >= 0;
-                            } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                                if root.hover-index >= 0 && root.hover-index != root.drag-end-index {
-                                    root.drag-end-index = root.hover-index;
-                                    root.range-start-index = min(root.drag-start-index, root.drag-end-index);
-                                    root.range-end-index = max(root.drag-start-index, root.drag-end-index);
-                                    root.custom-range-dragged(root.range-start-index, root.range-end-index);
-                                }
-                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
-                                root.dragging = false;
+                                root.range-start-index = min(root.drag-start-index, root.drag-end-index);
+                                root.range-end-index = max(root.drag-start-index, root.drag-end-index);
+                                root.custom-range-dragged(root.range-start-index, root.range-end-index);
                             }
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            root.dragging = false;
                         }
                     }
                 }
-
-                for i in root.y-count : Text {
-                    text: root.axis-labels[i];
-                    x: plot.x + plot.width + 6px;
-                    width: root.gutter - 6px;
-                    // One size for the whole axis; clamp so the first/last labels
-                    // stay inside the plot instead of spilling into the strips.
-                    y: (root.tick-y(i) - self.height / 2).clamp(0px, plot.height - self.height);
-                    font-family: Theme.font-text;
-                    font-size: 14px;
-                    font-weight: 600;
-                    color: Theme.text-primary;
-                    horizontal-alignment: right;
-                    overflow: elide;
-                }
             }
 
-            Rectangle {
-                y: root.chart-height;
-                height: root.axis-height;
-                for i in root.x-count : Text {
-                    text: root.axis-x-labels[i];
-                    width: min(96px, plot.width / max(1, root.x-count));
-                    x: root.inset + (root.tick-x(i) - self.width / 2).clamp(0px, plot.width - self.width);
-                    y: 8px;
-                    horizontal-alignment: i == 0 ? left : i == root.x-count - 1 ? right : center;
-                    font-family: Theme.font-text;
-                    font-size: 14px;
-                    font-weight: 600;
-                    color: Theme.text-primary;
-                    overflow: elide;
-                }
+            for i in root.y-count : Text {
+                text: root.axis-labels[i];
+                x: plot.x + plot.width + 6px;
+                width: root.gutter - 6px;
+                // One size for the whole axis; clamp so the first/last labels
+                // stay inside the plot instead of spilling into the strips.
+                y: (root.tick-y(i) - self.height / 2).clamp(0px, plot.height - self.height);
+                font-family: Theme.font-text;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                horizontal-alignment: right;
+                overflow: elide;
             }
-            Rectangle {
-                y: root.chart-height + root.axis-height;
-                height: root.volume-height;
-                for volume[i] in root.volume-bars : Rectangle {
-                    // 1px bars: at a ~1.6px pitch a 2px bar overlaps its neighbour
-                    // and the strip reads as a dotted line instead of bars.
-                    x: root.snap(root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1));
-                    y: parent.height - self.height;
-                    width: 1px;
-                    height: volume.clamp(0, 1) * parent.height;
-                    background: Theme.text-secondary.with-alpha(0.4);
-                }
-            }
+        }
 
-            if root.stats.length > 0 : Rectangle {
-                y: root.chart-height + root.axis-height + root.volume-height;
-                height: root.stats-height;
-                StatsGrid {
-                    width: parent.width - 2 * root.inset;
-                    items: root.stats;
-                }
+        Rectangle {
+            height: root.x-count > 0 ? 30px : 0px;
+            for i in root.x-count : Text {
+                text: root.axis-x-labels[i];
+                width: min(96px, plot.width / max(1, root.x-count));
+                x: root.inset + (root.tick-x(i) - self.width / 2).clamp(0px, plot.width - self.width);
+                y: 8px;
+                horizontal-alignment: i == 0 ? left : i == root.x-count - 1 ? right : center;
+                font-family: Theme.font-text;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                overflow: elide;
             }
+        }
+        Rectangle {
+            height: root.volume-bars.length > 0 ? 18px : 0px;
+            for volume[i] in root.volume-bars : Rectangle {
+                // 1px bars: at a ~1.6px pitch a 2px bar overlaps its neighbour
+                // and the strip reads as a dotted line instead of bars.
+                x: root.snap(root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1));
+                y: parent.height - self.height;
+                width: 1px;
+                height: volume.clamp(0, 1) * parent.height;
+                background: Theme.text-secondary.with-alpha(0.4);
+            }
+        }
 
-            TouchArea {
-                y: root.chart-height + root.axis-height + root.volume-height + root.stats-height;
-                height: root.more-height;
-                mouse-cursor: pointer;
-                accessible-role: button;
-                accessible-label: "See More Data from Yahoo Finance";
-                clicked => { root.more-data(); }
-                Text {
-                    x: root.inset;
-                    text: "See More Data from Yahoo Finance ›";
-                    font-family: Theme.font-text;
-                    font-size: 13px;
-                    color: Theme.accent;
-                }
+        if root.stats.length > 0 : Rectangle {
+            height: 105px;
+            StatsGrid {
+                width: parent.width - 2 * root.inset;
+                items: root.stats;
             }
-            NewsDivider {
-                y: root.chart-news-y;
-                pane-size: root.news-height;
-                min-size: root.news-floor;
-                max-size: max(root.news-floor, root.flexible - root.chart-floor);
-                resized(h) => {
-                    if root.flexible > 0px {
-                        root.news-share = (h / root.flexible).clamp(0.0, 1.0);
-                    }
-                }
-                reset-requested => { root.news-share = 0.4; root.news-share-committed(); }
-                committed => {
-                    // Persist the effective share, so a drag stopped at a clamp
-                    // point restores exactly what was on screen.
-                    if root.flexible > 0px {
-                        root.news-share = (root.news-height / root.flexible).clamp(0.0, 1.0);
-                    }
-                    root.news-share-committed();
-                }
+        }
+
+        TouchArea {
+            height: 28px;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "See More Data from Yahoo Finance";
+            clicked => { root.more-data(); }
+            Text {
+                x: root.inset;
+                text: "See More Data from Yahoo Finance ›";
+                font-family: Theme.font-text;
+                font-size: 13px;
+                color: Theme.accent;
             }
-            NewsFeed {
-                y: root.chart-news-y + root.handle-height;
-                width: parent.width;
-                height: root.news-height;
-                news: root.news;
-                opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
-                action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
-            }
+        }
+        news-divider := NewsDivider {
+            share <=> root.news-share;
+            split-space: root.split-space;
+            committed => { root.news-share-committed(); }
+        }
+        NewsFeed {
+            news: root.news;
+            opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+            action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
         }
     }
 
