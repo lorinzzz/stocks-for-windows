@@ -1126,6 +1126,9 @@ fn save_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>) {
             tab.news_scroll =
                 ticker_offset(app.get_pending_news_scroll(), app.get_news_content_y());
         }
+        // The feed can report a transient out-of-range page or a negative
+        // scroll while it settles; never persist that.
+        tab.normalize();
     }
 }
 

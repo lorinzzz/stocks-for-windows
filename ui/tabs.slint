@@ -129,6 +129,14 @@ export component Tabs inherits Rectangle {
     height: 38px;
     background: Theme.window-bg;
 
+    // Pointer x in the scrolled content's coordinates: the input layer spans
+    // the fixed track, while the tabs are shifted by content-x (negative once
+    // scrolled right). Hover and release share this conversion so the two
+    // hit-tests can never disagree.
+    pure function content-coordinate(track-x: length, content-x: length) -> length {
+        return track-x - content-x;
+    }
+
     // Tab row: 6px padding on each side, 26px tall (24px pill + 1px slack),
     // 6px above and 6px below; the + button is 26px + 8px gap at the right.
     // At 1000px wide the scroller gets 1000 - 6 - 6 - 26 - 8 = 954px.
@@ -172,7 +180,9 @@ export component Tabs inherits Rectangle {
             private property <length> start-content-x: 0px;
             private property <bool> tracking: false;
             private property <bool> drag-active: false;
-            private property <length> release-x: tab-scroll.content-x + self.mouse-x;
+            // Same content-coordinate conversion as the hover hit-test above.
+            private property <length> release-x:
+                root.content-coordinate(self.mouse-x, tab-scroll.content-x);
             private property <int> release-index:
                 floor(self.release-x / max(1px, root.segment-width));
             private property <bool> release-close: self.release-index >= 0
@@ -196,7 +206,6 @@ export component Tabs inherits Rectangle {
                 } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                     && self.tracking) {
                     self.tracking = false;
-                    debug("tab-release", self.release-index, self.release-x, root.segment-width);
                     if (!self.drag-active && ev.kind == PointerEventKind.up
                         && self.release-index >= 0 && self.release-index < root.tabs.length) {
                         if (self.release-close) {
@@ -218,7 +227,7 @@ export component Tabs inherits Rectangle {
 
     private property <bool> strip-hovered: drag-area.has-hover;
     private property <length> pointer-track-x: drag-area.has-hover
-        ? drag-area.mouse-x - tab-scroll.content-x
+        ? root.content-coordinate(drag-area.mouse-x, tab-scroll.content-x)
         : -1px;
 
     // Keep the active tab inside the scrollable strip (Ctrl+Tab, clicks and

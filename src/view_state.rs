@@ -43,6 +43,17 @@ impl TabState {
             ..Default::default()
         }
     }
+
+    /// Bring a loaded or captured context back into the range the UI can
+    /// actually show: three news pages, and a scroll that only grows down.
+    pub(crate) fn normalize(&mut self) {
+        if !(0..=2).contains(&self.news_page) {
+            self.news_page = 0;
+        }
+        if !self.news_scroll.is_finite() || self.news_scroll < 0.0 {
+            self.news_scroll = 0.0;
+        }
+    }
 }
 
 /// Old files stored tabs as bare symbols: `["AAPL", "MSFT"]`. New files store
@@ -62,7 +73,7 @@ enum TabStateRepr {
 
 impl From<TabStateRepr> for TabState {
     fn from(value: TabStateRepr) -> Self {
-        match value {
+        let mut tab = match value {
             TabStateRepr::Legacy(symbol) => TabState::new(symbol),
             TabStateRepr::Current {
                 symbol,
@@ -73,7 +84,9 @@ impl From<TabStateRepr> for TabState {
                 news_page,
                 news_scroll,
             },
-        }
+        };
+        tab.normalize();
+        tab
     }
 }
 
@@ -87,9 +100,49 @@ impl From<TabState> for TabStateRepr {
     }
 }
 
+/// Read the tab array one entry at a time. A single malformed entry must not
+/// discard its neighbours, and every entry keeps its index so `active_tab`
+/// still points at the same tab.
+fn deserialize_tabs<'de, D>(deserializer: D) -> Result<Vec<TabState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(entries.into_iter().map(tab_from_value).collect())
+}
+
+/// One tab entry, best effort: a legacy string, an object whose valid fields
+/// are kept (missing or mistyped page/scroll default to 0), or a default tab
+/// for anything else.
+fn tab_from_value(value: serde_json::Value) -> TabState {
+    let mut tab = match value {
+        serde_json::Value::String(symbol) => TabState::new(symbol),
+        serde_json::Value::Object(mut fields) => TabState {
+            symbol: fields
+                .remove("symbol")
+                .and_then(|symbol| symbol.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            news_page: fields
+                .remove("news_page")
+                .and_then(|page| page.as_i64())
+                .and_then(|page| i32::try_from(page).ok())
+                .unwrap_or_default(),
+            news_scroll: fields
+                .remove("news_scroll")
+                .and_then(|scroll| scroll.as_f64())
+                .map(|scroll| scroll as f32)
+                .unwrap_or_default(),
+        },
+        _ => TabState::default(),
+    };
+    tab.normalize();
+    tab
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct ViewState {
+    #[serde(default, deserialize_with = "deserialize_tabs")]
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub sort_key: usize,
@@ -157,7 +210,14 @@ impl ViewState {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let mut state = Self::default();
-        state.tabs = field(value.as_ref(), "tabs").unwrap_or_default();
+        // Tabs go through the per-entry reader, not the all-or-nothing field
+        // helper: one malformed entry must not discard the valid ones.
+        state.tabs = value
+            .as_ref()
+            .and_then(|value| value.get("tabs"))
+            .cloned()
+            .and_then(|tabs| deserialize_tabs(tabs).ok())
+            .unwrap_or_default();
         state.active_tab = field(value.as_ref(), "active_tab").unwrap_or_default();
         state.sort_key = field(value.as_ref(), "sort_key").unwrap_or_default();
         state.sort_ascending = field(value.as_ref(), "sort_ascending").unwrap_or_default();
@@ -362,5 +422,130 @@ mod tests {
         assert!(state.show_currency);
         assert_eq!(state.sidebar_width, 320.0);
         assert_eq!(state.news_share, 0.45);
+    }
+
+    #[test]
+    fn one_bad_tab_keeps_its_neighbours_and_their_indices() {
+        let state: ViewState = serde_json::from_str(
+            r#"{"tabs":["AAPL",null,42,{"symbol":"MSFT","news_page":2,"news_scroll":8.5},["x"],{"symbol":"NVDA","news_page":"bad","news_scroll":-3}],"active_tab":5}"#,
+        )
+        .unwrap();
+        assert_eq!(state.tabs.len(), 6);
+        assert_eq!(state.tabs[0], TabState::new("AAPL"));
+        assert_eq!(state.tabs[1], TabState::default());
+        assert_eq!(state.tabs[2], TabState::default());
+        assert_eq!(
+            state.tabs[3],
+            TabState {
+                symbol: "MSFT".into(),
+                news_page: 2,
+                news_scroll: 8.5,
+            }
+        );
+        assert_eq!(state.tabs[4], TabState::default());
+        // Wrong-typed fields only reset themselves; a negative scroll is
+        // normalized away.
+        assert_eq!(state.tabs[5], TabState::new("NVDA"));
+        // The active index still points at the tab it named.
+        assert_eq!(state.tabs[state.active_tab].symbol, "NVDA");
+    }
+
+    #[test]
+    fn legacy_strings_mix_with_current_objects() {
+        let state: ViewState = serde_json::from_str(
+            r#"{"tabs":["AAPL",{"symbol":"MSFT","news_page":1},null,"NVDA"],"active_tab":3}"#,
+        )
+        .unwrap();
+        assert_eq!(state.tabs[0], TabState::new("AAPL"));
+        assert_eq!(state.tabs[1].symbol, "MSFT");
+        assert_eq!(state.tabs[1].news_page, 1);
+        assert_eq!(state.tabs[2], TabState::default());
+        assert_eq!(state.tabs[3], TabState::new("NVDA"));
+        assert_eq!(state.tabs[state.active_tab].symbol, "NVDA");
+    }
+
+    #[test]
+    fn loaded_tab_context_is_normalized() {
+        let state: ViewState = serde_json::from_str(
+            r#"{"tabs":[
+                {"symbol":"AAPL","news_page":7,"news_scroll":-5},
+                {"symbol":"MSFT","news_page":-1,"news_scroll":1e39},
+                {"symbol":"NVDA","news_page":2,"news_scroll":12.5}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (state.tabs[0].news_page, state.tabs[0].news_scroll),
+            (0, 0.0)
+        );
+        assert_eq!(
+            (state.tabs[1].news_page, state.tabs[1].news_scroll),
+            (0, 0.0)
+        );
+        assert_eq!(
+            (state.tabs[2].news_page, state.tabs[2].news_scroll),
+            (2, 12.5)
+        );
+    }
+
+    #[test]
+    fn captured_tab_context_is_normalized() {
+        let mut tab = TabState {
+            symbol: "AAPL".into(),
+            news_page: 9,
+            news_scroll: -2.0,
+        };
+        tab.normalize();
+        assert_eq!(tab.news_page, 0);
+        assert_eq!(tab.news_scroll, 0.0);
+
+        let mut tab = TabState {
+            symbol: "AAPL".into(),
+            news_page: 1,
+            news_scroll: f32::NAN,
+        };
+        tab.normalize();
+        assert_eq!(tab.news_page, 1);
+        assert_eq!(tab.news_scroll, 0.0);
+    }
+
+    #[test]
+    fn tab_context_round_trips_as_objects() {
+        let state = ViewState {
+            tabs: vec![
+                TabState {
+                    symbol: "AAPL".into(),
+                    news_page: 1,
+                    news_scroll: 12.5,
+                },
+                TabState::new("MSFT"),
+            ],
+            active_tab: 1,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            value["tabs"][0],
+            serde_json::json!({"symbol": "AAPL", "news_page": 1, "news_scroll": 12.5})
+        );
+        assert!(value["tabs"][1].is_object(), "tabs are written as objects");
+        let restored: ViewState = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.tabs, state.tabs);
+        assert_eq!(restored.active_tab, 1);
+    }
+
+    #[test]
+    fn load_keeps_every_valid_tab_beside_a_bad_one() {
+        let state = load_json(
+            "mixed-tabs",
+            r#"{"tabs":["AAPL",5,{"symbol":"MSFT","news_page":1}],"active_tab":2,"sort_key":3}"#,
+        );
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.tabs[0], TabState::new("AAPL"));
+        assert_eq!(state.tabs[1], TabState::default());
+        assert_eq!(state.tabs[2].symbol, "MSFT");
+        assert_eq!(state.tabs[2].news_page, 1);
+        assert_eq!(state.active_tab, 2);
+        assert_eq!(state.sort_key, 3);
     }
 }
