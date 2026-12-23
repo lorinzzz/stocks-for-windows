@@ -254,13 +254,21 @@ impl YahooClient {
             return Err(DataError::NoData(String::new()));
         }
         let (range_param, interval_param) = range.yahoo_params();
-        let payload = self.fetch_chart_value(symbol, range_param, interval_param)?;
+        // Charts show the regular session only; the quote snapshot below
+        // still requests pre/post for the extended-hours line.
+        let payload = self.fetch_chart_value(symbol, range_param, interval_param, false)?;
         parse_series_payload(&payload, symbol, range, now_epoch_ms())
     }
 
     // -- HTTP ---------------------------------------------------------------
 
-    fn build_url(host: &str, symbol: &str, range: &str, interval: &str) -> Result<Url, DataError> {
+    fn build_url(
+        host: &str,
+        symbol: &str,
+        range: &str,
+        interval: &str,
+        include_pre_post: bool,
+    ) -> Result<Url, DataError> {
         let mut url = Url::parse(&format!("https://{host}"))
             .map_err(|e| DataError::Parse(format!("cannot build request URL: {e}")))?;
         url.path_segments_mut()
@@ -272,7 +280,7 @@ impl YahooClient {
         url.query_pairs_mut()
             .append_pair("range", range)
             .append_pair("interval", interval)
-            .append_pair("includePrePost", "true");
+            .append_pair("includePrePost", if include_pre_post { "true" } else { "false" });
         Ok(url)
     }
 
@@ -330,10 +338,11 @@ impl YahooClient {
         symbol: &str,
         range: &str,
         interval: &str,
+        include_pre_post: bool,
     ) -> Result<Value, DataError> {
         let mut last_err: Option<DataError> = None;
         for (host_idx, host) in HOSTS.iter().enumerate() {
-            let url = match Self::build_url(host, symbol, range, interval) {
+            let url = match Self::build_url(host, symbol, range, interval, include_pre_post) {
                 Ok(u) => u,
                 Err(e) => {
                     last_err = Some(e);
@@ -365,7 +374,8 @@ impl YahooClient {
             return Err(DataError::NoData(String::new()));
         }
         let (range_param, interval_param) = ChartRange::D1.yahoo_params();
-        let payload = self.fetch_chart_value(trimmed, range_param, interval_param)?;
+        // The snapshot needs pre/post prices for the extended-hours line.
+        let payload = self.fetch_chart_value(trimmed, range_param, interval_param, true)?;
         let view = parse_chart_view(&payload)?;
         build_snapshot(&view, trimmed, now_ms)
     }
@@ -874,9 +884,9 @@ fn parse_series_payload(
         view.candles.clone()
     };
     // Intraday payloads include pre/post-market ticks (a 1W chart can start at
-    // 4 AM). Keep the exchange's regular session for D1/W1; 24-hour markets
-    // and unknown offsets are left alone.
-    let candles = if matches!(range, ChartRange::D1 | ChartRange::W1) {
+    // 4 AM, 1M uses 30-minute bars). Keep the exchange's regular session for
+    // every intraday range; 24-hour markets and unknown offsets are left alone.
+    let candles = if matches!(range, ChartRange::D1 | ChartRange::W1 | ChartRange::M1) {
         regular_session_candles(candles, view.windows.regular, view.gmtoffset_sec,
             view.gmtoffset_reported)
     } else {
@@ -2249,6 +2259,17 @@ mod tests {
         assert_eq!(display_exchange("PCX"), "NYSE Arca");
         assert_eq!(display_exchange("TOR"), "TOR");
         assert_eq!(display_exchange(""), "");
+    }
+
+    #[test]
+    fn chart_url_controls_pre_and_post_market() {
+        let on = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", true)
+            .unwrap();
+        assert!(on.as_str().contains("includePrePost=true"));
+        // Detail charts ask for regular hours only; snapshots ask for all.
+        let off = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", false)
+            .unwrap();
+        assert!(off.as_str().contains("includePrePost=false"));
     }
 
     #[test]

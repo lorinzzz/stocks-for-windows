@@ -86,7 +86,7 @@ The sidebar is always visible (no show/hide control ships).
 | **Chart** | Main body | 2 px trend-colored line, 22% area gradient, up to 5 × 5 gridlines, dotted baseline on 1D only, volume band, axis labels; 13% headroom above and 8% below the observed span |
 | **Hover readout** | Replaces the range strip while hovering | Two lines: date 14/700 + price 14/600 in accent blue |
 | **Custom range** | Over the plot during a drag | 18% accent wash, 1 px accent boundary lines, floating `start → end ±%` readout (prices carry no currency symbol) |
-| **Stats grid** | Under the volume band | 12 cells in 4 columns × 3 rows, 27 px rows, vertical separators; labels 12 secondary, values 13/600 right-aligned |
+| **Stats grid** | Under the volume band | 12 cells in 4 columns × 3 rows, 27 px rows, vertical separators; labels 14 secondary, values 15/600 right-aligned |
 | **Yahoo link** | Under the stats | `See More Data from Yahoo Finance ›` opens the Yahoo quote page in the browser |
 | **News feed** | Rest of the detail pane | Live per-symbol Yahoo RSS cards; see §2.2 |
 | **Business News / Saved Stories pages** | Replace the detail pane | 28/700 page title with a `Back` action; the same news-card feed |
@@ -176,7 +176,7 @@ same family.
 
 **Watchlist row**
 
-- Layout: symbol 17/700 + company name 13 on the left; sparkline growing with the sidebar (43–140 px wide) right of the text with a soft area fill and a dashed baseline; price 17/700 right-aligned; change badge (68 × 21 px, radius 4, right-aligned 14/700 text) under it; extended-hours line 12 px right-aligned beneath.
+- Layout: symbol 17/700 + company name 13 on the left; sparkline growing with the sidebar (43–140 px wide) right of the text with a soft area fill and a dashed baseline; price 17/700 right-aligned; change badge (68 × 21 px, radius 4, right-aligned 14/700 text) under it; extended-hours line 13 px right-aligned beneath.
 - Clicking the badge cycles **Price Change → Percentage Change → Market Cap** (global mode, regular-session value stays primary).
 - Selection: rounded 10 px pill in `#0E2A45`, 12 px inset, no border. Hover: `#1C1C1E` pill. An inset 1 px hairline separates rows (hidden under the selected row).
 - Hover `✕` (inside the row pill) removes the symbol.

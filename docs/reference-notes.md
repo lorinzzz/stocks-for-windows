@@ -30,7 +30,7 @@ Sources: reference stills and video frames analyzed at
   (68 × 21 px, radius 4, right-aligned near-white bold 14 text on the solid
   gain/loss fill, signed value; `—` on gray when unavailable; clicking cycles
   Price → Percentage → Market Cap) · optional **extended-hours line**
-  (12 px, right-aligned, e.g. `After hours -0.60%`).
+  (13 px, right-aligned, e.g. `After hours −0.60%`).
 - **Inset hairline separators between rows** (16 px inset each side,
   separator at 55% alpha; hidden under the selected row).
 - Selection = rounded pill (radius 10, 12 px inset, fill `#0E2A45`, no border).
@@ -88,8 +88,8 @@ Sources: reference stills and video frames analyzed at
   persisted.
 - Chart: 2 px trend-colored line with round caps, no markers · **area gradient
   fill** under the line (trend at 22% fading to 0) · up to 5 horizontal + 5 vertical
-  gridlines at separator 55% · y-labels RIGHT outside the plot, 14/600 primary,
-  clamped inside; x-labels below, 14/600 · baseline **dotted only on 1D** ·
+  gridlines at separator 55% · y-labels RIGHT outside the plot, 16/600 primary,
+  clamped inside; x-labels below, 16/600 · baseline **dotted only on 1D** ·
   volume band below the x-labels (18 px, 1 px bars, text-secondary at 40%).
 - Headroom: **13% of the observed span above and 8% below** (sidebar
   sparklines keep 8% on both sides; flat series get a 0.1% fallback pad and sit
@@ -105,7 +105,7 @@ Sources: reference stills and video frames analyzed at
 - Stats grid below the volume band: **12 fields, 4 columns × 3 rows**, 27 px
   rows, 1 px vertical separators. Reading down the columns: Open/High/Low ·
   Vol/P-E/Mkt Cap · 52W H/52W L/Avg Vol · Yield/Beta/EPS (the bridge fills them
-  row-major). Labels 12 px gray left, values 13/600 right-aligned; en dash for
+  row-major). Labels 14 px gray left, values 15/600 right-aligned; en dash for
   missing; comma thousands, 2 dp prices/ratios, K/M/B/T compact volumes and
   cap, `%` yield.
 - Below the grid: `See More Data from Yahoo Finance ›` (accent 13 px) opens
