@@ -238,7 +238,7 @@ component WatchRow inherits Rectangle {
     // Extended-hours moves have their own sign and fit inside the same pitch.
     if root.row-data.secondary != "" : Text {
         x: root.label-x;
-        y: badge.y + badge.height + 2px;
+        y: badge.y + badge.height + 5px;
         width: root.right-edge - self.x;
         height: 18px;
         text: root.row-data.secondary;
