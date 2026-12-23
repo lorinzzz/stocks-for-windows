@@ -17,6 +17,7 @@ raw-window-handle = "0.6"
 slint = { version = "1.19", features = ["unstable-winit-030"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -30,3 +31,12 @@ lto = true
 strip = true
 codegen-units = 1
 panic = "abort"
+
+# Local iteration only (scripts\package.ps1 -Fast): skip whole-program LTO,
+# compile units in parallel and keep incremental artifacts. The shipping
+# package still uses [profile.release].
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

@@ -8,11 +8,14 @@ use windows_sys::Win32::{
     Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     },
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            IsZoomed, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+            GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsZoomed,
+            LR_SHARED, LoadImageW, SWP_NOSIZE, SendMessageW, SetClassLongPtrW, WINDOWPOS,
+            WM_NCDESTROY, WM_SETICON, WM_WINDOWPOSCHANGING,
         },
     },
 };
@@ -42,6 +45,23 @@ pub(crate) fn install(window: &slint::Window) {
                         std::mem::size_of::<i32>() as u32,
                     )
                 };
+                // The executable embeds the icon (assets/icon.rc, ID 1). Set it
+                // on the window and its class so Alt-Tab and the taskbar use it
+                // instead of the generic placeholder.
+                unsafe {
+                    let instance = GetModuleHandleW(std::ptr::null());
+                    let id = 1 as *const u16;
+                    let big = LoadImageW(instance, id, IMAGE_ICON, 32, 32, LR_SHARED);
+                    let small = LoadImageW(instance, id, IMAGE_ICON, 16, 16, LR_SHARED);
+                    if !big.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+                        SetClassLongPtrW(hwnd, GCLP_HICON, big as isize);
+                    }
+                    if !small.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+                        SetClassLongPtrW(hwnd, GCLP_HICONSM, small as isize);
+                    }
+                }
                 if unsafe { SetWindowSubclass(hwnd, Some(limit_resize), 1, 0) } == 0 {
                     eprintln!("Couldn't install the Stocks window size limit.");
                 }

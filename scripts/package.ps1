@@ -2,15 +2,21 @@
 #   dist/Stocks/{stocks.exe, stocks.ico, README.txt}  +  Desktop\Stocks.lnk
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+#         powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -Fast
 # Idempotent: re-running rebuilds and overwrites the package in place.
+# -Fast uses the release-fast profile (no LTO, 16 codegen units, incremental)
+# and writes dist\Stocks-fast without touching the Desktop shortcut. Use it
+# while iterating; run without -Fast for the shipping build.
 [CmdletBinding()]
-param()
+param([switch]$Fast)
 
 $ErrorActionPreference = 'Stop'
 
 $root    = Split-Path -Parent $PSScriptRoot
-$distDir = Join-Path $root 'dist\Stocks'
-$exeSrc  = Join-Path $root 'target\release\stocks.exe'
+$profileName = if ($Fast) { 'release-fast' } else { 'release' }
+$distName = if ($Fast) { 'Stocks-fast' } else { 'Stocks' }
+$distDir = Join-Path $root "dist\$distName"
+$exeSrc  = Join-Path $root "target\$profileName\stocks.exe"
 $icoSrc  = Join-Path $root 'assets\stocks.ico'
 
 function Write-Step { param([string]$Message) Write-Host "==> $Message" -ForegroundColor Cyan }
@@ -28,17 +34,17 @@ if (-not (Test-Path $cargo)) {
     throw 'cargo.exe not found on PATH or in %USERPROFILE%\.cargo\bin.'
 }
 
-# --- 1. Release build -------------------------------------------------------
-Write-Step "cargo build --release --locked  (in $root)"
+# --- 1. Build ---------------------------------------------------------------
+Write-Step "cargo build --profile $profileName --locked  (in $root)"
 Push-Location $root
 try {
-    & $cargo build --release --locked
+    & $cargo build --profile $profileName --locked
     $buildExit = $LASTEXITCODE
 } finally {
     Pop-Location
 }
 if ($buildExit -ne 0) {
-    throw "cargo build failed with exit code $buildExit. If the release exe is locked, close the running Stocks app and retry."
+    throw "cargo build failed with exit code $buildExit. If the packaged exe is locked, close the running Stocks app and retry."
 }
 if (-not (Test-Path $exeSrc)) {
     throw "Build succeeded but $exeSrc is missing."
@@ -84,22 +90,29 @@ Set-Content -Path (Join-Path $distDir 'README.txt') -Value $readme -Encoding UTF
 Write-Host '    wrote: README.txt'
 
 # --- 3. Desktop shortcut ----------------------------------------------------
-Write-Step 'Updating Desktop shortcut'
-$desktop = [Environment]::GetFolderPath('Desktop')
-$lnkPath = Join-Path $desktop 'Stocks.lnk'
-$exeDst  = Join-Path $distDir 'stocks.exe'
-$icoDst  = Join-Path $distDir 'stocks.ico'
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($lnkPath)
-$shortcut.TargetPath       = $exeDst
-$shortcut.WorkingDirectory = $distDir
-$shortcut.IconLocation     = "$icoDst,0"
-$shortcut.Description      = 'Stocks - desktop stock watchlist'
-$shortcut.Save()
-Write-Host "    saved: $lnkPath"
-Write-Host "    target: $exeDst"
-Write-Host "    icon:   $icoDst"
+if ($Fast) {
+    Write-Step 'Fast build: Desktop shortcut left untouched'
+    Write-Host "    run: $(Join-Path $distDir 'stocks.exe')"
+} else {
+    Write-Step 'Updating Desktop shortcut'
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $lnkPath = Join-Path $desktop 'Stocks.lnk'
+    $exeDst  = Join-Path $distDir 'stocks.exe'
+    $icoDst  = Join-Path $distDir 'stocks.ico'
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($lnkPath)
+    $shortcut.TargetPath       = $exeDst
+    $shortcut.WorkingDirectory = $distDir
+    $shortcut.IconLocation     = "$icoDst,0"
+    $shortcut.Description      = 'Stocks - desktop stock watchlist'
+    $shortcut.Save()
+    Write-Host "    saved: $lnkPath"
+    Write-Host "    target: $exeDst"
+    Write-Host "    icon:   $icoDst"
+}
 
 Write-Step 'Done'
 Write-Host "Package:  $distDir"
-Write-Host "Shortcut: $lnkPath"
+if (-not $Fast) {
+    Write-Host "Shortcut: $lnkPath"
+}
