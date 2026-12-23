@@ -70,23 +70,6 @@ impl ChartRange {
             ChartRange::All => ("max", "1mo"),
         }
     }
-
-    /// Label shown in the range selector.
-    pub fn label(self) -> &'static str {
-        match self {
-            ChartRange::D1 => "1D",
-            ChartRange::W1 => "1W",
-            ChartRange::M1 => "1M",
-            ChartRange::M3 => "3M",
-            ChartRange::M6 => "6M",
-            ChartRange::Ytd => "YTD",
-            ChartRange::Y1 => "1Y",
-            ChartRange::Y2 => "2Y",
-            ChartRange::Y5 => "5Y",
-            ChartRange::Y10 => "10Y",
-            ChartRange::All => "ALL",
-        }
-    }
 }
 
 /// One price point (epoch milliseconds + price) for sparklines and charts.
@@ -170,10 +153,6 @@ impl QuoteSnapshot {
     pub fn extended_change_pct(&self) -> Option<f64> {
         pct(self.extended_price?, self.extended_prev_close.unwrap_or(self.regular_prev_close))
     }
-
-    pub fn extended_change_abs(&self) -> Option<f64> {
-        Some(self.extended_price? - self.extended_prev_close.unwrap_or(self.regular_prev_close))
-    }
 }
 
 fn pct(price: f64, prev: f64) -> Option<f64> {
@@ -187,6 +166,7 @@ fn pct(price: f64, prev: f64) -> Option<f64> {
 /// Full detail-chart series for one symbol at one range.
 #[derive(Debug, Clone, Default)]
 pub struct Series {
+    #[allow(dead_code)] // Retain the resolved ticker alongside the chart data.
     pub symbol: String,
     pub range: ChartRange,
     pub candles: Vec<Candle>,

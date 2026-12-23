@@ -5,7 +5,7 @@
 //!   impl YahooClient {
 //!       pub fn new() -> Self;
 //!       pub fn fetch_snapshots(&self, symbols: &[String]) -> Result<(Vec<QuoteSnapshot>, Vec<String>), DataError>;
-//!       pub fn fetch_series(&self, symbol: &str, range: ChartRange) -> Result<Series, DataError>;
+//!       pub fn fetch_series_with_offset(&self, symbol: &str, range: ChartRange) -> Result<(Series, Option<i32>), DataError>;
 //!   }
 //!   pub enum DataError { ... }                           // thiserror enum defined in THIS file
 //!
@@ -93,10 +93,10 @@
 //!   * now inside a weekday regular session -> that in-progress window;
 //!   * otherwise the most recent COMPLETED weekday regular session strictly before now
 //!     (walking back over Sat/Sun; at most 7 days).
-//! `fetch_series(D1)` slices the 5d candles to `[anchor_start, last candle]` (anchor
-//! session's regular open through the latest tick, so pre-market Friday shows Thursday's
-//! regular + post-market + Friday pre-market so far; falls back to every candle when the
-//! anchor is unavailable or captures nothing). `build_snapshot` builds `spark` ONLY from
+//! The 1D series first slices the 5d candles to `[anchor_start, last candle]`
+//! (falling back to every candle when the anchor is unavailable or captures nothing),
+//! then applies the regular-session filter used by all intraday ranges.
+//! `build_snapshot` builds `spark` ONLY from
 //! `[anchor_start, anchor_end)` — the most recent completed-or-current regular session — so
 //! the sparkline never shows pre-market noise or older days. Session-local time uses
 //! `meta.gmtoffset` (UTC + gmtoffset_sec); DST transitions inside the 5-day look-back are
@@ -146,9 +146,6 @@ pub enum DataError {
     /// The chart response parsed but carried no usable price for the symbol.
     #[error("no price data for symbol {0}")]
     NoData(String),
-    /// Kept for source compatibility with the original stub; never produced.
-    #[error("not implemented")]
-    NotImplemented,
 }
 
 /// Yahoo v8 chart client (blocking HTTP + in-memory last-good snapshot cache).
@@ -233,12 +230,6 @@ impl YahooClient {
         }
 
         merge_with_cache(&self.cache, results)
-    }
-
-    /// Fetch the price series for `symbol` at `range` (no caching).
-    pub fn fetch_series(&self, symbol: &str, range: ChartRange) -> Result<Series, DataError> {
-        self.fetch_series_with_offset(symbol, range)
-            .map(|(series, _offset)| series)
     }
 
     /// Fetch the price series and the exchange UTC offset reported by the same

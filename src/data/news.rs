@@ -21,9 +21,7 @@
 //! url=… type="image/…">` and `<img src=…>` inside `<description>`.
 //!
 //! `ThumbCache` is a small on-disk cache (capped) for downloaded thumbnails,
-//! keyed by URL; `fetch_thumb` downloads through it. `tile_index` /
-//! `tile_initial` derive the placeholder tile from the publisher name with a
-//! stable hash (never `DefaultHasher`, which is randomized per process).
+//! keyed by URL; `fetch_thumb` downloads through it.
 //!
 //! Failures (bad symbol, HTTP error, timeout, garbage body) degrade to an
 //! empty `Vec` — this module never panics on network input.
@@ -60,9 +58,9 @@ pub const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
 /// evicted.
 pub const MAX_CACHED_THUMBS: usize = 64;
 
-/// Number of muted tile colors. `ui/detail.slint`'s `tile-colors` array must
-/// have exactly this many entries (mapped by index).
-pub const TILE_PALETTE_LEN: usize = 8;
+/// Number of muted colors in the placeholder palette exercised by the tests.
+#[cfg(test)]
+const TILE_PALETTE_LEN: usize = 8;
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -549,13 +547,15 @@ fn encode_component(input: &str) -> String {
 /// Stable palette index for a publisher. Case-insensitive FNV-1a: the same
 /// publisher always gets the same muted tile color, in every run and on every
 /// machine (unlike `std`'s randomized `DefaultHasher`).
-pub fn tile_index(publisher: &str) -> usize {
+#[cfg(test)]
+fn tile_index(publisher: &str) -> usize {
     (fnv1a64(&publisher.trim().to_lowercase()) % TILE_PALETTE_LEN as u64) as usize
 }
 
 /// One-character glyph for the placeholder tile: the publisher's first
 /// letter/digit, uppercased ("Reuters" -> "R"). "N" when there is none.
-pub fn tile_initial(publisher: &str) -> String {
+#[cfg(test)]
+fn tile_initial(publisher: &str) -> String {
     publisher
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -665,9 +665,9 @@ impl ThumbCache {
         let mut files: Vec<(String, PathBuf)> = entries
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .filter_map(|e| {
+            .map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                Some((name, e.path()))
+                (name, e.path())
             })
             .collect();
         if files.len() <= self.max_entries {
@@ -716,7 +716,7 @@ pub fn fetch_thumb(
     }
     if response
         .content_length()
-        .map_or(false, |len| len > MAX_THUMB_BYTES as u64)
+        .is_some_and(|len| len > MAX_THUMB_BYTES as u64)
     {
         return None;
     }

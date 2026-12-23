@@ -114,6 +114,7 @@ impl SavedStories {
     }
 
     /// Whether a story with this URL is saved (trimmed, case-sensitive).
+    #[cfg(test)]
     pub fn contains(&self, url: &str) -> bool {
         self.items.iter().any(|story| same_url(&story.url, url))
     }
@@ -152,18 +153,20 @@ impl SavedStories {
         &self.items
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
     /// True when nothing is saved (companion of `len`).
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     fn sort_newest_first(&mut self) {
         // Stable sort: equal timestamps keep their relative order.
-        self.items.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        self.items.sort_by_key(|story| std::cmp::Reverse(story.saved_at));
     }
 
     /// Restore the invariants after loading a (possibly hand-edited) file:
@@ -318,7 +321,7 @@ mod tests {
         assert!(stories.toggle(item.clone()), "first toggle saves");
         assert!(stories.contains(&item.url));
         assert_eq!(stories.len(), 1);
-        assert_eq!(stories.all(), &[item.clone()]);
+        assert_eq!(stories.all(), std::slice::from_ref(&item));
 
         assert!(!stories.toggle(item.clone()), "second toggle removes");
         assert!(!stories.contains(&item.url));

@@ -168,7 +168,6 @@ pub fn sort_symbols(
 mod tests {
     use super::*;
     use crate::store::WatchlistStore;
-    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn manual() -> Vec<String> {
@@ -386,7 +385,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = PathBuf::from(std::env::temp_dir())
+        let path = std::env::temp_dir()
             .join(format!("stocks-sort-test-{}-{unique}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
 

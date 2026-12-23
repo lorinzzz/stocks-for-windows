@@ -209,27 +209,27 @@ impl ViewState {
         let value: Option<serde_json::Value> = fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let mut state = Self::default();
-        // Tabs go through the per-entry reader, not the all-or-nothing field
-        // helper: one malformed entry must not discard the valid ones.
-        state.tabs = value
-            .as_ref()
-            .and_then(|value| value.get("tabs"))
-            .cloned()
-            .and_then(|tabs| deserialize_tabs(tabs).ok())
-            .unwrap_or_default();
-        state.active_tab = field(value.as_ref(), "active_tab").unwrap_or_default();
-        state.sort_key = field(value.as_ref(), "sort_key").unwrap_or_default();
-        state.sort_ascending = field(value.as_ref(), "sort_ascending").unwrap_or_default();
-        state.change_mode = field(value.as_ref(), "change_mode").unwrap_or_default();
-        state.range = field(value.as_ref(), "range").unwrap_or_default();
-        state.show_currency = field(value.as_ref(), "show_currency").unwrap_or_default();
-        state.size = field(value.as_ref(), "size").unwrap_or_default();
-        state.position = field(value.as_ref(), "position").unwrap_or_default();
-        state.maximized = field(value.as_ref(), "maximized").unwrap_or_default();
-        state.sidebar_width =
-            field(value.as_ref(), "sidebar_width").unwrap_or(DEFAULT_SIDEBAR_WIDTH);
-        state.news_share = field(value.as_ref(), "news_share").unwrap_or(DEFAULT_NEWS_SHARE);
+        let value = value.as_ref();
+        let mut state = Self {
+            // Tabs go through the per-entry reader, so one malformed entry
+            // does not discard the valid ones.
+            tabs: value
+                .and_then(|value| value.get("tabs"))
+                .cloned()
+                .and_then(|tabs| deserialize_tabs(tabs).ok())
+                .unwrap_or_default(),
+            active_tab: field(value, "active_tab").unwrap_or_default(),
+            sort_key: field(value, "sort_key").unwrap_or_default(),
+            sort_ascending: field(value, "sort_ascending").unwrap_or_default(),
+            change_mode: field(value, "change_mode").unwrap_or_default(),
+            range: field(value, "range").unwrap_or_default(),
+            show_currency: field(value, "show_currency").unwrap_or_default(),
+            size: field(value, "size").unwrap_or_default(),
+            position: field(value, "position").unwrap_or_default(),
+            maximized: field(value, "maximized").unwrap_or_default(),
+            sidebar_width: field(value, "sidebar_width").unwrap_or(DEFAULT_SIDEBAR_WIDTH),
+            news_share: field(value, "news_share").unwrap_or(DEFAULT_NEWS_SHARE),
+        };
         state.tabs.truncate(64);
         state.active_tab = state.active_tab.min(state.tabs.len().saturating_sub(1));
         state.size = state.size.filter(|(w, h)| {

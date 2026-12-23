@@ -12,7 +12,7 @@
 //!       pub fn remove_symbol(&mut self, list_index: usize, symbol: &str) -> bool;
 //!       pub fn move_symbol(&mut self, list_index: usize, from: usize, to: usize) -> bool;
 //!       pub fn new_list(&mut self, name: &str) -> bool;
-//!       pub fn save(&self) -> std::io::Result<()>;       // atomic write: temp file + rename
+//!       pub fn transact<T>(&mut self, mutate: impl FnOnce(&mut Self) -> T) -> std::io::Result<T>;
 //!   }
 //! - Default state when no file exists: one list named "My Symbols" with
 //!   symbols ["AAPL", "MSFT", "NVDA", "TSLA", "^GSPC", "^IXIC"].
@@ -181,6 +181,7 @@ impl WatchlistStore {
     }
 
     /// File this store saves to.
+    #[cfg(test)]
     pub fn path_ref(&self) -> &Path {
         &self.path
     }
@@ -362,6 +363,7 @@ impl WatchlistStore {
 
     /// Whether list `index` is marked as a favorite. "My Symbols" (index 0)
     /// is never a favorite, and out-of-range indices report `false`.
+    #[cfg(test)]
     pub fn is_favorite(&self, index: usize) -> bool {
         index != 0 && self.lists.get(index).map(|l| l.favorite).unwrap_or(false)
     }
@@ -380,6 +382,7 @@ impl WatchlistStore {
     }
 
     /// Names of the favorite lists, in sidebar order.
+    #[cfg(test)]
     pub fn favorites(&self) -> Vec<String> {
         self.lists
             .iter()
@@ -407,11 +410,6 @@ impl WatchlistStore {
             self.current = pos;
         }
         true
-    }
-
-    /// Every symbol across all lists, deduplicated (the "My Symbols" union).
-    pub fn all_symbols(&self) -> Vec<String> {
-        self.lists[0].symbols.clone()
     }
 
     /// Run a mutation against the latest on-disk state under the write lock,
@@ -507,6 +505,7 @@ impl WatchlistStore {
     ///
     /// Prefer [`Self::transact`] for mutations: a raw `save` persists this
     /// in-memory snapshot as-is and can overwrite another window's edits.
+    #[cfg(test)]
     pub fn save(&self) -> io::Result<()> {
         let _process_guard = PROCESS_WRITE_LOCK
             .lock()
