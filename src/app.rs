@@ -563,7 +563,13 @@ fn prepare_series(
     let hover_dates: Vec<String> = series
         .candles
         .iter()
-        .map(|c| session::format_hover(c.t_ms, series.range, offset_sec))
+        .map(|c| {
+            session::format_hover(
+                c.t_ms,
+                series.range,
+                display_offset(series.range, c.t_ms, offset_sec),
+            )
+        })
         .collect();
     let hover_prices: Vec<String> = series
         .candles
@@ -623,6 +629,16 @@ fn prepare_series(
 }
 
 /// Up to 5 x-axis tick labels, left->right, evenly spaced over the candles.
+/// Intraday labels follow the viewer's clock (6:30 AM in Pacific for a 9:30 AM
+/// Eastern open); daily-and-up labels keep the exchange's trading date.
+fn display_offset(range: ChartRange, t_ms: i64, exchange_offset_sec: i32) -> i32 {
+    if matches!(range, ChartRange::D1 | ChartRange::W1 | ChartRange::M1) {
+        session::viewer_offset_sec(t_ms)
+    } else {
+        exchange_offset_sec
+    }
+}
+
 fn axis_x_labels(series: &types::Series, offset_sec: i32) -> Vec<String> {
     let n = series.candles.len();
     if n == 0 {
@@ -640,8 +656,9 @@ fn axis_x_labels(series: &types::Series, offset_sec: i32) -> Vec<String> {
                 ((n - 1) as f64 * i as f64 / 4.0).round() as usize
             };
             let c = &series.candles[idx.min(n - 1)];
+            let offset = display_offset(series.range, c.t_ms, offset_sec);
             let dt = chrono::TimeZone::timestamp_millis_opt(
-                &chrono::FixedOffset::east_opt(offset_sec.clamp(-86_400, 86_400))
+                &chrono::FixedOffset::east_opt(offset.clamp(-86_400, 86_400))
                     .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap()),
                 c.t_ms,
             )

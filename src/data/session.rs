@@ -222,6 +222,16 @@ pub fn format_hover(t_ms: i64, range: ChartRange, utc_offset_sec: i32) -> String
     }
 }
 
+/// The PC's UTC offset east of UTC at `t_ms`, with daylight saving applied.
+/// Intraday chart labels use this so a Pacific user sees 6:30 AM-1:00 PM for a
+/// US regular session instead of exchange time.
+pub fn viewer_offset_sec(t_ms: i64) -> i32 {
+    let Some(utc) = DateTime::<Utc>::from_timestamp_millis(t_ms) else {
+        return 0;
+    };
+    utc.with_timezone(&chrono::Local).offset().local_minus_utc()
+}
+
 /// Secondary extended-hours line for a watchlist row.
 ///
 /// PreMarket -> `"Pre-market +0.31%"`; PostMarket **or Closed** ->
@@ -876,6 +886,28 @@ mod tests {
         assert_eq!(format_hover(t, ChartRange::Y1, 0), "Dec 15, 2025");
         // Out-of-range timestamp renders as a dash instead of panicking.
         assert_eq!(format_hover(i64::MAX, ChartRange::D1, 0), "—");
+    }
+
+    #[test]
+    fn viewer_offset_uses_the_pc_timezone_with_dst() {
+        use chrono::{Local, TimeZone};
+
+        // A July instant and a December one can have different offsets.
+        for t in [
+            Utc.with_ymd_and_hms(2026, 7, 15, 13, 30, 0)
+                .unwrap()
+                .timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 12, 15, 21, 0, 0)
+                .unwrap()
+                .timestamp_millis(),
+        ] {
+            let expected = Local
+                .timestamp_millis_opt(t)
+                .unwrap()
+                .format("%b %-d, %Y at %-I:%M %p")
+                .to_string();
+            assert_eq!(format_hover(t, ChartRange::D1, viewer_offset_sec(t)), expected);
+        }
     }
 
     // ---- 7. zero / None percentage edge cases in row_display --------------
