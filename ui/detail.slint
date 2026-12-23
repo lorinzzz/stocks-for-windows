@@ -378,16 +378,26 @@ export component DetailPane inherits Rectangle {
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
     // Per-tab news scroll. `pending-news-scroll` holds a positive offset that
-    // is applied once the feed knows its content height (restoring a tab).
+    // is applied once the feed has real content and a measured extent
+    // (restoring a tab); -1px means nothing is pending.
     in-out property <length> news-content-y: 0px;
     in-out property <length> pending-news-scroll: -1px;
     private property <length> feed-content-height: news-feed.content-height;
-    changed feed-content-height => {
-        if (root.pending-news-scroll >= 0px) {
-            root.news-content-y = -root.pending-news-scroll;
+    private property <length> feed-viewport-height: news-feed.height;
+    private property <length> max-news-scroll: max(0px, feed-content-height - feed-viewport-height);
+    // Only land a pending offset on a populated, laid-out feed: the empty
+    // placeholder keeps it pending so the real feed still receives it, and the
+    // target is clamped to what the feed can actually scroll. A successful
+    // application clears it so it can never override later scrolling.
+    function apply-pending-scroll() {
+        if (root.pending-news-scroll >= 0px && root.news.length > 0 && root.feed-viewport-height > 0px) {
+            root.news-content-y = -(root.pending-news-scroll.clamp(0px, root.max-news-scroll));
             root.pending-news-scroll = -1px;
         }
     }
+    changed feed-content-height => { root.apply-pending-scroll(); }
+    changed feed-viewport-height => { root.apply-pending-scroll(); }
+    changed pending-news-scroll => { root.apply-pending-scroll(); }
     // Space left for the chart + divider + feed after every fixed strip. The
     // header is content-sized now that Share/More live in the toolbar.
     private property <length> pair-space: max(200px,

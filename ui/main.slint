@@ -191,6 +191,10 @@ export component MainWindow inherits Window {
     callback news-opened(string, string, string);   // url, title, publisher
     callback story-action(string, string, string, bool);
     callback news-page-requested(int);
+    // User-initiated page switch (Business News, Saved Stories, Back). The
+    // bridge saves/restores the ticker scroll around it; the programmatic
+    // `news-page-requested` used for tab restoration must not touch it.
+    callback news-page-navigated(int);
     callback tab-cycle-requested(bool); // true = backward
     callback more-data();
     callback open-quote(string);
@@ -261,7 +265,7 @@ export component MainWindow inherits Window {
             search-error: root.search-error;
             search-results: root.search-results;
             search-status: root.search-status;
-            business-news-clicked => { root.news-page-requested(1); }
+            business-news-clicked => { root.news-page-navigated(1); }
             refresh-requested => { root.refresh(); }
             cycle-tab(backward) => { root.tab-cycle-requested(backward); }
             row-selected(i, from-search) => { root.row-selected(i, from-search); }
@@ -427,7 +431,7 @@ export component MainWindow inherits Window {
                         mouse-cursor: pointer;
                         accessible-role: button;
                         accessible-label: "Back to stock";
-                        clicked => { root.news-page-requested(0); }
+                        clicked => { root.news-page-navigated(0); }
                         Text { text: "Back"; color: Theme.accent; }
                     }
                 }
@@ -585,7 +589,7 @@ export component MainWindow inherits Window {
         new-tab => { root.window-menu-open = false; root.new-tab-opened(); }
         new-watchlist => { root.window-menu-open = false; root.open-new-list(); }
         manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
-        saved-stories => { root.window-menu-open = false; root.news-page-requested(2); }
+        saved-stories => { root.window-menu-open = false; root.news-page-navigated(2); }
         share => {
             root.window-menu-open = false;
             root.share-x = root.window-menu-x;

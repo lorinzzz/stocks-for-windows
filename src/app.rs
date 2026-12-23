@@ -1033,6 +1033,9 @@ fn show_symbol(
         app.set_detail_currency("".into());
         app.set_detail_change("".into());
         app.set_detail_secondary("".into());
+        // The feed's offsets belong to the symbol that just left.
+        app.set_pending_news_scroll(-1.0);
+        app.set_news_content_y(0.0);
     }
     app.set_selected_symbol(symbol.into());
     if let Some(q) = snapshots.lock().unwrap().get(symbol) {
@@ -1053,6 +1056,65 @@ fn show_symbol(
     }
 }
 
+/// The ticker feed offset the active tab should keep right now. An
+/// outstanding restoration wins: its value has not landed in the feed yet.
+fn ticker_offset(pending: f32, content_y: f32) -> f32 {
+    if pending >= 0.0 {
+        pending
+    } else {
+        (-content_y).max(0.0)
+    }
+}
+
+/// Scroll bookkeeping when the user moves the detail pane between the ticker
+/// feed (page 0) and a full-page feed (1 Business News, 2 Saved Stories).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NewsPageScroll {
+    /// Offset to store on the active tab before leaving the ticker.
+    capture: Option<f32>,
+    /// Offset to restore after returning to the ticker.
+    restore: Option<f32>,
+}
+
+fn news_page_scroll(
+    current_page: i32,
+    target_page: i32,
+    tab_scroll: f32,
+    ticker_offset: f32,
+) -> NewsPageScroll {
+    let none = NewsPageScroll {
+        capture: None,
+        restore: None,
+    };
+    if current_page == target_page {
+        none
+    } else if current_page == 0 {
+        NewsPageScroll {
+            capture: Some(ticker_offset.max(0.0)),
+            restore: None,
+        }
+    } else if target_page == 0 {
+        NewsPageScroll {
+            capture: None,
+            restore: Some(tab_scroll.max(0.0)),
+        }
+    } else {
+        none
+    }
+}
+
+/// Hand a tab's ticker offset to the detail feed: it applies
+/// `pending-news-scroll` once the feed has content and a measured extent
+/// (ui/detail.slint). Reset first so a stale pending value cannot land.
+fn restore_news_scroll(app: &MainWindow, scroll: f32) {
+    let scroll = scroll.max(0.0);
+    app.set_pending_news_scroll(-1.0);
+    app.set_news_content_y(0.0);
+    if scroll > 0.0 {
+        app.set_pending_news_scroll(scroll);
+    }
+}
+
 /// Store the active tab's view context (news page and, on the ticker page, its
 /// feed scroll) before the tab list or the active index changes.
 fn save_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>) {
@@ -1061,7 +1123,8 @@ fn save_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>) {
     if let Some(tab) = tabs.lock().unwrap().get_mut(active) {
         tab.news_page = page;
         if page == 0 {
-            tab.news_scroll = -app.get_news_content_y();
+            tab.news_scroll =
+                ticker_offset(app.get_pending_news_scroll(), app.get_news_content_y());
         }
     }
 }
@@ -1082,13 +1145,16 @@ fn sync_tabs(app: &MainWindow, tabs: &Shared<Vec<TabState>>, active: i32) {
 }
 
 /// Update the ACTIVE tab's symbol (row/search selection follows the tab).
-fn update_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>, symbol: &str) {
+/// Returns whether the symbol changed: a tab's news context belongs to the
+/// old symbol, so its saved news scroll is dropped with it.
+fn update_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>, symbol: &str) -> bool {
     let (active, changed) = {
         let mut t = tabs.lock().unwrap();
         let active = (app.get_active_tab().max(0) as usize).min(t.len().saturating_sub(1));
         let changed = match t.get_mut(active) {
             Some(tab) if tab.symbol != symbol => {
                 tab.symbol = symbol.to_string();
+                tab.news_scroll = 0.0;
                 true
             }
             _ => false,
@@ -1098,6 +1164,7 @@ fn update_active_tab(app: &MainWindow, tabs: &Shared<Vec<TabState>>, symbol: &st
     if changed {
         sync_tabs(app, tabs, active as i32);
     }
+    changed
 }
 
 /// Load a tab's symbol and restore its news page/scroll.
@@ -1117,10 +1184,41 @@ fn activate_tab(
     };
     show_symbol(app, snapshots, quote_stats, focus, tx, &tab.symbol);
     sync_tabs(app, tabs, active as i32);
-    app.set_pending_news_scroll(tab.news_scroll);
-    app.set_news_content_y(-tab.news_scroll);
-    if tab.news_page != 0 {
+    if tab.news_page == 0 {
+        restore_news_scroll(app, tab.news_scroll);
+    } else {
+        // The ticker feed is not showing; keep nothing pending for it.
+        app.set_pending_news_scroll(-1.0);
+        app.set_news_content_y(0.0);
         app.invoke_news_page_requested(tab.news_page);
+    }
+}
+
+/// Switch the detail pane to a full-page feed and load its content. Scroll
+/// bookkeeping stays with the caller: user navigation goes through
+/// `news-page-navigated`, tab restoration through `activate_tab`.
+fn open_news_page(
+    app: &MainWindow,
+    page: i32,
+    tx: &Sender<Request>,
+    saved: &Shared<crate::data::saved::SavedStories>,
+    saved_path: Option<&Path>,
+) {
+    app.set_news_page(page);
+    if page == 1 {
+        app.set_page_news(ModelRc::default());
+        // Reopening the page is an explicit refresh: bypass the cache.
+        tx.send(Request::News {
+            symbol: String::new(),
+            force: true,
+        })
+        .ok();
+    } else if page == 2 {
+        // Another window may have saved or removed a story meanwhile.
+        if let Some(path) = saved_path {
+            *saved.lock().unwrap() = crate::data::saved::SavedStories::load(path);
+        }
+        show_saved_stories(app, &saved.lock().unwrap());
     }
 }
 
@@ -1630,7 +1728,11 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let Ok(index) = usize::try_from(i) else { return };
             let Some(row) = rows.row_data(index) else { return };
             let symbol = row.symbol.as_str();
-            update_active_tab(&app, &tabs, symbol);
+            if update_active_tab(&app, &tabs, symbol) {
+                // A restoration queued for the previous symbol must not land
+                // on the new feed.
+                app.set_pending_news_scroll(-1.0);
+            }
             show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, symbol);
             if from_search && app.get_detail_price().is_empty() {
                 app.set_detail_name(row.name);
@@ -1795,23 +1897,46 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         let saved = saved.clone();
         let saved_path = saved_path.clone();
+        // Programmatic page changes (tab restoration, startup): no scroll
+        // bookkeeping, so they cannot overwrite the incoming tab's context.
         app.on_news_page_requested(move |page| {
             let app = weak.unwrap();
-            app.set_news_page(page);
-            if page == 1 {
-                app.set_page_news(ModelRc::default());
-                // Reopening the page is an explicit refresh: bypass the cache.
-                tx.send(Request::News {
-                    symbol: String::new(),
-                    force: true,
-                })
-                .ok();
-            } else if page == 2 {
-                // Another window may have saved or removed a story meanwhile.
-                if let Some(path) = &saved_path {
-                    *saved.lock().unwrap() = crate::data::saved::SavedStories::load(path);
+            open_news_page(&app, page, &tx, &saved, saved_path.as_deref());
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let tx = tx.clone();
+        let saved = saved.clone();
+        let saved_path = saved_path.clone();
+        let tabs = tabs.clone();
+        // User navigation between the ticker feed and the full-page feeds:
+        // remember the ticker's offset on the way out, restore the tab's on
+        // the way back.
+        app.on_news_page_navigated(move |page| {
+            let app = weak.unwrap();
+            let active = app.get_active_tab().max(0) as usize;
+            let tab_scroll = tabs
+                .lock()
+                .unwrap()
+                .get(active)
+                .map_or(0.0, |tab| tab.news_scroll);
+            let scroll = news_page_scroll(
+                app.get_news_page(),
+                page,
+                tab_scroll,
+                ticker_offset(app.get_pending_news_scroll(), app.get_news_content_y()),
+            );
+            if let Some(offset) = scroll.capture {
+                if let Some(tab) = tabs.lock().unwrap().get_mut(active) {
+                    tab.news_scroll = offset;
                 }
-                show_saved_stories(&app, &saved.lock().unwrap());
+                // The ticker is going away: nothing may restore into it later.
+                app.set_pending_news_scroll(-1.0);
+            }
+            open_news_page(&app, page, &tx, &saved, saved_path.as_deref());
+            if let Some(offset) = scroll.restore {
+                restore_news_scroll(&app, offset);
             }
         });
     }
@@ -3256,7 +3381,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     }
 
     // Restore the first tab's page/scroll. The detail feed applies the pending
-    // scroll after it has laid out; a non-ticker page loads here once.
+    // scroll after it has content and an extent; a non-ticker page loads here
+    // once.
     {
         let active = app.get_active_tab().max(0) as usize;
         let tab = tabs
@@ -3265,9 +3391,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             .get(active)
             .cloned()
             .unwrap_or_default();
-        app.set_pending_news_scroll(tab.news_scroll);
-        app.set_news_content_y(-tab.news_scroll);
-        if tab.news_page != 0 {
+        if tab.news_page == 0 {
+            restore_news_scroll(&app, tab.news_scroll);
+        } else {
             app.invoke_news_page_requested(tab.news_page);
         }
     }
@@ -4040,5 +4166,56 @@ mod tests {
         assert!(cache.get("", now).is_some());
         cache.remove("");
         assert!(cache.get("", now).is_none());
+    }
+
+    #[test]
+    fn leaving_the_ticker_captures_its_offset_first() {
+        // content-y is negative while scrolled down; the tab stores the
+        // positive offset.
+        let business = news_page_scroll(0, 1, 0.0, 240.0);
+        assert_eq!(business.capture, Some(240.0));
+        assert_eq!(business.restore, None);
+
+        let saved = news_page_scroll(0, 2, 0.0, 240.0);
+        assert_eq!(saved.capture, Some(240.0));
+
+        // Leaving at the top still records a clean 0 (never a negative one).
+        assert_eq!(news_page_scroll(0, 1, 90.0, 0.0).capture, Some(0.0));
+        assert_eq!(news_page_scroll(0, 1, 0.0, 180.0).capture, Some(180.0));
+        assert_eq!(news_page_scroll(0, 1, 0.0, -20.0).capture, Some(0.0));
+    }
+
+    #[test]
+    fn returning_to_the_ticker_restores_only_that_tab() {
+        assert_eq!(news_page_scroll(1, 0, 320.0, 0.0).restore, Some(320.0));
+        assert_eq!(news_page_scroll(2, 0, 320.0, 0.0).restore, Some(320.0));
+        // A stray negative offset restores to the top, never below it.
+        assert_eq!(news_page_scroll(1, 0, -50.0, 0.0).restore, Some(0.0));
+        // Business <-> saved keeps the tab's ticker offset untouched.
+        assert_eq!(
+            news_page_scroll(1, 2, 320.0, 0.0),
+            NewsPageScroll {
+                capture: None,
+                restore: None,
+            }
+        );
+        // Same page is a no-op.
+        assert_eq!(
+            news_page_scroll(0, 0, 320.0, 120.0),
+            NewsPageScroll {
+                capture: None,
+                restore: None,
+            }
+        );
+    }
+
+    #[test]
+    fn outstanding_restoration_wins_over_the_unmoved_feed() {
+        // Pending has not landed yet: keep the intended offset.
+        assert_eq!(ticker_offset(500.0, 0.0), 500.0);
+        // Applied (pending cleared): the feed position is authoritative.
+        assert_eq!(ticker_offset(-1.0, -320.0), 320.0);
+        // Overscroll above the top never becomes a negative offset.
+        assert_eq!(ticker_offset(-1.0, 40.0), 0.0);
     }
 }
