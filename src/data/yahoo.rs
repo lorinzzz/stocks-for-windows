@@ -737,7 +737,19 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let symbol = pick_str(tmeta.and_then(|m| m.symbol.as_ref()), "symbol").unwrap_or_default();
     let short_name = pick_str(tmeta.and_then(|m| m.short_name.as_ref()), "shortName");
     let long_name = pick_str(tmeta.and_then(|m| m.long_name.as_ref()), "longName");
-    let name = short_name.or(long_name).unwrap_or_default();
+    // Yahoo's shortName is sometimes cut mid-word ("Fidelity International
+    // Index Fu"). When it is a prefix of longName, use the full one and let
+    // the Text elements elide properly.
+    let name = match (short_name, long_name) {
+        (Some(short), Some(long))
+            if long.starts_with(short.trim_end_matches([',', ' '])) =>
+        {
+            long
+        }
+        (Some(short), _) => short,
+        (None, Some(long)) => long,
+        (None, None) => String::new(),
+    };
     let currency =
         pick_str(tmeta.and_then(|m| m.currency.as_ref()), "currency").unwrap_or_else(|| "USD".to_string());
     let exchange_name = pick_str(tmeta.and_then(|m| m.exchange_name.as_ref()), "exchangeName");

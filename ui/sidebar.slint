@@ -102,7 +102,7 @@ component WatchRow inherits Rectangle {
     // entirely so the ticker stays readable.
     private property <length> spark-width: root.width < 240px
         ? 0px
-        : min(140px, max(43px, root.width - 253px));
+        : min(80px, max(43px, root.width - 253px));
     private property <length> spark-x: root.right-edge - 82px - root.spark-width;
     private property <length> line-y: root.row-data.secondary == "" ? 20px : 10px;
     private property <color> hover-fill: row-touch.has-hover ? Theme.elevated-card : transparent;
@@ -657,6 +657,9 @@ export component Sidebar inherits Rectangle {
                             // ignores typing, so an open menu/dialog can never
                             // edit the query behind it.
                             enabled: !root.overlay-open;
+                            // No blinking caret in the idle watchlist; the
+                            // field stays focused as the keyboard anchor.
+                            text-cursor-width: root.search-open ? 1px : 0px;
                             accessible-label: "Search Stocks";
                             width: max(parent.width, self.preferred-width);
                             height: 100%;

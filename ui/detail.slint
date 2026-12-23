@@ -17,13 +17,13 @@ component HeaderButton inherits Rectangle {
 
 // Square-and-arrow share glyph, stroked like the sidebar's ✕/chevron drawings.
 component ShareGlyph inherits Path {
-    width: 13px;
-    height: 15px;
+    width: 16px;
+    height: 18px;
     viewbox-width: 13;
     viewbox-height: 15;
     commands: "M 6.5 9.5 L 6.5 1 M 2.8 4.7 L 6.5 1 L 10.2 4.7 M 2 6.5 L 2 14 L 11 14 L 11 6.5";
     stroke: Theme.text-secondary;
-    stroke-width: 1.4px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -633,7 +633,7 @@ export component DetailPane inherits Rectangle {
                         text: label;
                         font-family: Theme.font-text;
                         font-size: 14px;
-                        font-weight: root.range-index == i ? 700 : 400;
+                        font-weight: root.range-index == i ? 700 : 600;
                         color: Theme.text-primary;
                         vertical-alignment: center;
                         horizontal-alignment: center;
@@ -806,7 +806,7 @@ export component DetailPane inherits Rectangle {
                 font-size: 16px;
                 font-weight: 600;
                 color: Theme.text-primary;
-                horizontal-alignment: right;
+                horizontal-alignment: left;
                 overflow: elide;
             }
         }
@@ -833,7 +833,9 @@ export component DetailPane inherits Rectangle {
                 // and the strip reads as a dotted line instead of bars.
                 x: root.snap(root.inset + (plot.width - self.width) * i / max(1, root.volume-bars.length - 1));
                 y: parent.height - self.height;
-                width: 1px;
+                // Widen with the available pitch so sparse ranges do not
+                // read as isolated scratches, without merging dense ones.
+                width: clamp(plot.width / max(1, root.volume-bars.length) * 0.5, 1px, 3px);
                 // A tiny share must still leave a visible mark.
                 height: volume > 0 ? max(1px, volume.clamp(0, 1) * parent.height) : 0px;
                 background: Theme.text-secondary.with-alpha(0.55);
@@ -858,7 +860,8 @@ export component DetailPane inherits Rectangle {
                 x: root.inset;
                 text: "See More Data from Yahoo Finance ›";
                 font-family: Theme.font-text;
-                font-size: 13px;
+                font-size: 15px;
+                font-weight: 600;
                 color: Theme.accent;
             }
         }

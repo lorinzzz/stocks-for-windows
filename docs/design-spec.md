@@ -176,7 +176,7 @@ same family.
 
 **Watchlist row**
 
-- Layout: symbol 17/700 + company name 13 on the left; sparkline growing with the sidebar (43–140 px wide) right of the text with a soft area fill and a dashed baseline; price 17/700 right-aligned; change badge (68 × 21 px, radius 4, right-aligned 14/700 text) under it; extended-hours line 13 px right-aligned beneath.
+- Layout: symbol 17/700 + company name 13 on the left; sparkline growing with the sidebar (43–80 px wide) right of the text with a soft area fill and a dashed baseline; price 17/700 right-aligned; change badge (68 × 21 px, radius 4, right-aligned 14/700 text) under it; extended-hours line 13 px right-aligned beneath.
 - Clicking the badge cycles **Price Change → Percentage Change → Market Cap** (global mode, regular-session value stays primary).
 - Selection: rounded 10 px pill in `#0E2A45`, 12 px inset, no border. Hover: `#1C1C1E` pill. An inset 1 px hairline separates rows (hidden under the selected row).
 - Hover `✕` (inside the row pill) removes the symbol.
