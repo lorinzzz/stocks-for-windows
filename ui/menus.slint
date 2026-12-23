@@ -158,8 +158,7 @@ global WatchlistRow {
     out property <int> sort-ascending: 8;
     out property <int> sort-descending: 9;
     out property <int> show-currency: 10;
-    out property <int> reset-layout: 11;
-    out property <int> fixed-count: 12;
+    out property <int> fixed-count: 11;
 }
 
 // Shared keyboard handling for the popup menus. Each menu owns one instance as
@@ -236,7 +235,6 @@ export component WatchlistMenu inherits Rectangle {
     callback sort-direction-selected(bool); // true = ascending
     callback manage-clicked();
     callback new-list-clicked();
-    callback reset-layout();
     callback close();
 
     // main.slint removes the menu on every action, so finish the fade first.
@@ -272,8 +270,6 @@ export component WatchlistMenu inherits Rectangle {
             root.sort-direction-selected(false);
         } else if (i == root.lists.length + WatchlistRow.show-currency) {
             root.toggle-currency();
-        } else if (i == root.lists.length + WatchlistRow.reset-layout) {
-            root.reset-layout();
         }
     }
     init => { keys.focus(); }
@@ -312,7 +308,7 @@ export component WatchlistMenu inherits Rectangle {
                 Flickable {
                     // Reserve room for the actions and the sort section below
                     // so the popup never grows past the window bottom.
-                    height: min(lists-layout.preferred-height, max(27px, root.height - 437px));
+                    height: min(lists-layout.preferred-height, max(27px, root.height - 410px));
                     content-width: self.width;
                     content-height: lists-layout.preferred-height;
                     lists-layout := VerticalLayout {
@@ -424,13 +420,6 @@ export component WatchlistMenu inherits Rectangle {
                     highlighted: keys.highlighted == root.lists.length + WatchlistRow.show-currency;
                     hovered => { keys.highlighted = root.lists.length + WatchlistRow.show-currency; }
                     clicked => { root.select-row(root.lists.length + WatchlistRow.show-currency); }
-                }
-                MenuSeparator { }
-                MenuRow {
-                    label: "Reset Pane Sizes";
-                    highlighted: keys.highlighted == root.lists.length + WatchlistRow.reset-layout;
-                    hovered => { keys.highlighted = root.lists.length + WatchlistRow.reset-layout; }
-                    clicked => { root.select-row(root.lists.length + WatchlistRow.reset-layout); }
                 }
             }
         }
@@ -564,10 +553,11 @@ export component WindowMenu inherits Rectangle {
     callback add-to-favorite();
     callback close();
     callback saved-stories();
+    callback reset-layout();
     callback dismissed();
 
     visible: root.open;
-    private property <int> row-count: 9;
+    private property <int> row-count: 10;
     // Shared by pointer clicks and keyboard activation.
     function activate-row(i: int) {
         if (i == 0) { root.new-window(); }
@@ -578,7 +568,8 @@ export component WindowMenu inherits Rectangle {
         else if (i == 5) { root.add-to-watchlist(); }
         else if (i == 6) { root.add-to-favorite(); }
         else if (i == 7) { root.saved-stories(); }
-        else if (i == 8) { root.close(); }
+        else if (i == 8) { root.reset-layout(); }
+        else if (i == 9) { root.close(); }
     }
     // Same keyboard contract as RowContextMenu: own focus while open,
     // Escape dismisses, focus returns to the sidebar afterwards.
@@ -621,7 +612,9 @@ export component WindowMenu inherits Rectangle {
             MenuRow { label: "Add to Favorite Watchlist…"; highlighted: keys.highlighted == 6; hovered => { keys.highlighted = 6; } clicked => { root.activate-row(6); } }
             MenuSeparator { }
             MenuRow { label: "Saved Stories"; highlighted: keys.highlighted == 7; hovered => { keys.highlighted = 7; } clicked => { root.activate-row(7); } }
-            MenuRow { label: "Close Window"; highlighted: keys.highlighted == 8; hovered => { keys.highlighted = 8; } clicked => { root.activate-row(8); } }
+            MenuSeparator { }
+            MenuRow { label: "Reset Pane Sizes"; highlighted: keys.highlighted == 8; hovered => { keys.highlighted = 8; } clicked => { root.activate-row(8); } }
+            MenuRow { label: "Close Window"; highlighted: keys.highlighted == 9; hovered => { keys.highlighted = 9; } clicked => { root.activate-row(9); } }
         }
     }
 }

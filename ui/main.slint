@@ -503,13 +503,6 @@ export component MainWindow inherits Window {
             root.sort-direction-selected(asc);
             sidebar.restore-key-focus();
         }
-        reset-layout => {
-            root.watchlist-menu-open = false;
-            root.sidebar-width = 260px;
-            root.news-share = 0.4;
-            root.layout-changed();
-            sidebar.restore-key-focus();
-        }
         manage-clicked => { root.watchlist-menu-open = false; root.manage-open = true; }
         new-list-clicked => { root.watchlist-menu-open = false; root.open-new-list(); }
         close => { root.watchlist-menu-open = false; sidebar.restore-key-focus(); }
@@ -590,6 +583,12 @@ export component MainWindow inherits Window {
         new-watchlist => { root.window-menu-open = false; root.open-new-list(); }
         manage-watchlists => { root.window-menu-open = false; root.manage-requested(); }
         saved-stories => { root.window-menu-open = false; root.news-page-navigated(2); }
+        reset-layout => {
+            root.window-menu-open = false;
+            root.sidebar-width = 260px;
+            root.news-share = 0.4;
+            root.layout-changed();
+        }
         share => {
             root.window-menu-open = false;
             root.share-x = root.window-menu-x;
