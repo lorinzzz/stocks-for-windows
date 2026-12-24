@@ -52,6 +52,12 @@ pub struct SavedStory {
     pub publisher: String,
     /// Unix timestamp in seconds (when the user saved the story).
     pub saved_at: i64,
+    /// Optional resolved artwork URL (feed image or article `og:image`) for
+    /// stories saved after thumbnails shipped. Older JSON rows lack this
+    /// field and deserialize to `None` (the saved page shows the publisher
+    /// tile); `None` is omitted from newly written JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 /// Production storage path: `%APPDATA%\stocks\saved-stories.json` (on
@@ -131,10 +137,9 @@ impl SavedStories {
             return false;
         }
 
-        self.items.push(SavedStory {
-            url,
-            ..story
-        });
+        let mut entry = SavedStory { url, ..story };
+        entry.image_url = clean_image_url(entry.image_url);
+        self.items.push(entry);
         self.sort_newest_first();
         self.items.truncate(MAX_STORIES);
         true
@@ -174,6 +179,7 @@ impl SavedStories {
     fn normalize(&mut self) {
         for story in &mut self.items {
             story.url = story.url.trim().to_string();
+            story.image_url = clean_image_url(story.image_url.take());
         }
         self.items.retain(|story| !story.url.is_empty());
         self.sort_newest_first();
@@ -194,6 +200,12 @@ impl SavedStories {
 /// URL identity: surrounding whitespace ignored, case preserved.
 fn same_url(a: &str, b: &str) -> bool {
     a.trim() == b.trim()
+}
+
+/// Trim an optional artwork URL; blank values become `None`.
+fn clean_image_url(url: Option<String>) -> Option<String> {
+    url.map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
 }
 
 /// Sibling temp path so the final rename stays on one volume.
@@ -264,6 +276,7 @@ mod tests {
             url: url.to_string(),
             publisher: publisher.to_string(),
             saved_at,
+            image_url: None,
         }
     }
 
@@ -525,6 +538,81 @@ mod tests {
         urls.dedup();
         assert_eq!(urls.len(), stories.len(), "no duplicates remain");
         assert!(!stories.contains("https://example.com/0"), "oldest dropped");
+    }
+
+    #[test]
+    fn legacy_rows_without_image_url_still_load() {
+        let dir = TempDir::new("legacy");
+        let file = dir.file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Shape written by versions before thumbnails existed.
+        let legacy = r#"[
+            {"title": "Older story", "url": "https://example.com/old", "publisher": "Reuters", "saved_at": 10},
+            {"title": "Another", "url": "https://example.com/older", "publisher": "CNBC", "saved_at": 5}
+        ]"#;
+        fs::write(&file, legacy).unwrap();
+
+        let stories = SavedStories::load(&file);
+        assert_eq!(stories.len(), 2);
+        assert_eq!(stories.all()[0].title, "Older story");
+        assert!(stories.all().iter().all(|s| s.image_url.is_none()));
+    }
+
+    #[test]
+    fn image_url_round_trips_and_is_omitted_when_absent() {
+        let dir = TempDir::new("image-url");
+        let file = dir.file();
+        let mut stories = SavedStories::load(&file);
+
+        let mut with_image = story("https://example.com/a", "With art", "Pub", 100);
+        with_image.image_url = Some("  https://img.example.com/a.jpg?w=160  ".into());
+        assert!(stories.toggle(with_image));
+        assert!(stories.toggle(story("https://example.com/b", "No art", "Pub", 200)));
+
+        stories.save(&file).unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entries = parsed.as_array().expect("array of stories");
+        let with = entries
+            .iter()
+            .find(|entry| entry["url"] == "https://example.com/a")
+            .expect("with-image entry");
+        assert_eq!(
+            with["image_url"], "https://img.example.com/a.jpg?w=160",
+            "trimmed image_url persisted: {raw}"
+        );
+        let without = entries
+            .iter()
+            .find(|entry| entry["url"] == "https://example.com/b")
+            .expect("no-image entry");
+        assert!(
+            without.get("image_url").is_none(),
+            "None image_url is skipped: {raw}"
+        );
+
+        let reloaded = SavedStories::load(&file);
+        assert_eq!(reloaded.all()[0].image_url.as_deref(), None);
+        assert_eq!(
+            reloaded.all()[1].image_url.as_deref(),
+            Some("https://img.example.com/a.jpg?w=160")
+        );
+    }
+
+    #[test]
+    fn blank_or_padded_image_url_is_cleaned() {
+        let (_dir, mut stories) = seeded("clean-image");
+        let mut blank = story("https://example.com/a", "A", "P", 1);
+        blank.image_url = Some("   ".into());
+        assert!(stories.toggle(blank));
+        assert_eq!(stories.all()[0].image_url, None);
+
+        let mut padded = story("https://example.com/b", "B", "P", 2);
+        padded.image_url = Some(" https://img.example.com/b.png ".into());
+        assert!(stories.toggle(padded));
+        assert_eq!(
+            stories.all()[0].image_url.as_deref(),
+            Some("https://img.example.com/b.png")
+        );
     }
 
     #[test]

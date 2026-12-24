@@ -61,6 +61,8 @@ import { Tabs } from "tabs.slint";
 import { RowData, PointData, StatItem, ListCheck, TabData, NewsItem } from "common.slint";
 import { WatchlistMenu, ManageDialog, NewListDialog, AddSymbolDialog, RowContextMenu, WindowMenu, RemoveSymbolDialog, ShareMenu } from "menus.slint";
 import { Palette } from "std-widgets.slint";
+import { ChartMoment } from "common.slint";
+export { ChartMoment }
 
 export component MainWindow inherits Window {
     title: "Stocks";
@@ -127,6 +129,7 @@ export component MainWindow inherits Window {
     in-out property <[StatItem]> detail-stats;
     in-out property <[string]> detail-hover-dates;       // two-line readout, line 1
     in-out property <[string]> detail-hover-prices;      // two-line readout, line 2 (blue)
+    in-out property <[ChartMoment]> detail-moments;
     // FW2-A contract: sidebar footer live/closed status
     in-out property <string> market-status;
     // FW2-E contracts: watchlist menus + dialogs
@@ -391,6 +394,7 @@ export component MainWindow inherits Window {
             add-earnings-event => { root.add-earnings-event(); }
             hover-dates: root.detail-hover-dates;
             hover-prices: root.detail-hover-prices;
+            moments: root.detail-moments;
             axis-labels: root.detail-axis-labels;
             axis-x-labels: root.detail-axis-x-labels;
             volume-bars: root.detail-volume-bars;

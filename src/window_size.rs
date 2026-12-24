@@ -50,7 +50,8 @@ pub(crate) fn install(window: &slint::Window) {
                 // instead of the generic placeholder.
                 unsafe {
                     let instance = GetModuleHandleW(std::ptr::null());
-                    let id = 1 as *const u16;
+                    // LoadImageW accepts an integer resource ID in the pointer slot.
+                    let id = std::ptr::without_provenance(1);
                     let big = LoadImageW(instance, id, IMAGE_ICON, 32, 32, LR_SHARED);
                     let small = LoadImageW(instance, id, IMAGE_ICON, 16, 16, LR_SHARED);
                     if !big.is_null() {

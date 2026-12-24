@@ -2,7 +2,7 @@ import { Theme } from "theme.slint";
 import { EarningsBanner } from "earnings-banner.slint";
 import { CustomRangeOverlay } from "custom-range-overlay.slint";
 import { NewsItem } from "common.slint";
-import { PointData, StatItem } from "common.slint";
+import { ChartMoment, PointData, StatItem } from "common.slint";
 
 // Restrained circular toolbar affordances (share / more), as on the Mac.
 component HeaderButton inherits Rectangle {
@@ -106,6 +106,8 @@ component NewsCard inherits Rectangle {
     in property <string> meta;
     in property <image> thumb;
     in property <bool> has-thumb;
+    in property <string> tile-initial;
+    in property <color> tile-color;
     callback opened();
     callback action(bool); // true saves or unsaves; false copies the link
     private property <bool> actions-open;
@@ -158,11 +160,32 @@ component NewsCard inherits Rectangle {
             }
         }
 
-        if root.has-thumb : Rectangle {
+        // Reserved square artwork slot on every card: a normalized 160px
+        // thumbnail when loaded, otherwise the publisher tile. The fixed
+        // size keeps card heights/scroll stable as thumbnails arrive.
+        Rectangle {
             width: 108px;
+            height: 108px;
             border-radius: 10px;
             clip: true;
-            Image { width: 100%; height: 100%; source: root.thumb; image-fit: cover; }
+            background: root.tile-color;
+            if root.has-thumb : Image {
+                width: 100%;
+                height: 100%;
+                source: root.thumb;
+                image-fit: cover;
+            }
+            if !root.has-thumb : Text {
+                width: 100%;
+                height: 100%;
+                text: root.tile-initial;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-family: Theme.font-display;
+                font-size: 42px;
+                font-weight: 700;
+                color: #F2F2F7;
+            }
         }
     }
 
@@ -176,7 +199,7 @@ component NewsCard inherits Rectangle {
     }
 
     HorizontalLayout {
-        x: parent.width - self.width - (root.has-thumb ? 130px : 12px);
+        x: parent.width - self.width - 130px;
         y: parent.height - self.height - 10px;
         width: self.preferred-width;
         height: 24px;
@@ -238,6 +261,8 @@ export component NewsFeed inherits Flickable {
             meta: item.published;
             thumb: item.thumb;
             has-thumb: item.has-thumb;
+            tile-initial: item.tile-initial;
+            tile-color: item.tile-color;
             opened => { root.opened(item.url, item.title, item.publisher); }
             action(save) => { root.action(item.url, item.title, item.publisher, save); }
         }
@@ -366,6 +391,7 @@ export component DetailPane inherits Rectangle {
     in property <[string]> axis-x-labels;
     in property <[string]> hover-dates;
     in property <[string]> hover-prices;
+    in property <[ChartMoment]> moments;
     in property <[float]> volume-bars;
     in property <[StatItem]> stats;
     in property <[NewsItem]> news;
@@ -432,11 +458,41 @@ export component DetailPane inherits Rectangle {
     private property <int> drag-end-index: -1;
     private property <int> range-start-index: -1;
     private property <int> range-end-index: -1;
+    private property <int> selected-moment: -1;
+    private property <int> pressed-moment: -1;
+    private property <bool> moment-click: false;
+    changed moments => {
+        root.selected-moment = -1;
+        root.pressed-moment = -1;
+        root.moment-click = false;
+    }
     private property <bool> show-custom-range: root.dragging && root.range-start-index >= 0
         && root.range-end-index > root.range-start-index;
     pure function index-x(i: int) -> length {
         return 1px + (plot.width - 2px) * max(0, i) / max(1, root.series.length - 1);
     }
+
+    pure function moment-x(moment: ChartMoment) -> length {
+        return 1px + (plot.width - 2px)
+            * round(10000 * moment.candle-index / max(1, root.series.length - 1)) / 10000;
+    }
+    pure function moment-y(moment: ChartMoment) -> length {
+        return 1px + (plot.height - 2px) * moment.y-percent / 100;
+    }
+    pure function moment-distance(i: int) -> float {
+        if i < 0 || i >= root.moments.length { return 101; }
+        let dx = (plot-ta.mouse-x - root.moment-x(root.moments[i])) / 1px;
+        let dy = (plot-ta.mouse-y - root.moment-y(root.moments[i])) / 1px;
+        return dx * dx + dy * dy;
+    }
+    pure function closer-moment(a: int, b: int) -> int {
+        return root.moment-distance(b) < root.moment-distance(a) ? b : a;
+    }
+    private property <int> nearest-moment:
+        root.closer-moment(root.closer-moment(root.closer-moment(0, 1),
+            root.closer-moment(2, 3)), 4); // same five-marker cap as the detector
+    private property <int> hovered-moment: root.hovering && !root.show-custom-range
+        && root.moment-distance(root.nearest-moment) <= 100 ? root.nearest-moment : -1;
 
     // The bridge emits evenly spaced ticks, with the price ticks ordered low to high.
     pure function tick-x(i: int) -> length {
@@ -656,7 +712,8 @@ export component DetailPane inherits Rectangle {
                 alignment: center;
 
                 if root.hover-index < root.hover-dates.length : Text {
-                    text: root.hover-dates[root.hover-index];
+                    text: root.hovered-moment >= 0 ? root.moments[root.hovered-moment].date-label
+                        : root.hover-dates[root.hover-index];
                     font-family: Theme.font-text;
                     font-size: 14px;
                     font-weight: 700;
@@ -664,7 +721,8 @@ export component DetailPane inherits Rectangle {
                     horizontal-alignment: center;
                 }
                 if root.hover-index < root.hover-prices.length : Text {
-                    text: root.hover-prices[root.hover-index];
+                    text: root.hovered-moment >= 0 ? root.moments[root.hovered-moment].title
+                        : root.hover-prices[root.hover-index];
                     font-family: Theme.font-text;
                     font-size: 14px;
                     font-weight: 600;
@@ -736,7 +794,7 @@ export component DetailPane inherits Rectangle {
                     stroke-line-join: LineJoin.round;
                 }
 
-                if root.hovering : Rectangle {
+                if root.hovering && root.hovered-moment < 0 : Rectangle {
                     // Crosshair spans the FULL plot height through the dot,
                     // in accent blue (vision-verified against Apple's
                     // hover-point.png: one continuous top-to-bottom line,
@@ -749,7 +807,7 @@ export component DetailPane inherits Rectangle {
                     background: Theme.accent;
                 }
                 // Leave the plot unclipped so the marker survives at the edges.
-                if root.hovering : Rectangle {
+                if root.hovering && root.hovered-moment < 0 : Rectangle {
                     x: root.cross-x - self.width / 2;
                     y: root.cross-y - self.height / 2;
                     width: 21px;
@@ -758,6 +816,21 @@ export component DetailPane inherits Rectangle {
                     background: Theme.accent;
                     border-width: 1px;
                     border-color: Theme.window-bg;
+                }
+                for moment[i] in root.moments : moment-marker := Rectangle {
+                    x: root.moment-x(moment) - self.width / 2;
+                    y: root.moment-y(moment) - self.height / 2;
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    border-width: 2px;
+                    border-color: root.selected-moment == i || root.hovered-moment == i
+                        ? Theme.accent : Theme.window-bg;
+                    background: moment.direction > 0 ? Theme.gain
+                        : moment.direction < 0 ? Theme.loss : Theme.text-secondary;
+                    accessible-role: button;
+                    accessible-label: "Key moment: " + moment.date-label + " · " + moment.title;
+                    accessible-action-default => { root.selected-moment = i; moment-keys.focus(); }
                 }
                 // Custom-range selection: drag across the plot. The overlay is
                 // input-transparent, so this TouchArea keeps every pointer event.
@@ -773,22 +846,38 @@ export component DetailPane inherits Rectangle {
                 }
 
                 plot-ta := TouchArea {
-                    mouse-cursor: crosshair;
+                    mouse-cursor: root.hovered-moment >= 0 ? pointer : crosshair;
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.pressed-moment = root.hovered-moment;
+                            root.moment-click = root.pressed-moment >= 0;
+                            if !root.moment-click { root.selected-moment = -1; }
                             root.drag-start-index = root.hover-index;
                             root.drag-end-index = root.hover-index;
                             root.range-start-index = root.hover-index;
                             root.range-end-index = root.hover-index;
                             root.dragging = root.hover-index >= 0;
                         } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                            if root.hover-index >= 0 && root.hover-index != root.drag-end-index {
+                            if root.moment-click && (abs(self.mouse-x - self.pressed-x) > 5px
+                                || abs(self.mouse-y - self.pressed-y) > 5px) {
+                                root.moment-click = false;
+                                root.selected-moment = -1;
+                            }
+                            if !root.moment-click && root.hover-index >= 0 && root.hover-index != root.drag-end-index {
                                 root.drag-end-index = root.hover-index;
                                 root.range-start-index = min(root.drag-start-index, root.drag-end-index);
                                 root.range-end-index = max(root.drag-start-index, root.drag-end-index);
                                 root.custom-range-dragged(root.range-start-index, root.range-end-index);
                             }
-                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                            || ev.kind == PointerEventKind.cancel {
+                            if ev.kind == PointerEventKind.up && root.moment-click
+                                && root.pressed-moment == root.hovered-moment {
+                                root.selected-moment = root.selected-moment == root.pressed-moment
+                                    ? -1 : root.pressed-moment;
+                                if root.selected-moment >= 0 { moment-keys.focus(); }
+                            }
+                            root.moment-click = false;
                             root.dragging = false;
                         }
                     }
@@ -808,6 +897,106 @@ export component DetailPane inherits Rectangle {
                 color: Theme.text-primary;
                 horizontal-alignment: left;
                 overflow: elide;
+            }
+
+            moment-keys := FocusScope {
+                width: 0px;
+                height: 0px;
+                enabled: root.moments.length > 0;
+                accessible-role: groupbox;
+                accessible-label: "Key moments. Press Enter to open, arrow keys to browse, or Escape to close.";
+                key-pressed(event) => {
+                    if event.text == Key.Escape && root.selected-moment >= 0 {
+                        root.selected-moment = -1;
+                        return accept;
+                    }
+                    if event.text == Key.RightArrow || event.text == Key.LeftArrow {
+                        let count = root.moments.length;
+                        if count == 0 { return reject; }
+                        root.selected-moment = root.selected-moment < 0
+                            ? (event.text == Key.RightArrow ? 0 : count - 1)
+                            : mod(root.selected-moment + count + (event.text == Key.RightArrow ? 1 : -1), count);
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == Key.Space {
+                        root.selected-moment = root.selected-moment < 0 ? 0 : -1;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            if moment-keys.has-focus && root.selected-moment < 0 : Rectangle {
+                x: plot.x;
+                width: plot.width;
+                height: plot.height;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.6);
+            }
+            if root.selected-moment >= 0 && root.selected-moment < root.moments.length : moment-card := Rectangle {
+                private property <ChartMoment> moment: root.moments[root.selected-moment];
+                private property <length> anchor-y: root.moment-y(self.moment);
+                width: min(270px, parent.width - 2 * root.inset);
+                height: moment-text.preferred-height;
+                x: (plot.x + root.moment-x(self.moment) - self.width / 2)
+                    .clamp(root.inset, parent.width - root.inset - self.width);
+                y: (self.anchor-y >= self.height + 12px ? self.anchor-y - self.height - 12px
+                    : self.anchor-y + 12px).clamp(0px, max(0px, parent.height - self.height));
+                background: Theme.elevated-card;
+                border-color: Theme.separator;
+                border-width: 1px;
+                border-radius: 10px;
+                accessible-role: groupbox;
+                accessible-label: "Key moment: " + self.moment.title + ". " + self.moment.date-label
+                    + ". " + self.moment.facts;
+
+                moment-text := VerticalLayout {
+                    padding: 10px;
+                    padding-right: 34px;
+                    spacing: 3px;
+                    Text {
+                        text: moment-card.moment.title;
+                        font-family: Theme.font-text;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: moment-card.moment.date-label;
+                        font-family: Theme.font-text;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: moment-card.moment.facts;
+                        font-family: Theme.font-text;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                        max-lines: 2;
+                        overflow: elide;
+                    }
+                }
+                TouchArea {
+                    x: parent.width - self.width - 5px;
+                    y: 5px;
+                    width: 24px;
+                    height: 24px;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Close key moment";
+                    accessible-action-default => { root.selected-moment = -1; }
+                    clicked => { root.selected-moment = -1; }
+                    Text {
+                        text: "×";
+                        font-size: 17px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.text-primary;
+                    }
+                }
             }
         }
 

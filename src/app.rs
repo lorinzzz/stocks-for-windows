@@ -199,10 +199,163 @@ struct NewsPrepared {
 }
 
 /// Thumbnail download job handed to the dedicated thumbnail worker, so slow
-/// image hosts never block quote refreshes on the main worker.
-struct ThumbJob {
-    symbol: String,
-    items: Vec<NewsPrepared>,
+/// image hosts never block quote refreshes on the main worker. Feed jobs
+/// resolve missing artwork and then update the matching feed in place; saved
+/// jobs only fetch/load artwork for the saved rows in bounded batches.
+enum ThumbJob {
+    Feed {
+        symbol: String,
+        items: Vec<NewsPrepared>,
+    },
+    Saved {
+        seq: u64,
+        items: Vec<NewsPrepared>,
+    },
+}
+
+/// Bounded concurrency for artwork/metadata work on the thumbnail worker.
+const THUMB_CONCURRENCY: usize = 3;
+/// Saved Stories rows updated per UI batch (only cached 160px files decode).
+const SAVED_THUMB_BATCH: usize = 8;
+/// Article-URL -> resolved image-URL index shared with save/open handlers.
+const STORY_IMAGE_CAP: usize = 512;
+/// Per-worker cache of article metadata so feed refreshes do not refetch HTML.
+const THUMB_META_CAP: usize = 256;
+
+/// Shared handles used by the saved-page callbacks to enqueue bounded
+/// artwork loads and retire stale ones when the page is left.
+#[derive(Clone)]
+struct NewsUi {
+    thumb_tx: Sender<ThumbJob>,
+    story_images: Shared<StoryImageIndex>,
+    saved_seq: Arc<AtomicU64>,
+}
+
+/// Bounded article-URL -> image-URL map. Used when a story is saved or opened
+/// so the saved row can persist the resolved artwork URL.
+#[derive(Default)]
+struct StoryImageIndex {
+    images: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl StoryImageIndex {
+    fn insert(&mut self, article_url: &str, image_url: &str) {
+        let key = article_url.trim();
+        if key.is_empty() || image_url.trim().is_empty() {
+            return;
+        }
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.to_owned());
+        self.images.insert(key.to_owned(), image_url.trim().to_owned());
+        while self.images.len() > STORY_IMAGE_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.images.remove(&oldest);
+        }
+    }
+
+    fn get(&self, article_url: &str) -> Option<String> {
+        self.images.get(article_url.trim()).cloned()
+    }
+}
+
+/// Bounded article metadata cache on the thumbnail worker. Stores hits and
+/// misses (`None`) so repeated refreshes of the same headlines skip HTML.
+#[derive(Default)]
+struct ThumbMetaCache {
+    entries: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+}
+
+impl ThumbMetaCache {
+    /// `Some(Some(url))` = resolved hit, `Some(None)` = cached miss,
+    /// `None` = not looked up yet.
+    fn get(&self, article_url: &str) -> Option<Option<String>> {
+        self.entries.get(article_url).cloned()
+    }
+
+    fn insert(&mut self, article_url: &str, resolved: Option<String>) {
+        let key = article_url.trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        self.order.retain(|existing| existing != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, resolved);
+        while self.entries.len() > THUMB_META_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// Resolve one story's artwork URL using the metadata cache, then fetch and
+/// normalize its thumbnail. Updates `image_url` on the prepared item and the
+/// shared story-image index (so later saves persist the URL).
+fn fill_story_thumb(
+    client: &reqwest::blocking::Client,
+    cache: &news::ThumbCache,
+    meta: &Shared<ThumbMetaCache>,
+    story_images: &Shared<StoryImageIndex>,
+    item: &mut NewsPrepared,
+) {
+    let feed_image = item
+        .image_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| news::is_usable_image_url(url))
+        .map(str::to_owned);
+    let candidate = if let Some(feed) = feed_image {
+        Some(news::preferred_image_url(&feed))
+    } else {
+        let cached = meta.lock().unwrap().get(&item.url);
+        let resolved = match cached {
+            Some(resolved) => resolved,
+            None => {
+                let resolved = news::resolve_story_image(client, &item.url, None);
+                meta.lock().unwrap().insert(&item.url, resolved.clone());
+                resolved
+            }
+        };
+        resolved
+    };
+    if let Some(url) = &candidate {
+        story_images.lock().unwrap().insert(&item.url, url);
+        item.image_url = Some(url.clone());
+        item.image_path = news::fetch_thumb(client, cache, url);
+    } else {
+        item.image_url = None;
+        item.image_path = None;
+    }
+}
+
+/// Run `work` over item indices with at most `THUMB_CONCURRENCY` threads.
+fn for_each_bounded<F>(indices: &[usize], work: F)
+where
+    F: Fn(usize) + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if indices.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let workers = THUMB_CONCURRENCY.min(indices.len());
+    let work = &work;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let slot = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&index) = indices.get(slot) else {
+                    break;
+                };
+                work(index);
+            });
+        }
+    });
 }
 
 fn now_ms() -> i64 {
@@ -475,6 +628,7 @@ struct SeriesPrepared {
     axis_labels: Vec<String>,
     axis_x_labels: Vec<String>,
     volume_bars: Vec<f32>,
+    moments: Vec<MomentPrepared>,
     /// Formatted signed percent from the first to the last candle of the
     /// selected period (empty on 1D, where the quote's daily change rules).
     period_change: String,
@@ -487,6 +641,15 @@ struct SeriesPrepared {
     /// Highest and lowest candle in the selected period, for the stats grid.
     range_high: Option<f64>,
     range_low: Option<f64>,
+}
+
+struct MomentPrepared {
+    candle_index: i32,
+    y_percent: f32,
+    date_label: String,
+    title: String,
+    facts: String,
+    direction: i32,
 }
 
 /// Context needed for the chart, read from the live quote snapshot on the
@@ -521,11 +684,15 @@ fn previous_close_y(prices: &[f64], prev_close: Option<f64>) -> Option<f32> {
     if prev < low || prev > high || high <= low {
         return None;
     }
-    let y = 100.0 * (high - prev) / (high - low);
+    let y = plot_y(prev, low, high);
     // Match path_commands' 2-decimal coordinates so the dots align with the
     // drawn line when the previous close equals one of its points.
     let y = (y * 100.0).round() / 100.0;
     (0.0..=100.0).contains(&y).then_some(y as f32)
+}
+
+fn plot_y(price: f64, low: f64, high: f64) -> f64 {
+    (100.0 * (high - price) / (high - low)).clamp(0.0, 100.0)
 }
 
 /// Chart trend: 1D follows the quote's regular-session move; longer ranges
@@ -542,6 +709,7 @@ fn prepare_series(
     series: &types::Series,
     offset_sec: i32,
     prev_close: Option<f64>,
+    events: &[crate::data::yahoo::CorporateEvent],
 ) -> SeriesPrepared {
     let prices: Vec<f64> = series.candles.iter().map(|c| c.price).collect();
     // Period move is computed from the selected series, never from the
@@ -620,12 +788,88 @@ fn prepare_series(
         axis_labels: axis_labels(&prices),
         axis_x_labels: axis_x_labels(series, offset_sec),
         volume_bars,
+        moments: prepare_chart_moments(series, &prices, offset_sec, events),
         period_change,
         period_gain,
         baseline_y,
         range_high,
         range_low,
     }
+}
+
+fn prepare_chart_moments(
+    series: &types::Series,
+    prices: &[f64],
+    exchange_offset: i32,
+    events: &[crate::data::yahoo::CorporateEvent],
+) -> Vec<MomentPrepared> {
+    use crate::data::moments::{detect_moments, MomentKind};
+
+    if prices.len() < 2 {
+        return Vec::new();
+    }
+    let Some((low, high)) = padded_bounds(prices, DETAIL_TOP_PADDING) else {
+        return Vec::new();
+    };
+    let mut moments = detect_moments(series.range, &series.candles, events, exchange_offset);
+    // Keep the strongest candidates, then browse them in chart order.
+    moments.sort_unstable_by_key(|moment| moment.index);
+    moments
+        .into_iter()
+        .filter_map(|moment| {
+            let (title, facts, direction) = match moment.kind {
+                MomentKind::PriceMove => {
+                    let change = moment.move_pct?;
+                    (
+                        format!("Price move · {}", session::format_change_pct(change)),
+                        "Close-to-close change".to_owned(),
+                        if change < 0.0 { -1 } else { 1 },
+                    )
+                }
+                MomentKind::VolumeSpike => (
+                    "Unusual volume".to_owned(),
+                    format!("{:.1}× trailing median volume", moment.volume_ratio?),
+                    0,
+                ),
+                MomentKind::Split => (
+                    "Stock split".to_owned(),
+                    format!(
+                        "{}:{} split ratio",
+                        moment.split_numerator?, moment.split_denominator?
+                    ),
+                    0,
+                ),
+                MomentKind::Dividend => (
+                    "Cash dividend".to_owned(),
+                    format!(
+                        "{} per share · {:.2}% of close",
+                        session::format_price(moment.dividend_amount?),
+                        moment.dividend_yield_pct?,
+                    ),
+                    0,
+                ),
+            };
+            // Use the actual event date even when a weekly/monthly candle
+            // anchors the dot; price/volume marks use the chart's date convention.
+            let date_label = if let Some(event_time) = moment.event_t_ms {
+                session::format_hover(event_time, ChartRange::M3, exchange_offset)
+            } else {
+                session::format_hover(
+                    moment.t_ms,
+                    series.range,
+                    display_offset(series.range, moment.t_ms, exchange_offset),
+                )
+            };
+            Some(MomentPrepared {
+                candle_index: i32::try_from(moment.index).ok()?,
+                y_percent: ((plot_y(moment.price, low, high) * 100.0).round() / 100.0) as f32,
+                date_label,
+                title,
+                facts,
+                direction,
+            })
+        })
+        .collect()
 }
 
 /// Up to 5 x-axis tick labels, left->right, evenly spaced over the candles.
@@ -711,11 +955,10 @@ fn path_commands(prices: &[f64], top_padding: f64) -> String {
     let Some((low, high)) = padded_bounds(prices, top_padding) else {
         return String::new();
     };
-    let span = high - low;
     let mut out = String::new();
     for (i, p) in prices.iter().enumerate() {
         let x = if n == 1 { 0.0 } else { 100.0 * i as f64 / (n - 1) as f64 };
-        let y = (100.0 * (high - p) / span).clamp(0.0, 100.0);
+        let y = plot_y(*p, low, high);
         if i == 0 {
             out.push_str(&format!("M {x:.2} {y:.2}"));
         } else {
@@ -855,9 +1098,28 @@ fn local_search(
     matches.into_iter().take(8).map(|(_, result)| result).collect()
 }
 
+/// Muted publisher-tile palette (8 tones), indexed by `news::tile_index`.
+const NEWS_TILE_COLORS: [(u8, u8, u8); news::TILE_PALETTE_LEN] = [
+    (58, 74, 94),
+    (74, 59, 92),
+    (47, 90, 82),
+    (92, 70, 53),
+    (75, 85, 104),
+    (90, 63, 74),
+    (53, 86, 107),
+    (78, 78, 54),
+];
+
+fn news_tile_color(publisher: &str) -> slint::Color {
+    let index = news::tile_index(publisher).min(NEWS_TILE_COLORS.len() - 1);
+    let (r, g, b) = NEWS_TILE_COLORS[index];
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
 /// Convert one prepared headline to the Slint model type. Runs on the UI
 /// thread: `Image` is not `Send`, so thumbnails are decoded here from the
-/// paths the thumbnail worker cached.
+/// paths the thumbnail worker cached (always normalized 160px files; the
+/// publisher tile is passed along as the pre-load/missing fallback).
 fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
     let thumb = item
         .image_path
@@ -873,12 +1135,39 @@ fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
         url: item.url.as_str().into(),
         thumb,
         has_thumb,
+        tile_initial: news::tile_initial(&item.publisher).as_str().into(),
+        tile_color: news_tile_color(&item.publisher),
     }
 }
 
 fn apply_news(app: &MainWindow, items: &[NewsPrepared]) {
     let model: Vec<crate::NewsItem> = items.iter().map(into_news_item).collect();
     app.set_detail_news(ModelRc::new(VecModel::from(model)));
+}
+
+/// Replace rows of an existing feed in place (same URLs in the same order),
+/// keeping the repeater/flickable state and scroll offset while thumbnails
+/// arrive. Reserved card artwork slots keep row heights constant too.
+fn update_news_in_place(current: &ModelRc<crate::NewsItem>, items: &[NewsPrepared]) {
+    for (index, item) in items.iter().enumerate() {
+        if current
+            .row_data(index)
+            .is_some_and(|shown| shown.url.as_str() == item.url)
+        {
+            current.set_row_data(index, into_news_item(item));
+        }
+    }
+}
+
+/// Record resolved image URLs for the stories currently on screen so saving
+/// or opening a story can attach/persist its artwork URL.
+fn remember_news_images(story_images: &Shared<StoryImageIndex>, items: &[NewsPrepared]) {
+    let mut index = story_images.lock().unwrap();
+    for item in items {
+        if let Some(image_url) = item.image_url.as_deref() {
+            index.insert(&item.url, image_url);
+        }
+    }
 }
 
 /// True when the news model on screen is still the feed these items came
@@ -944,6 +1233,19 @@ fn apply_detail_series(
     let hover_prices: ModelRc<SharedString> =
         ModelRc::new(VecModel::from(s.hover_prices.iter().map(Into::into).collect::<Vec<_>>()));
     app.set_detail_hover_prices(hover_prices);
+    app.set_detail_moments(ModelRc::new(VecModel::from(
+        s.moments
+            .iter()
+            .map(|moment| crate::ChartMoment {
+                candle_index: moment.candle_index,
+                y_percent: moment.y_percent,
+                date_label: moment.date_label.as_str().into(),
+                title: moment.title.as_str().into(),
+                facts: moment.facts.as_str().into(),
+                direction: moment.direction,
+            })
+            .collect::<Vec<_>>(),
+    )));
     let volumes: ModelRc<f32> = ModelRc::new(VecModel::from(s.volume_bars.clone()));
     app.set_detail_volume_bars(volumes);
     let axis: ModelRc<SharedString> =
@@ -995,6 +1297,7 @@ fn clear_chart(app: &MainWindow) {
     app.set_detail_axis_x_labels(ModelRc::default());
     app.set_detail_hover_dates(ModelRc::default());
     app.set_detail_hover_prices(ModelRc::default());
+    app.set_detail_moments(ModelRc::default());
     app.set_detail_volume_bars(ModelRc::default());
     app.set_detail_custom_range_text("".into());
     app.set_detail_baseline_y(-1.0);
@@ -1222,7 +1525,10 @@ fn open_news_page(
     tx: &Sender<Request>,
     saved: &Shared<crate::data::saved::SavedStories>,
     saved_path: Option<&Path>,
+    news_ui: &NewsUi,
 ) {
+    // Leaving the current page retires its thumbnail jobs between batches.
+    news_ui.saved_seq.fetch_add(1, Ordering::SeqCst);
     app.set_news_page(page);
     if page == 1 {
         app.set_page_news(ModelRc::default());
@@ -1237,7 +1543,7 @@ fn open_news_page(
         if let Some(path) = saved_path {
             *saved.lock().unwrap() = crate::data::saved::SavedStories::load(path);
         }
-        show_saved_stories(app, &saved.lock().unwrap());
+        show_saved_stories(app, &saved.lock().unwrap(), news_ui);
     }
 }
 
@@ -1643,37 +1949,130 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // watchlists.json and is seeded before the first keystroke arrives.
     let search_cache_path = WatchlistStore::path().with_file_name(search_cache::FILE_NAME);
     let search_cache = Arc::new(Mutex::new(SearchCache::load(search_cache_path)));
+    // Shared by the chart, quote, and artwork workers to retire old requests.
+    let focus: Shared<DetailFocus> = Arc::new(Mutex::new(DetailFocus::default()));
     let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
+    let story_images: Shared<StoryImageIndex> =
+        Arc::new(Mutex::new(StoryImageIndex::default()));
+    let saved_seq = Arc::new(AtomicU64::new(0));
+    let news_ui = NewsUi {
+        thumb_tx: thumb_tx.clone(),
+        story_images: story_images.clone(),
+        saved_seq: saved_seq.clone(),
+    };
 
-    // Dedicated thumbnail worker: downloads run off both the UI thread and
-    // the quote worker (a slow image host must never delay quotes). Results
-    // are applied back on the UI thread via invoke_from_event_loop.
+    // Dedicated thumbnail worker: metadata checks, artwork downloads, the
+    // byte/pixel caps and the local 160px normalization all run here, off
+    // both the UI thread and the quote worker (a slow image host must never
+    // delay quotes). Results are applied back on the UI thread via
+    // invoke_from_event_loop, in place, behind stale-feed/page guards.
     {
         let weak = app.as_weak();
-        let cache_dir = news::default_thumb_cache_dir().unwrap_or_else(std::env::temp_dir);
+        let cache_dir = news::default_thumb_cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("stocks").join("news-thumbs"));
+        let story_images_w = story_images.clone();
+        let saved_seq_w = saved_seq.clone();
+        let thumb_focus = focus.clone();
         std::thread::spawn(move || {
-            let client = search::default_client();
+            let Ok(client) = news::default_thumb_client() else {
+                return;
+            };
             let cache = news::ThumbCache::new(cache_dir);
+            let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
             while let Ok(job) = thumb_rx.recv() {
-                let mut items = job.items;
-                for item in &mut items {
-                    if let Some(url) = item.image_url.as_deref() {
-                        item.image_path = news::fetch_thumb(&client, &cache, url);
+                match job {
+                    ThumbJob::Feed { symbol, mut items } => {
+                        if !symbol.is_empty() && !thumb_focus.lock().unwrap().matches_symbol(&symbol) {
+                            continue;
+                        }
+                        let indices: Vec<usize> = (0..items.len()).collect();
+                        let results: Mutex<Vec<(usize, NewsPrepared)>> = Mutex::new(Vec::new());
+                        {
+                            let items_ref = &items;
+                            for_each_bounded(&indices, |index| {
+                                let mut item = items_ref[index].clone();
+                                fill_story_thumb(
+                                    &client,
+                                    &cache,
+                                    &meta,
+                                    &story_images_w,
+                                    &mut item,
+                                );
+                                results.lock().unwrap().push((index, item));
+                            });
+                        }
+                        for (index, item) in std::mem::take(&mut *results.lock().unwrap()) {
+                            items[index] = item;
+                        }
+                        let weak = weak.clone();
+                        let _ = invoke_from_event_loop(move || {
+                            let app = weak.unwrap();
+                            if symbol.is_empty() {
+                                if app.get_news_page() == 1
+                                    && news_feed_matches(&app.get_page_news(), &items)
+                                {
+                                    update_news_in_place(&app.get_page_news(), &items);
+                                }
+                            } else if app.get_selected_symbol() == symbol.as_str()
+                                && news_feed_matches(&app.get_detail_news(), &items)
+                            {
+                                update_news_in_place(&app.get_detail_news(), &items);
+                            }
+                        });
+                    }
+                    ThumbJob::Saved { seq, items } => {
+                        let pending: Vec<usize> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, item)| item.image_url.is_some())
+                            .map(|(index, _)| index)
+                            .collect();
+                        for chunk in pending.chunks(SAVED_THUMB_BATCH) {
+                            if saved_seq_w.load(Ordering::SeqCst) != seq {
+                                break;
+                            }
+                            let results: Mutex<Vec<(usize, NewsPrepared)>> =
+                                Mutex::new(Vec::new());
+                            {
+                                let items_ref = &items;
+                                for_each_bounded(chunk, |index| {
+                                    let mut item = items_ref[index].clone();
+                                    if let Some(url) = item.image_url.as_deref() {
+                                        item.image_path =
+                                            news::fetch_thumb(&client, &cache, url);
+                                    }
+                                    if item.image_path.is_some() {
+                                        results.lock().unwrap().push((index, item));
+                                    }
+                                });
+                            }
+                            let updates = std::mem::take(&mut *results.lock().unwrap());
+                            if updates.is_empty() {
+                                continue;
+                            }
+                            let weak = weak.clone();
+                            let seq_ui = saved_seq_w.clone();
+                            let _ = invoke_from_event_loop(move || {
+                                if seq_ui.load(Ordering::SeqCst) != seq {
+                                    return;
+                                }
+                                let app = weak.unwrap();
+                                if app.get_news_page() != 2 {
+                                    return;
+                                }
+                                let current = app.get_page_news();
+                                for (index, item) in &updates {
+                                    if current
+                                        .row_data(*index)
+                                        .is_some_and(|shown| shown.url.as_str() == item.url)
+                                    {
+                                        current.set_row_data(*index, into_news_item(item));
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
-                let symbol = job.symbol;
-                let weak = weak.clone();
-                let _ = invoke_from_event_loop(move || {
-                    let app = weak.unwrap();
-                    if symbol.is_empty() && app.get_news_page() == 1
-                        && news_feed_matches(&app.get_page_news(), &items) {
-                        let items = items.iter().map(into_news_item).collect::<Vec<_>>();
-                        app.set_page_news(ModelRc::new(VecModel::from(items)));
-                    } else if app.get_selected_symbol() == symbol.as_str()
-                        && !symbol.is_empty() && news_feed_matches(&app.get_detail_news(), &items) {
-                        apply_news(&app, &items);
-                    }
-                });
             }
         });
     }
@@ -1724,12 +2123,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     };
     sync_tabs(&app, &tabs, initial_active);
 
-    // The detail focus is shared with the worker so queued requests for an
-    // older selection/range can be dropped before they hit the network.
-    let focus: Shared<DetailFocus> = Arc::new(Mutex::new(DetailFocus {
+    *focus.lock().unwrap() = DetailFocus {
         symbol: app.get_selected_symbol().to_string(),
         range: range_at(app.get_selected_range()),
-    }));
+    };
 
     {
         let snapshots = snapshots.clone();
@@ -1853,13 +2250,16 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
 
     {
         let copy = last_story.clone();
+        let story_images_ui = story_images.clone();
         app.on_news_opened(move |url, title, publisher| {
             let url = url.to_string();
+            let image_url = story_images_ui.lock().unwrap().get(&url);
             *copy.lock().unwrap() = Some(crate::data::saved::SavedStory {
                 title: title.to_string(),
                 url: url.clone(),
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
+                image_url,
             });
             open_web_url(&url);
         });
@@ -1913,11 +2313,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         let saved = saved.clone();
         let saved_path = saved_path.clone();
+        let news_ui = news_ui.clone();
         // Programmatic page changes (tab restoration, startup): no scroll
         // bookkeeping, so they cannot overwrite the incoming tab's context.
         app.on_news_page_requested(move |page| {
             let app = weak.unwrap();
-            open_news_page(&app, page, &tx, &saved, saved_path.as_deref());
+            open_news_page(&app, page, &tx, &saved, saved_path.as_deref(), &news_ui);
         });
     }
     {
@@ -1926,6 +2327,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let saved = saved.clone();
         let saved_path = saved_path.clone();
         let tabs = tabs.clone();
+        let news_ui = news_ui.clone();
         // User navigation between the ticker feed and the full-page feeds:
         // remember the ticker's offset on the way out, restore the tab's on
         // the way back.
@@ -1950,7 +2352,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 // The ticker is going away: nothing may restore into it later.
                 app.set_pending_news_scroll(-1.0);
             }
-            open_news_page(&app, page, &tx, &saved, saved_path.as_deref());
+            open_news_page(&app, page, &tx, &saved, saved_path.as_deref(), &news_ui);
             if let Some(offset) = scroll.restore {
                 restore_news_scroll(&app, offset);
             }
@@ -1960,20 +2362,24 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         let saved = saved.clone();
         let path = saved_path.clone();
+        let story_images_ui = story_images.clone();
+        let news_ui = news_ui.clone();
         app.on_story_action(move |url, title, publisher, save| {
             if !save {
                 copy_to_clipboard(&url);
                 return;
             }
+            let image_url = story_images_ui.lock().unwrap().get(&url);
             toggle_saved_story(&saved, path.as_deref(), crate::data::saved::SavedStory {
                 title: title.to_string(),
                 url: url.to_string(),
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
+                image_url,
             });
             let app = weak.unwrap();
             if app.get_news_page() == 2 {
-                show_saved_stories(&app, &saved.lock().unwrap());
+                show_saved_stories(&app, &saved.lock().unwrap(), &news_ui);
             }
         });
     }
@@ -1981,13 +2387,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let saved = saved.clone();
         let last_story = last_story.clone();
         let weak = app.as_weak();
+        let news_ui = news_ui.clone();
         app.on_save_story_requested(move || {
             let story = { last_story.lock().unwrap().clone() };
             if let Some(story) = story {
                 toggle_saved_story(&saved, saved_path.as_deref(), story);
                 let app = weak.unwrap();
                 if app.get_news_page() == 2 {
-                    show_saved_stories(&app, &saved.lock().unwrap());
+                    show_saved_stories(&app, &saved.lock().unwrap(), &news_ui);
                 }
             }
         });
@@ -2896,6 +3303,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let tx_w = tx.clone();
     let thumb_tx_w = thumb_tx.clone();
     let focus_w = focus.clone();
+    let story_images_qw = story_images.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         let mut news_cache = NewsCache::default();
@@ -3135,9 +3543,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         if !focus_w.lock().unwrap().matches_series(&symbol, range) {
                             continue;
                         }
-                        if let Ok((series, series_offset)) =
-                            client.fetch_series_with_offset(&symbol, range)
-                        {
+                        if let Ok(fetched) = client.fetch_series_with_events(&symbol, range) {
                             // Selection or range moved on while the request was
                             // in flight: don't prepare stale labels.
                             if !focus_w.lock().unwrap().matches_series(&symbol, range) {
@@ -3145,8 +3551,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             }
                             let (quote_offset, prev_close) =
                                 series_context(&snapshots_w, &symbol);
-                            let offset = series_display_offset(series_offset, quote_offset);
-                            let prepared = prepare_series(&series, offset, prev_close);
+                            let offset = series_display_offset(fetched.offset_sec, quote_offset);
+                            let prepared =
+                                prepare_series(&fetched.series, offset, prev_close, &fetched.events);
                             let weak_chart = weak.clone();
                             let chart_symbol = symbol.clone();
                             let chart_stats = quote_stats_w.clone();
@@ -3231,8 +3638,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             })
                             .collect();
 
+                        // Feed-native image URLs (when a feed ships any) are
+                        // known before the artwork worker runs; remember them
+                        // immediately for early saves.
+                        remember_news_images(&story_images_qw, &prepared);
+
                         // Text first (never waits on thumbnails)...
-                        let needs_thumbs = prepared.iter().any(|item| item.image_url.is_some());
+                        let needs_thumbs = !prepared.is_empty();
                         let weak = weak.clone();
                         let ui_items = prepared.clone();
                         let ui_symbol = symbol.clone();
@@ -3247,9 +3659,13 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             }
                         });
 
-                        // ...then let the thumbnail worker fill in images.
+                        // ...then let the thumbnail worker resolve og:image /
+                        // fetch artwork in the background and update rows in
+                        // place (bounded concurrency, stale results dropped).
                         if needs_thumbs {
-                            thumb_tx_w.send(ThumbJob { symbol, items: prepared }).ok();
+                            thumb_tx_w
+                                .send(ThumbJob::Feed { symbol, items: prepared })
+                                .ok();
                         }
                     }
                 }
@@ -3509,14 +3925,61 @@ fn open_web_url(url: &str) {    if url.starts_with("https://") || url.starts_wit
     }
 }
 
-fn show_saved_stories(app: &MainWindow, saved: &crate::data::saved::SavedStories) {
-    let items: Vec<_> = saved.all().iter().map(|story| crate::NewsItem {
-        title: story.title.as_str().into(),
-        publisher: story.publisher.as_str().into(),
-        url: story.url.as_str().into(),
-        ..Default::default()
-    }).collect();
+/// Render the Saved Stories page: every saved row appears immediately with
+/// its publisher tile (legacy rows have no artwork and stay that way). Rows
+/// with a known artwork URL are then loaded lazily by the thumbnail worker in
+/// bounded batches and updated in place while the page/sequence still match.
+fn show_saved_stories(
+    app: &MainWindow,
+    saved: &crate::data::saved::SavedStories,
+    news_ui: &NewsUi,
+) {
+    let seq = news_ui.saved_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let items: Vec<_> = saved
+        .all()
+        .iter()
+        .map(|story| crate::NewsItem {
+            title: story.title.as_str().into(),
+            publisher: story.publisher.as_str().into(),
+            url: story.url.as_str().into(),
+            tile_initial: news::tile_initial(&story.publisher).as_str().into(),
+            tile_color: news_tile_color(&story.publisher),
+            ..Default::default()
+        })
+        .collect();
+    let prepared: Vec<NewsPrepared> = saved
+        .all()
+        .iter()
+        .map(|story| {
+            let image_url = story
+                .image_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| news::is_usable_image_url(url))
+                .map(str::to_owned)
+                .or_else(|| news_ui.story_images.lock().unwrap().get(&story.url));
+            NewsPrepared {
+                title: story.title.clone(),
+                publisher: story.publisher.clone(),
+                published: String::new(),
+                url: story.url.clone(),
+                image_url,
+                image_path: None,
+            }
+        })
+        .collect();
+    // Placeholder rows only (no synchronous disk/network work), then bounded
+    // thumbnail loading for rows that actually have artwork.
     app.set_page_news(ModelRc::new(VecModel::from(items)));
+    if prepared.iter().any(|item| item.image_url.is_some()) {
+        news_ui
+            .thumb_tx
+            .send(ThumbJob::Saved {
+                seq,
+                items: prepared,
+            })
+            .ok();
+    }
 }
 
 /// Toggle a saved story against the latest on-disk file under a
@@ -3680,6 +4143,35 @@ mod tests {
     }
 
     #[test]
+    fn split_marker_uses_plot_coordinates_and_the_actual_event_date() {
+        use crate::data::yahoo::{CorporateEvent, CorporateEventKind};
+
+        let day = 86_400_000;
+        let mut series = types::Series {
+            symbol: "TEST".into(),
+            range: ChartRange::Y5,
+            candles: vec![
+                types::Candle { t_ms: 4 * day, price: 100.0, volume: None },
+                types::Candle { t_ms: 11 * day, price: 101.0, volume: None },
+            ],
+        };
+        let events = [CorporateEvent {
+            t_ms: 9 * day,
+            kind: CorporateEventKind::Split { numerator: 10.0, denominator: 1.0 },
+        }];
+        let prepared = prepare_series(&series, 0, None, &events);
+        assert_eq!(prepared.moments.len(), 1);
+        let moment = &prepared.moments[0];
+        assert_eq!(moment.candle_index, 0);
+        assert_eq!(moment.date_label, "Jan 10, 1970");
+        assert_eq!(moment.facts, "10:1 split ratio");
+        assert!(prepared.commands.starts_with(&format!("M 0.00 {:.2} ", moment.y_percent)));
+
+        series.range = ChartRange::W1;
+        assert!(prepare_series(&series, 0, None, &events).moments.is_empty());
+    }
+
+    #[test]
     fn detail_padding_stays_13_percent_above_and_8_percent_below() {
         assert!((DETAIL_TOP_PADDING - 0.13).abs() < 1e-12);
         assert!((BASE_PADDING - 0.08).abs() < 1e-12);
@@ -3746,7 +4238,7 @@ mod tests {
             candles,
             ..Default::default()
         };
-        let prepared = prepare_series(&series, 0, Some(115.0));
+        let prepared = prepare_series(&series, 0, Some(115.0), &[]);
         assert_eq!(prepared.period_change, "+20.00%");
         assert_eq!(prepared.period_gain, Some(true));
         assert_eq!(prepared.baseline_y, None); // no 1D dotted line on long ranges
@@ -3759,13 +4251,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        let prepared = prepare_series(&down, 0, None);
+        let prepared = prepare_series(&down, 0, None, &[]);
         assert_eq!(prepared.period_change, "−16.67%");
         assert_eq!(prepared.period_gain, Some(false));
 
         // 1D keeps the quote's daily change: no period text, real baseline.
         let intraday = types::Series { range: ChartRange::D1, ..down };
-        let prepared = prepare_series(&intraday, 0, Some(110.0));
+        let prepared = prepare_series(&intraday, 0, Some(110.0), &[]);
         assert_eq!(prepared.period_change, "");
         assert_eq!(prepared.period_gain, None);
         assert!(prepared.baseline_y.is_some());
@@ -3805,7 +4297,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let prepared = prepare_series(&series, 0, None);
+        let prepared = prepare_series(&series, 0, None, &[]);
         assert_eq!(prepared.period_change, "+12.24%");
         // Computing period performance never rewrites the quote's numbers.
         assert_eq!(row.change, "+2.40");
@@ -3963,6 +4455,7 @@ mod tests {
             url: url.to_string(),
             publisher: "Test".into(),
             saved_at,
+            image_url: None,
         };
         // Two windows each loaded the (empty) file before either saved.
         let window_a: Shared<SavedStories> = Arc::new(Mutex::new(SavedStories::load(&path)));
@@ -4011,6 +4504,7 @@ mod tests {
             url: "https://example.com/story".into(),
             publisher: "Test".into(),
             saved_at: 1,
+            image_url: None,
         };
         assert_eq!(toggle_saved_story(&window, Some(&path), story), None);
         assert!(window.lock().unwrap().is_empty(), "failed save is not published");
@@ -4047,7 +4541,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let prepared = prepare_series(&series, 0, None);
+        let prepared = prepare_series(&series, 0, None, &[]);
         assert_eq!(prepared.range_high, Some(120.0));
         assert_eq!(prepared.range_low, Some(90.0));
     }
@@ -4256,5 +4750,84 @@ mod tests {
         assert_eq!(ticker_offset(-1.0, -320.0), 320.0);
         // Overscroll above the top never becomes a negative offset.
         assert_eq!(ticker_offset(-1.0, 40.0), 0.0);
+    }
+
+    #[test]
+    fn story_image_index_trims_ignores_blank_and_evicts_oldest() {
+        let mut index = StoryImageIndex::default();
+        index.insert("  https://example.com/a  ", "  https://img.example.com/a.jpg  ");
+        index.insert("https://example.com/blank", "   ");
+        index.insert("", "https://img.example.com/orphan.jpg");
+        assert_eq!(
+            index.get("https://example.com/a").as_deref(),
+            Some("https://img.example.com/a.jpg")
+        );
+        assert_eq!(index.get("https://example.com/blank"), None);
+        assert!(index.images.len() == 1);
+
+        for i in 0..STORY_IMAGE_CAP {
+            index.insert(
+                &format!("https://example.com/{i}"),
+                &format!("https://img.example.com/{i}.jpg"),
+            );
+        }
+        assert_eq!(index.images.len(), STORY_IMAGE_CAP);
+        assert_eq!(index.get("https://example.com/a"), None, "oldest evicted");
+        assert!(index.get("https://example.com/0").is_some());
+
+        // Re-inserting refreshes recency: 0 is no longer the oldest.
+        index.insert("https://example.com/0", "https://img.example.com/0.jpg");
+        index.insert("https://example.com/new", "https://img.example.com/new.jpg");
+        assert!(index.get("https://example.com/0").is_some());
+        assert!(index.get("https://example.com/1").is_none(), "next oldest evicted");
+    }
+
+    #[test]
+    fn thumb_meta_cache_remembers_hits_and_misses_within_cap() {
+        let mut meta = ThumbMetaCache::default();
+        assert_eq!(meta.get("https://example.com/a"), None, "not looked up");
+        meta.insert("https://example.com/a", None);
+        assert_eq!(
+            meta.get("https://example.com/a"),
+            Some(None),
+            "cached miss avoids refetching HTML"
+        );
+        meta.insert(
+            "https://example.com/a",
+            Some("https://img.example.com/a.jpg".into()),
+        );
+        assert_eq!(
+            meta.get("https://example.com/a"),
+            Some(Some("https://img.example.com/a.jpg".into()))
+        );
+
+        for i in 0..THUMB_META_CAP + 4 {
+            meta.insert(
+                &format!("https://example.com/{i}"),
+                Some(format!("https://img.example.com/{i}.jpg")),
+            );
+        }
+        assert_eq!(meta.entries.len(), THUMB_META_CAP);
+        assert_eq!(meta.get("https://example.com/a"), None, "oldest evicted");
+    }
+
+    #[test]
+    fn publisher_tile_color_is_deterministic() {
+        assert_eq!(news_tile_color("Reuters"), news_tile_color("  reuters "));
+        assert_eq!(news_tile_color(""), news_tile_color(""));
+        let colors: std::collections::HashSet<String> = [
+            "Yahoo Finance",
+            "Reuters",
+            "Bloomberg",
+            "Barron's",
+            "Fortune",
+            "MarketWatch",
+            "Investor's Business Daily",
+            "CNBC",
+        ]
+        .iter()
+        .map(|p| format!("{:?}", news_tile_color(p)))
+        .collect();
+        assert!(colors.len() >= 3, "palette spreads publishers: {colors:?}");
     }
 }

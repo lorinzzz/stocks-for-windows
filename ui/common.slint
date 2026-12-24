@@ -30,6 +30,16 @@ export struct PointData {
     price: float,
 }
 
+// An annotation anchored to a candle on the plotted line.
+export struct ChartMoment {
+    candle-index: int,
+    y-percent: float,
+    date-label: string,
+    title: string,
+    facts: string,
+    direction: int, // -1 down, 0 neutral, 1 up
+}
+
 // One live headline for the detail pane's news section.
 export struct NewsItem {
     title: string,
@@ -38,6 +48,10 @@ export struct NewsItem {
     url: string,
     thumb: image,
     has-thumb: bool,
+    // Deterministic publisher placeholder shown in the same artwork slot
+    // while (or when) no thumbnail is available.
+    tile-initial: string,
+    tile-color: color,
 }
 
 // One cell of the detail-pane stats grid (12 items, column-major order:
