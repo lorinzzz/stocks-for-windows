@@ -215,12 +215,11 @@ enum ThumbJob {
 
 /// Bounded concurrency for artwork/metadata work on the thumbnail worker.
 const THUMB_CONCURRENCY: usize = 3;
-/// Saved Stories rows updated per UI batch (only cached 160px files decode).
-const SAVED_THUMB_BATCH: usize = 8;
 /// Article-URL -> resolved image-URL index shared with save/open handlers.
 const STORY_IMAGE_CAP: usize = 512;
 /// Per-worker cache of article metadata so feed refreshes do not refetch HTML.
 const THUMB_META_CAP: usize = 256;
+const THUMB_MISS_TTL: Duration = Duration::from_secs(120);
 
 /// Shared handles used by the saved-page callbacks to enqueue bounded
 /// artwork loads and retire stale ones when the page is left.
@@ -265,7 +264,7 @@ impl StoryImageIndex {
 /// misses (`None`) so repeated refreshes of the same headlines skip HTML.
 #[derive(Default)]
 struct ThumbMetaCache {
-    entries: HashMap<String, Option<String>>,
+    entries: HashMap<String, (Option<String>, Instant)>,
     order: VecDeque<String>,
 }
 
@@ -273,7 +272,8 @@ impl ThumbMetaCache {
     /// `Some(Some(url))` = resolved hit, `Some(None)` = cached miss,
     /// `None` = not looked up yet.
     fn get(&self, article_url: &str) -> Option<Option<String>> {
-        self.entries.get(article_url).cloned()
+        let (url, checked) = self.entries.get(article_url)?;
+        (url.is_some() || checked.elapsed() < THUMB_MISS_TTL).then(|| url.clone())
     }
 
     fn insert(&mut self, article_url: &str, resolved: Option<String>) {
@@ -283,7 +283,7 @@ impl ThumbMetaCache {
         }
         self.order.retain(|existing| existing != &key);
         self.order.push_back(key.clone());
-        self.entries.insert(key, resolved);
+        self.entries.insert(key, (resolved, Instant::now()));
         while self.entries.len() > THUMB_META_CAP {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -308,26 +308,40 @@ fn fill_story_thumb(
         .as_deref()
         .map(str::trim)
         .filter(|url| news::is_usable_image_url(url))
-        .map(str::to_owned);
-    let candidate = if let Some(feed) = feed_image {
-        Some(news::preferred_image_url(&feed))
-    } else {
-        let cached = meta.lock().unwrap().get(&item.url);
-        let resolved = match cached {
-            Some(resolved) => resolved,
-            None => {
-                let resolved = news::resolve_story_image(client, &item.url, None);
-                meta.lock().unwrap().insert(&item.url, resolved.clone());
-                resolved
-            }
-        };
-        resolved
+        .map(news::preferred_image_url);
+    let cached = meta.lock().unwrap().get(&item.url);
+    let mut attempted = Vec::new();
+    let mut download = |url: String| {
+        if attempted.contains(&url) {
+            return None;
+        }
+        let path = news::fetch_thumb(client, cache, &url);
+        attempted.push(url.clone());
+        path.map(|path| (url, path))
     };
-    if let Some(url) = &candidate {
-        story_images.lock().unwrap().insert(&item.url, url);
-        item.image_url = Some(url.clone());
-        item.image_path = news::fetch_thumb(client, cache, url);
+    let artwork = cached
+        .clone()
+        .flatten()
+        .into_iter()
+        .chain(feed_image)
+        .find_map(&mut download)
+        .or_else(|| {
+            if cached == Some(None) {
+                return None;
+            }
+            news::article_image_urls(client, &item.url)
+                .into_iter()
+                .find_map(download)
+        });
+    if let Some((url, path)) = artwork {
+        story_images.lock().unwrap().insert(&item.url, &url);
+        meta.lock().unwrap().insert(&item.url, Some(url.clone()));
+        item.image_url = Some(url);
+        item.image_path = Some(path);
     } else {
+        if cached != Some(None) {
+            meta.lock().unwrap().insert(&item.url, None);
+        }
         item.image_url = None;
         item.image_path = None;
     }
@@ -1055,17 +1069,22 @@ fn apply_news(app: &MainWindow, items: &[NewsPrepared]) {
     app.set_detail_news(ModelRc::new(VecModel::from(model)));
 }
 
-/// Replace rows of an existing feed in place (same URLs in the same order),
-/// keeping the repeater/flickable state and scroll offset while thumbnails
-/// arrive. Reserved card artwork slots keep row heights constant too.
-fn update_news_in_place(current: &ModelRc<crate::NewsItem>, items: &[NewsPrepared]) {
-    for (index, item) in items.iter().enumerate() {
-        if current
-            .row_data(index)
-            .is_some_and(|shown| shown.url.as_str() == item.url)
-        {
-            current.set_row_data(index, into_news_item(item));
-        }
+/// Update only artwork on the matching row, leaving newer text and scroll intact.
+fn apply_story_thumb(current: &ModelRc<crate::NewsItem>, index: usize, item: &NewsPrepared) {
+    let Some(mut row) = current.row_data(index) else {
+        return;
+    };
+    if row.url.as_str() != item.url || row.has_thumb {
+        return;
+    }
+    if let Some(image) = item
+        .image_path
+        .as_deref()
+        .and_then(|path| slint::Image::load_from_path(path).ok())
+    {
+        row.thumb = image;
+        row.has_thumb = true;
+        current.set_row_data(index, row);
     }
 }
 
@@ -1078,19 +1097,6 @@ fn remember_news_images(story_images: &Shared<StoryImageIndex>, items: &[NewsPre
             index.insert(&item.url, image_url);
         }
     }
-}
-
-/// True when the news model on screen is still the feed these items came
-/// from (same headlines in the same order) - guards late thumbnail results
-/// against a symbol switch and back.
-fn news_feed_matches(current: &ModelRc<crate::NewsItem>, items: &[NewsPrepared]) -> bool {
-    current.row_count() == items.len()
-        && (0..items.len()).all(|i| {
-            current
-                .row_data(i)
-                .map(|shown| shown.url.as_str() == items[i].url)
-                .unwrap_or(false)
-        })
 }
 
 fn update_detail_header(app: &MainWindow, q: &QuoteSnapshot) {
@@ -1877,43 +1883,30 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
             while let Ok(job) = thumb_rx.recv() {
                 match job {
-                    ThumbJob::Feed { symbol, mut items } => {
+                    ThumbJob::Feed { symbol, items } => {
                         if !symbol.is_empty() && !thumb_focus.lock().unwrap().matches_symbol(&symbol) {
                             continue;
                         }
                         let indices: Vec<usize> = (0..items.len()).collect();
-                        let results: Mutex<Vec<(usize, NewsPrepared)>> = Mutex::new(Vec::new());
-                        {
-                            let items_ref = &items;
-                            for_each_bounded(&indices, |index| {
-                                let mut item = items_ref[index].clone();
-                                fill_story_thumb(
-                                    &client,
-                                    &cache,
-                                    &meta,
-                                    &story_images_w,
-                                    &mut item,
-                                );
-                                results.lock().unwrap().push((index, item));
-                            });
-                        }
-                        for (index, item) in std::mem::take(&mut *results.lock().unwrap()) {
-                            items[index] = item;
-                        }
-                        let weak = weak.clone();
-                        let _ = invoke_from_event_loop(move || {
-                            let app = weak.unwrap();
-                            if symbol.is_empty() {
-                                if app.get_news_page() == 1
-                                    && news_feed_matches(&app.get_page_news(), &items)
-                                {
-                                    update_news_in_place(&app.get_page_news(), &items);
-                                }
-                            } else if app.get_selected_symbol() == symbol.as_str()
-                                && news_feed_matches(&app.get_detail_news(), &items)
-                            {
-                                update_news_in_place(&app.get_detail_news(), &items);
+                        for_each_bounded(&indices, |index| {
+                            if !symbol.is_empty() && !thumb_focus.lock().unwrap().matches_symbol(&symbol) {
+                                return;
                             }
+                            let mut item = items[index].clone();
+                            fill_story_thumb(&client, &cache, &meta, &story_images_w, &mut item);
+                            if item.image_path.is_none() {
+                                return;
+                            }
+                            let weak = weak.clone();
+                            let symbol = symbol.clone();
+                            let _ = invoke_from_event_loop(move || {
+                                let Some(app) = weak.upgrade() else { return };
+                                if symbol.is_empty() && app.get_news_page() == 1 {
+                                    apply_story_thumb(&app.get_page_news(), index, &item);
+                                } else if !symbol.is_empty() && app.get_selected_symbol() == symbol.as_str() {
+                                    apply_story_thumb(&app.get_detail_news(), index, &item);
+                                }
+                            });
                         });
                     }
                     ThumbJob::Saved { seq, items } => {
@@ -1923,28 +1916,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             .filter(|(_, item)| item.image_url.is_some())
                             .map(|(index, _)| index)
                             .collect();
-                        for chunk in pending.chunks(SAVED_THUMB_BATCH) {
+                        for_each_bounded(&pending, |index| {
                             if saved_seq_w.load(Ordering::SeqCst) != seq {
-                                break;
+                                return;
                             }
-                            let results: Mutex<Vec<(usize, NewsPrepared)>> =
-                                Mutex::new(Vec::new());
-                            {
-                                let items_ref = &items;
-                                for_each_bounded(chunk, |index| {
-                                    let mut item = items_ref[index].clone();
-                                    if let Some(url) = item.image_url.as_deref() {
-                                        item.image_path =
-                                            news::fetch_thumb(&client, &cache, url);
-                                    }
-                                    if item.image_path.is_some() {
-                                        results.lock().unwrap().push((index, item));
-                                    }
-                                });
-                            }
-                            let updates = std::mem::take(&mut *results.lock().unwrap());
-                            if updates.is_empty() {
-                                continue;
+                            let mut item = items[index].clone();
+                            item.image_path = item
+                                .image_url
+                                .as_deref()
+                                .and_then(|url| news::fetch_thumb(&client, &cache, url));
+                            if item.image_path.is_none() {
+                                return;
                             }
                             let weak = weak.clone();
                             let seq_ui = saved_seq_w.clone();
@@ -1952,21 +1934,12 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 if seq_ui.load(Ordering::SeqCst) != seq {
                                     return;
                                 }
-                                let app = weak.unwrap();
-                                if app.get_news_page() != 2 {
-                                    return;
-                                }
-                                let current = app.get_page_news();
-                                for (index, item) in &updates {
-                                    if current
-                                        .row_data(*index)
-                                        .is_some_and(|shown| shown.url.as_str() == item.url)
-                                    {
-                                        current.set_row_data(*index, into_news_item(item));
-                                    }
+                                let Some(app) = weak.upgrade() else { return };
+                                if app.get_news_page() == 2 {
+                                    apply_story_thumb(&app.get_page_news(), index, &item);
                                 }
                             });
-                        }
+                        });
                     }
                 }
             }
@@ -4660,6 +4633,9 @@ mod tests {
             Some(None),
             "cached miss avoids refetching HTML"
         );
+        meta.entries.get_mut("https://example.com/a").unwrap().1 =
+            Instant::now() - THUMB_MISS_TTL;
+        assert_eq!(meta.get("https://example.com/a"), None, "expired miss can retry");
         meta.insert(
             "https://example.com/a",
             Some("https://img.example.com/a.jpg".into()),

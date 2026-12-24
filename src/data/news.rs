@@ -576,8 +576,9 @@ pub fn default_thumb_client() -> Result<reqwest::blocking::Client, reqwest::Erro
 /// Parse `og:image` / `twitter:image` from HTML and resolve it against
 /// `base_url`. Generic logos/placeholders and unsupported formats are
 /// skipped; the first usable candidate wins and known CDNs are rewritten to a
-/// small square variant.
-pub fn parse_article_image_url(html: &str, base_url: &str) -> Option<String> {
+/// small square variant. Retain a second distinct candidate if the first
+/// image is unavailable or cannot be decoded.
+fn parse_article_image_urls(html: &str, base_url: &str) -> Vec<String> {
     let mut candidates: Vec<(u8, String)> = Vec::new();
     let mut from = 0;
     let mut scanned = 0usize;
@@ -607,16 +608,29 @@ pub fn parse_article_image_url(html: &str, base_url: &str) -> Option<String> {
     }
     candidates.sort_by_key(|(priority, _)| *priority);
     let base = reqwest::Url::parse(base_url.trim()).ok();
+    let mut urls = Vec::new();
     for (_, content) in candidates {
         let Some(resolved) = resolve_image_reference(&content, base.as_ref()) else {
             continue;
         };
         if is_usable_image_url(&resolved) {
-            return Some(preferred_image_url(&resolved));
+            let url = preferred_image_url(&resolved);
+            if !urls.contains(&url) {
+                urls.push(url);
+                if urls.len() == 2 {
+                    break;
+                }
+            }
         }
     }
-    None
+    urls
 }
+
+#[cfg(test)]
+fn parse_article_image_url(html: &str, base_url: &str) -> Option<String> {
+    parse_article_image_urls(html, base_url).into_iter().next()
+}
+
 
 fn resolve_image_reference(content: &str, base: Option<&reqwest::Url>) -> Option<String> {
     let content = content.trim();
@@ -638,26 +652,15 @@ fn resolve_image_reference(content: &str, base: Option<&reqwest::Url>) -> Option
     }
 }
 
-/// Resolve the best artwork URL for a story: a usable feed-native image wins;
-/// otherwise fetch the article's `<head>` and read `og:image`/`twitter:image`.
-/// Never panics; all failures degrade to `None` (placeholder tile remains).
-pub fn resolve_story_image(
-    client: &reqwest::blocking::Client,
-    article_url: &str,
-    feed_image: Option<&str>,
-) -> Option<String> {
-    if let Some(feed) = feed_image {
-        let feed = feed.trim();
-        if is_usable_image_url(feed) {
-            return Some(preferred_image_url(feed));
-        }
-    }
+/// Read publisher-provided artwork candidates after feed-native options fail.
+pub fn article_image_urls(client: &reqwest::blocking::Client, article_url: &str) -> Vec<String> {
     let article_url = article_url.trim();
     if !is_safe_public_url(article_url) {
-        return None;
+        return Vec::new();
     }
-    let (html, final_url) = fetch_article_head(client, article_url)?;
-    parse_article_image_url(&html, final_url.as_str())
+    fetch_article_head(client, article_url).map_or_else(Vec::new, |(html, final_url)| {
+        parse_article_image_urls(&html, final_url.as_str())
+    })
 }
 
 /// Stream at most `MAX_ARTICLE_BYTES` of the article, stopping early once
@@ -1305,6 +1308,19 @@ pub fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn article_artwork_keeps_a_distinct_fallback() {
+        let html = r#"
+            <meta name="twitter:image" content="/img/backup.jpg">
+            <meta property="og:image" content="/img/main.jpg">
+            <meta property="og:image:secure_url" content="/img/main.jpg">
+        "#;
+        assert_eq!(
+            parse_article_image_urls(html, "https://news.example.com/story"),
+            ["https://news.example.com/img/main.jpg", "https://news.example.com/img/backup.jpg"],
+        );
+    }
 
     fn fixed_now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 19, 16, 30, 0).unwrap()
