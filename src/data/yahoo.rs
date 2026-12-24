@@ -5,31 +5,9 @@
 //!   impl YahooClient {
 //!       pub fn new() -> Self;
 //!       pub fn fetch_snapshots(&self, symbols: &[String]) -> Result<(Vec<QuoteSnapshot>, Vec<String>), DataError>;
-//!       pub fn fetch_series_with_events(&self, symbol: &str, range: ChartRange) -> Result<SeriesFetch, DataError>;
+//!       pub fn fetch_series_with_offset(&self, symbol: &str, range: ChartRange) -> Result<(Series, Option<i32>), DataError>;
 //!   }
-//!   pub struct SeriesFetch { pub series: Series, pub offset_sec: Option<i32>, pub events: Vec<CorporateEvent> }
-//!   pub enum CorporateEventKind { Dividend { amount: f64 }, Split { numerator: f64, denominator: f64 } }
-//!   pub struct CorporateEvent { pub t_ms: i64, pub kind: CorporateEventKind }
-//!   pub fn parse_corporate_events(payload: &Value) -> Vec<CorporateEvent>; // pure parser
 //!   pub enum DataError { ... }                           // thiserror enum defined in THIS file
-//!
-//! KEY MOMENTS DATA API (added for the deterministic Tier-1 feature):
-//! - Series chart requests (`fetch_series_with_events`) ask Yahoo for
-//!   `events=div,split`. Snapshot requests (`fetch_snapshots`) do NOT send that
-//!   parameter and parse no events.
-//! - `parse_corporate_events` reads `chart.result[0].events.{dividends,splits}`
-//!   tolerantly (typed numbers or numeric strings; event `date` falls back to
-//!   the map key; `splitRatio` "10:1" is a fallback when numerator/denominator
-//!   are absent). Dates are normalized to UTC epoch-ms. Invalid/zero entries
-//!   are ignored, never fatal. Events come back sorted by `(t_ms, kind)`.
-//! - `SeriesFetch` is the additive return shape so `types::Series` and its
-//!   existing struct literals stay unchanged. App integration:
-//!     let f = client.fetch_series_with_events(&symbol, range)?;
-//!     let offset = series_display_offset(f.offset_sec, quote_offset);
-//!     let moments = crate::data::moments::detect_moments(
-//!         range, &f.series.candles, &f.events, series_offset_used_for_exchange_day);
-//!   Use the exchange offset (`f.offset_sec` / quote fallback), NOT the viewer
-//!   offset, for moment detection: it groups 1M bars into exchange-local days.
 //!
 //! The two fetch functions are SYNCHRONOUS, not `async`: the crate depends on reqwest's
 //! `blocking` client and has no async runtime (no tokio). The original contract sketch wrote
@@ -170,33 +148,6 @@ pub enum DataError {
     NoData(String),
 }
 
-/// A corporate event reported by Yahoo alongside a chart series.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CorporateEventKind {
-    /// Cash dividend per share.
-    Dividend { amount: f64 },
-    /// Stock split (numerator / denominator, e.g. 10:1 -> 10.0 / 1.0).
-    Split { numerator: f64, denominator: f64 },
-}
-
-/// One parsed Yahoo chart corporate event (`chart.result[0].events`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CorporateEvent {
-    /// Event date as UTC epoch-ms (normalized from Yahoo's epoch seconds).
-    pub t_ms: i64,
-    pub kind: CorporateEventKind,
-}
-
-
-/// Result of one series chart request: candles, exchange UTC offset, and
-/// dividend/split events reported for the requested range.
-#[derive(Debug, Clone, Default)]
-pub struct SeriesFetch {
-    pub series: Series,
-    pub offset_sec: Option<i32>,
-    pub events: Vec<CorporateEvent>,
-}
-
 /// Yahoo v8 chart client (blocking HTTP + in-memory last-good snapshot cache).
 pub struct YahooClient {
     http: Client,
@@ -281,14 +232,14 @@ impl YahooClient {
         merge_with_cache(&self.cache, results)
     }
 
-    /// Fetch the price series, exchange UTC offset, and corporate events
-    /// (`events=div,split`) from ONE chart response. Corporate events are only
-    /// requested on series requests, never on snapshot requests.
-    pub fn fetch_series_with_events(
+    /// Fetch the price series and the exchange UTC offset reported by the same
+    /// chart response (`meta.gmtoffset`). The offset is `None` when the
+    /// response did not include one, letting the caller fall back to a quote.
+    pub fn fetch_series_with_offset(
         &self,
         symbol: &str,
         range: ChartRange,
-    ) -> Result<SeriesFetch, DataError> {
+    ) -> Result<(Series, Option<i32>), DataError> {
         let symbol = symbol.trim();
         if symbol.is_empty() {
             return Err(DataError::NoData(String::new()));
@@ -296,13 +247,8 @@ impl YahooClient {
         let (range_param, interval_param) = range.yahoo_params();
         // Charts show the regular session only; the quote snapshot below
         // still requests pre/post for the extended-hours line.
-        let payload = self.fetch_chart_value(symbol, range_param, interval_param, false, true)?;
-        let parsed = parse_series_payload_full(&payload, symbol, range, now_epoch_ms())?;
-        Ok(SeriesFetch {
-            series: parsed.series,
-            offset_sec: parsed.offset_sec,
-            events: parsed.events,
-        })
+        let payload = self.fetch_chart_value(symbol, range_param, interval_param, false)?;
+        parse_series_payload(&payload, symbol, range, now_epoch_ms())
     }
 
     // -- HTTP ---------------------------------------------------------------
@@ -313,7 +259,6 @@ impl YahooClient {
         range: &str,
         interval: &str,
         include_pre_post: bool,
-        include_events: bool,
     ) -> Result<Url, DataError> {
         let mut url = Url::parse(&format!("https://{host}"))
             .map_err(|e| DataError::Parse(format!("cannot build request URL: {e}")))?;
@@ -327,9 +272,6 @@ impl YahooClient {
             .append_pair("range", range)
             .append_pair("interval", interval)
             .append_pair("includePrePost", if include_pre_post { "true" } else { "false" });
-        if include_events {
-            url.query_pairs_mut().append_pair("events", "div,split");
-        }
         Ok(url)
     }
 
@@ -388,18 +330,10 @@ impl YahooClient {
         range: &str,
         interval: &str,
         include_pre_post: bool,
-        include_events: bool,
     ) -> Result<Value, DataError> {
         let mut last_err: Option<DataError> = None;
         for (host_idx, host) in HOSTS.iter().enumerate() {
-            let url = match Self::build_url(
-                host,
-                symbol,
-                range,
-                interval,
-                include_pre_post,
-                include_events,
-            ) {
+            let url = match Self::build_url(host, symbol, range, interval, include_pre_post) {
                 Ok(u) => u,
                 Err(e) => {
                     last_err = Some(e);
@@ -431,9 +365,8 @@ impl YahooClient {
             return Err(DataError::NoData(String::new()));
         }
         let (range_param, interval_param) = ChartRange::D1.yahoo_params();
-        // The snapshot needs pre/post prices for the extended-hours line;
-        // snapshot requests never ask for or parse corporate events.
-        let payload = self.fetch_chart_value(trimmed, range_param, interval_param, true, false)?;
+        // The snapshot needs pre/post prices for the extended-hours line.
+        let payload = self.fetch_chart_value(trimmed, range_param, interval_param, true)?;
         let view = parse_chart_view(&payload)?;
         build_snapshot(&view, trimmed, now_ms)
     }
@@ -932,173 +865,14 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     })
 }
 
-/// Parse `chart.result[0].events.{dividends,splits}` from a Yahoo chart
-/// payload. Pure and tolerant: any missing/malformed field or entry is ignored
-/// (never an error). Results are sorted by `(t_ms, kind)` for determinism.
-pub fn parse_corporate_events(payload: &Value) -> Vec<CorporateEvent> {
-    let Some(events) = payload
-        .get("chart")
-        .and_then(|c| c.get("result"))
-        .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
-        .and_then(|r| r.get("events"))
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<CorporateEvent> = Vec::new();
-
-    let event_date_ms = |entry: &Value, key: Option<i64>| -> Option<i64> {
-        let raw = v_i64(v_get(entry, "date")).or(key)?;
-        if raw <= 0 {
-            return None;
-        }
-        let ms = normalize_ts_ms(raw);
-        (ms > 0).then_some(ms)
-    };
-
-    let entries: Vec<(Option<i64>, &Value)> = match events.get("dividends") {
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(k, v)| (k.parse::<i64>().ok(), v))
-            .collect(),
-        Some(Value::Array(arr)) => arr.iter().map(|v| (None, v)).collect(),
-        _ => Vec::new(),
-    };
-    for (key, entry) in entries {
-        let Some(amount) = v_f64(v_get(entry, "amount")) else {
-            continue;
-        };
-        if !amount.is_finite() || amount <= 0.0 {
-            continue;
-        }
-        let Some(t_ms) = event_date_ms(entry, key) else {
-            continue;
-        };
-        out.push(CorporateEvent {
-            t_ms,
-            kind: CorporateEventKind::Dividend { amount },
-        });
-    }
-
-    let entries: Vec<(Option<i64>, &Value)> = match events.get("splits") {
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(k, v)| (k.parse::<i64>().ok(), v))
-            .collect(),
-        Some(Value::Array(arr)) => arr.iter().map(|v| (None, v)).collect(),
-        _ => Vec::new(),
-    };
-    for (key, entry) in entries {
-        let mut numerator = v_f64(v_get(entry, "numerator"));
-        let mut denominator = v_f64(v_get(entry, "denominator"));
-        if numerator.is_none() || denominator.is_none() {
-            if let Some((num, den)) = v_str(v_get(entry, "splitRatio"))
-                .and_then(|s| parse_split_ratio_str(&s))
-            {
-                numerator = numerator.or(Some(num));
-                denominator = denominator.or(Some(den));
-            }
-        }
-        let Some(numerator) = numerator else {
-            continue;
-        };
-        let denominator = denominator.unwrap_or(1.0);
-        if !numerator.is_finite()
-            || !denominator.is_finite()
-            || numerator <= 0.0
-            || denominator <= 0.0
-        {
-            continue;
-        }
-        let Some(t_ms) = event_date_ms(entry, key) else {
-            continue;
-        };
-        out.push(CorporateEvent {
-            t_ms,
-            kind: CorporateEventKind::Split {
-                numerator,
-                denominator,
-            },
-        });
-    }
-
-    let kind_rank = |k: &CorporateEventKind| match k {
-        CorporateEventKind::Dividend { .. } => 0u8,
-        CorporateEventKind::Split { .. } => 1u8,
-    };
-    out.sort_by(|a, b| {
-        a.t_ms
-            .cmp(&b.t_ms)
-            .then_with(|| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)))
-            .then_with(|| match (a.kind, b.kind) {
-                (
-                    CorporateEventKind::Dividend { amount: x },
-                    CorporateEventKind::Dividend { amount: y },
-                ) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                (
-                    CorporateEventKind::Split {
-                        numerator: xn,
-                        denominator: xd,
-                    },
-                    CorporateEventKind::Split {
-                        numerator: yn,
-                        denominator: yd,
-                    },
-                ) => xn
-                    .partial_cmp(&yn)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| xd.partial_cmp(&yd).unwrap_or(std::cmp::Ordering::Equal)),
-                _ => std::cmp::Ordering::Equal,
-            })
-    });
-    out
-}
-
-/// Parse a split ratio string such as `"10:1"`, `"3:2"` or `"2/1"`.
-fn parse_split_ratio_str(raw: &str) -> Option<(f64, f64)> {
-    let mut parts = raw
-        .trim()
-        .split([':', '/', 'x', 'X']);
-    let num = parts.next()?.trim().parse::<f64>().ok()?;
-    let den = parts.next()?.trim().parse::<f64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
-        Some((num, den))
-    } else {
-        None
-    }
-}
-
-/// Internal parsed-series shape; the public `SeriesFetch` mirrors it.
-struct ParsedSeries {
-    series: Series,
-    offset_sec: Option<i32>,
-    events: Vec<CorporateEvent>,
-}
-
 /// Build a `Series` from a chart payload, also returning the reported
-/// exchange UTC offset when the response included `meta.gmtoffset` (events
-/// discarded). Test-only helper; the runtime path uses `parse_series_payload_full`.
-#[cfg(test)]
+/// exchange UTC offset when the response included `meta.gmtoffset`.
 fn parse_series_payload(
     payload: &Value,
     symbol: &str,
     range: ChartRange,
     now_ms: i64,
 ) -> Result<(Series, Option<i32>), DataError> {
-    let parsed = parse_series_payload_full(payload, symbol, range, now_ms)?;
-    Ok((parsed.series, parsed.offset_sec))
-}
-
-/// Build the series, exchange offset, and corporate events from one chart payload.
-fn parse_series_payload_full(
-    payload: &Value,
-    symbol: &str,
-    range: ChartRange,
-    now_ms: i64,
-) -> Result<ParsedSeries, DataError> {
     let view = parse_chart_view(payload)?;
     let resolved_symbol = if view.symbol.is_empty() {
         symbol.to_ascii_uppercase()
@@ -1122,15 +896,14 @@ fn parse_series_payload_full(
         candles
     };
     let offset = view.gmtoffset_reported.then_some(view.gmtoffset_sec);
-    Ok(ParsedSeries {
-        series: Series {
+    Ok((
+        Series {
             symbol: resolved_symbol,
             range,
             candles,
         },
-        offset_sec: offset,
-        events: parse_corporate_events(payload),
-    })
+        offset,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,158 +2266,13 @@ mod tests {
 
     #[test]
     fn chart_url_controls_pre_and_post_market() {
-        let on = YahooClient::build_url(
-            "query1.finance.yahoo.com",
-            "AAPL",
-            "5d",
-            "5m",
-            true,
-            false,
-        )
-        .unwrap();
+        let on = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", true)
+            .unwrap();
         assert!(on.as_str().contains("includePrePost=true"));
         // Detail charts ask for regular hours only; snapshots ask for all.
-        let off = YahooClient::build_url(
-            "query1.finance.yahoo.com",
-            "AAPL",
-            "5d",
-            "5m",
-            false,
-            false,
-        )
-        .unwrap();
+        let off = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", false)
+            .unwrap();
         assert!(off.as_str().contains("includePrePost=false"));
-    }
-
-    #[test]
-    fn chart_url_requests_events_only_when_asked() {
-        let series = YahooClient::build_url(
-            "query1.finance.yahoo.com",
-            "AAPL",
-            "1y",
-            "1d",
-            false,
-            true,
-        )
-        .unwrap();
-        let pairs: Vec<(String, String)> = series
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        assert!(pairs.iter().any(|(k, v)| k == "events" && v == "div,split"));
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "includePrePost" && v == "false"));
-
-        let snapshot = YahooClient::build_url(
-            "query1.finance.yahoo.com",
-            "AAPL",
-            "5d",
-            "5m",
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(snapshot.query_pairs().all(|(k, _)| k != "events"));
-    }
-
-    #[test]
-    fn parse_corporate_events_tolerates_yahoo_shape() {
-        let payload = json!({
-            "chart": {
-                "result": [{
-                    "meta": { "symbol": "EVT" },
-                    "events": {
-                        "dividends": {
-                            "1796250600": { "amount": 0.26, "date": 1796250600 },
-                            "1796337000": { "amount": "0.31", "date": "1796337000" },
-                            "1796423400": { "amount": 0.0, "date": 1796423400 },
-                            "1796509800": { "amount": -1, "date": 1796509800 },
-                            "not-a-date": { "amount": 2.0 },
-                            "1796596200": { "amount": 3.0, "date": null }
-                        },
-                        "splits": {
-                            "1717741800": {
-                                "date": 1717741800,
-                                "numerator": 10,
-                                "denominator": 1,
-                                "splitRatio": "10:1"
-                            },
-                            "1717828200": { "date": 1717828200, "splitRatio": "3/2" },
-                            "1717914600": { "date": 1717914600, "numerator": 0, "denominator": 1 },
-                            "bad": { "splitRatio": "nope" }
-                        }
-                    }
-                }],
-                "error": null
-            }
-        });
-        let events = parse_corporate_events(&payload);
-        assert_eq!(
-            events,
-            vec![
-                CorporateEvent {
-                    t_ms: 1_717_741_800_000,
-                    kind: CorporateEventKind::Split {
-                        numerator: 10.0,
-                        denominator: 1.0,
-                    },
-                },
-                CorporateEvent {
-                    t_ms: 1_717_828_200_000,
-                    kind: CorporateEventKind::Split {
-                        numerator: 3.0,
-                        denominator: 2.0,
-                    },
-                },
-                CorporateEvent {
-                    t_ms: 1_796_250_600_000,
-                    kind: CorporateEventKind::Dividend { amount: 0.26 },
-                },
-                CorporateEvent {
-                    t_ms: 1_796_337_000_000,
-                    kind: CorporateEventKind::Dividend { amount: 0.31 },
-                },
-                CorporateEvent {
-                    t_ms: 1_796_596_200_000,
-                    kind: CorporateEventKind::Dividend { amount: 3.0 },
-                },
-            ]
-        );
-        // Missing events / malformed events blocks yield an empty list.
-        assert!(parse_corporate_events(&json!({})).is_empty());
-        assert!(parse_corporate_events(&json!({
-            "chart": { "result": [{ "meta": {} }], "error": null }
-        }))
-        .is_empty());
-        assert!(parse_corporate_events(&json!({
-            "chart": { "result": [{ "events": { "dividends": null, "splits": [] } }] }
-        }))
-        .is_empty());
-    }
-
-    #[test]
-    fn parsed_series_payload_carries_events_without_changing_series() {
-        let mut payload = aapl_payload();
-        payload["chart"]["result"][0]["events"] = json!({
-            "dividends": {
-                "1796250600": { "amount": 0.25, "date": 1796250600 }
-            },
-            "splits": {
-                "1796164200": { "date": 1796164200, "numerator": 4, "denominator": 1 }
-            }
-        });
-        let parsed = parse_series_payload_full(&payload, "aapl", ChartRange::W1, 0).unwrap();
-        assert_eq!(parsed.series.symbol, "AAPL");
-        assert_eq!(parsed.offset_sec, Some(ET_OFFSET_S));
-        assert_eq!(parsed.events.len(), 2);
-        assert!(matches!(parsed.events[0].kind, CorporateEventKind::Split { .. }));
-        assert!(matches!(parsed.events[1].kind, CorporateEventKind::Dividend { .. }));
-        // Legacy tuple path still returns the exact same series/offset.
-        let (series, offset) = parse_series_payload(&payload, "aapl", ChartRange::W1, 0).unwrap();
-        assert_eq!(series.symbol, parsed.series.symbol);
-        assert_eq!(series.candles, parsed.series.candles);
-        assert_eq!(offset, parsed.offset_sec);
     }
 
     #[test]

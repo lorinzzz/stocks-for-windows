@@ -30,16 +30,6 @@ export struct PointData {
     price: float,
 }
 
-// An annotation anchored to a candle on the plotted line.
-export struct ChartMoment {
-    candle-index: int,
-    y-percent: float,
-    date-label: string,
-    title: string,
-    facts: string,
-    direction: int, // -1 down, 0 neutral, 1 up
-}
-
 // One live headline for the detail pane's news section.
 export struct NewsItem {
     title: string,

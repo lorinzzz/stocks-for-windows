@@ -22,8 +22,5 @@ pub mod news;
 /// Locally saved stories (Windows equivalent of Save-to-News).
 pub mod saved;
 
-/// Deterministic "Key moments" detection over series candles + corporate events.
-pub mod moments;
-
 /// Persisted search-query cache (survives restarts, TTL + size capped).
 pub mod search_cache;
