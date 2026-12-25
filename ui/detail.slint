@@ -248,9 +248,12 @@ export component NewsFeed inherits Flickable {
     in property <length> feed-min-height: 90px;
     callback opened(string, string, string);
     callback action(string, string, string, bool);
-    // Fired on scroll near the bottom so the shell can queue the next
-    // thumbnail batch instead of resolving every story up front.
-    callback near-bottom();
+    // First/last story model index intersecting the visible scrollport (plus
+    // a conservative margin for variable row heights). Fired on initial
+    // layout, scroll/range changes, resizes, responsive column changes and
+    // restored/jumped offsets so the shell can queue lazy artwork batches for
+    // stories that are actually in view instead of waiting for feed bottom.
+    callback viewport(int, int);
 
     // Apple Stocks lays ticker/business news out as an adaptive grid, not a
     // single-column list: one column in a narrow pane (the full-width card
@@ -266,12 +269,45 @@ export component NewsFeed inherits Flickable {
     private property <int> row-count: root.news.length == 0 ? 0
         : (root.news.length + root.columns - 1) / root.columns;
 
-    changed content-y => {
-        if (root.content-height > root.height
-            && root.content-y <= -(root.content-height - root.height - 800px)) {
-            root.near-bottom();
+    // Average row stride (row height plus the 10px gap between rows) from the
+    // laid-out content height: 20px vertical feed padding + rows + gaps. Card
+    // rows vary slightly with thumbnails and headline wrapping; the range
+    // below widens by a row on each side and uses the 4px top padding.
+    private property <length> row-pitch: root.row-count <= 0 ? 1px
+        : max(1px, (root.content-height - 10px) / root.row-count);
+    private property <length> scroll-top: max(0px, -root.content-y);
+    private property <length> scroll-bottom:
+        min(root.content-height, root.scroll-top + max(0px, root.height));
+    private property <int> first-visible-row: root.row-count <= 0 ? -1
+        : (floor((root.scroll-top - 4px) / root.row-pitch) - 1)
+            .clamp(0, root.row-count - 1);
+    private property <int> last-visible-row: root.row-count <= 0 ? -1
+        : (floor((root.scroll-bottom - 4px) / root.row-pitch) + 2)
+            .clamp(0, root.row-count - 1);
+    // Model indices stay row-major: row * columns + column.
+    private property <int> first-story:
+        root.news.length == 0 || root.first-visible-row < 0 ? -1
+        : min(root.news.length - 1, root.first-visible-row * root.columns);
+    private property <int> last-story:
+        root.news.length == 0 || root.last-visible-row < 0 ? -1
+        : min(root.news.length - 1,
+            (root.last-visible-row + 1) * root.columns - 1);
+    function report-viewport() {
+        if (root.first-story >= 0 && root.last-story >= root.first-story) {
+            root.viewport(root.first-story, root.last-story);
         }
     }
+    // Scroll range changes fire through first/last-story; layout, feed
+    // replacement, resize and responsive column changes also report so a
+    // restored or newly published feed schedules its own visible artwork.
+    changed first-story => { root.report-viewport(); }
+    changed last-story => { root.report-viewport(); }
+    changed news => { root.report-viewport(); }
+    changed content-height => { root.report-viewport(); }
+    changed height => { root.report-viewport(); }
+    changed columns => { root.report-viewport(); }
+    changed row-count => { root.report-viewport(); }
+    init => { root.report-viewport(); }
 
     min-height: root.feed-min-height;
     preferred-height: root.feed-preferred-height;
@@ -476,7 +512,7 @@ export component DetailPane inherits Rectangle {
     in property <length> feed-width;
     callback range-selected(int);
     callback news-opened(string, string, string);   // url, title, publisher
-    callback news-near-bottom();
+    callback news-viewport(int, int);
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
@@ -1101,7 +1137,7 @@ export component DetailPane inherits Rectangle {
             feed-width: root.feed-width;
             news: root.news;
             opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
-            near-bottom => { root.news-near-bottom(); }
+            viewport(first, last) => { root.news-viewport(first, last); }
             action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
         }
     }

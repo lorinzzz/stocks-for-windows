@@ -30,7 +30,9 @@
 //! - Retry: 429, 5xx and transport errors are retried up to 3 times with 1s/2s/4s backoff.
 //!   4xx (other than 429) and malformed payloads are not retried.
 //! - Cache: the last good QuoteSnapshot per symbol (keyed by upper-cased symbol) lives in a
-//!   Mutex-protected HashMap. If a symbol fails, its cached copy is returned with
+//!   Mutex-protected map (64 entries unless the protected set needs more); callers
+//!   protect the active watchlist plus selection via `YahooClient::set_protected_symbols`.
+//!   If a symbol fails, its cached copy is returned with
 //!   `stale = true` and the symbol is still listed in `failed_symbols`. If every symbol
 //!   fails and the cache covers some of them, the result is
 //!   `Ok((cached_stale_snapshots, failed_symbols))`; if nothing at all can be returned, the
@@ -105,7 +107,7 @@
 //! A holiday weekday the anchor does not know about simply has no candles in its window:
 //! the spark is empty and the D1 series falls back to every candle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -148,11 +150,82 @@ pub enum DataError {
     NoData(String),
 }
 
+/// Upper bound on the last-good snapshot cache, matching the UI snapshot cache.
+const LAST_GOOD_CACHE_CAP: usize = 64;
+
+/// Bounded, recency-ordered last-good snapshot cache.
+///
+/// Entries are evicted oldest-first once `cap` is exceeded, except symbols in
+/// `protected` (the active watchlist plus the current selection), which are
+/// never dropped. A watchlist larger than `cap` is therefore kept whole; new
+/// unprotected preview/search entries are evicted when no room is left.
+struct LastGoodCache {
+    entries: HashMap<String, QuoteSnapshot>,
+    /// Cache keys, oldest first. Re-inserting a symbol moves it to the back.
+    order: VecDeque<String>,
+    /// Cache keys that must survive eviction.
+    protected: HashSet<String>,
+    cap: usize,
+}
+
+impl Default for LastGoodCache {
+    fn default() -> Self {
+        Self::with_cap(LAST_GOOD_CACHE_CAP)
+    }
+}
+
+impl LastGoodCache {
+    fn with_cap(cap: usize) -> Self {
+        LastGoodCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            protected: HashSet::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, key: String, snapshot: QuoteSnapshot) {
+        self.order.retain(|cached| cached != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, snapshot);
+        self.prune();
+    }
+
+    fn get(&self, key: &str) -> Option<&QuoteSnapshot> {
+        self.entries.get(key)
+    }
+
+    fn set_protected(&mut self, symbols: &[String]) {
+        self.protected = symbols
+            .iter()
+            .map(|symbol| cache_key(symbol))
+            .filter(|key| !key.is_empty())
+            .collect();
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        while self.entries.len() > self.cap {
+            let Some(index) = self
+                .order
+                .iter()
+                .position(|key| !self.protected.contains(key))
+            else {
+                break;
+            };
+            if let Some(key) = self.order.remove(index) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 /// Yahoo v8 chart client (blocking HTTP + in-memory last-good snapshot cache).
 pub struct YahooClient {
     http: Client,
-    /// Last successful snapshot per symbol (key: trimmed, upper-cased symbol).
-    cache: Mutex<HashMap<String, QuoteSnapshot>>,
+    /// Last successful snapshot per symbol (key: trimmed, upper-cased symbol),
+    /// bounded to `LAST_GOOD_CACHE_CAP` unprotected entries.
+    cache: Mutex<LastGoodCache>,
 }
 
 impl Default for YahooClient {
@@ -182,8 +255,22 @@ impl YahooClient {
             .expect("failed to build the Yahoo HTTP client (TLS backend unavailable?)");
         YahooClient {
             http,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LastGoodCache::default()),
         }
+    }
+
+    /// Mark symbols whose last-good snapshots must be kept for stale fallback
+    /// (the active watchlist plus the current selection). Replaces the
+    /// previous set and immediately evicts excess unprotected entries.
+    ///
+    /// The cache is always bounded even if this is never called; protecting
+    /// the active watchlist keeps its stale snapshots available when a later
+    /// refresh fails after preview/search traffic.
+    pub fn set_protected_symbols(&self, symbols: &[String]) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_protected(symbols);
     }
 
     /// Fetch snapshots for `symbols`, one chart request per symbol (max 4 in flight).
@@ -463,8 +550,6 @@ fn api_error(err: &Value) -> DataError {
 #[derive(Debug, Deserialize)]
 struct RawChartResult {
     meta: Option<RawMeta>,
-    timestamp: Option<Vec<Option<i64>>>,
-    indicators: Option<RawIndicators>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,17 +593,6 @@ struct RawTradingPeriods {
 struct RawPeriod {
     start: Option<i64>,
     end: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawIndicators {
-    quote: Option<Vec<Option<RawQuote>>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawQuote {
-    close: Option<Vec<Option<f64>>>,
-    volume: Option<Vec<Option<f64>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -708,8 +782,9 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         .ok_or_else(|| DataError::Parse("chart.result is empty".into()))?;
 
     // Typed attempt first; if the shape surprises serde we still parse field-by-field
-    // from the raw Value below.
-    let typed: Option<RawChartResult> = serde_json::from_value::<RawChartResult>(result.clone()).ok();
+    // from the raw Value below. Deserialize straight from the borrowed `Value` so
+    // parsing never deep-copies the chart JSON.
+    let typed: Option<RawChartResult> = RawChartResult::deserialize(result).ok();
     let tmeta: Option<&RawMeta> = typed.as_ref().and_then(|t| t.meta.as_ref());
     let meta_v: Option<&Value> = result.get("meta").filter(|m| m.is_object());
 
@@ -790,56 +865,36 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let raw_windows = windows_from(typed_periods, periods_v);
 
     // Parallel arrays of timestamps (epoch seconds), closes, and optional volumes.
-    let timestamps: Vec<Option<i64>> = match typed.as_ref().and_then(|t| t.timestamp.as_ref()) {
-        Some(ts) => ts.clone(),
-        None => result
-            .get("timestamp")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().map(|x| v_i64(Some(x))).collect())
-            .unwrap_or_default(),
-    };
-
-    let typed_quote = typed
-        .as_ref()
-        .and_then(|t| t.indicators.as_ref())
-        .and_then(|i| i.quote.as_ref())
-        .and_then(|q| q.first())
-        .and_then(|q| q.as_ref());
-    let closes: Vec<Option<f64>> = typed_quote
-        .and_then(|q| q.close.as_ref())
-        .map(|c| {
-            c.iter()
-                .map(|x| x.filter(|f| f.is_finite()))
-                .collect::<Vec<Option<f64>>>()
-        })
-        .or_else(|| {
-            result
-                .pointer("/indicators/quote/0/close")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().map(|x| v_f64(Some(x))).collect())
-        })
-        .unwrap_or_default();
-    let volumes = typed_quote.and_then(|q| q.volume.as_ref());
-    let raw_volumes = result
+    // Read them by reference from the payload: no timestamp/close/volume copies.
+    let timestamps = result
+        .get("timestamp")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let closes = result
+        .pointer("/indicators/quote/0/close")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let volumes = result
         .pointer("/indicators/quote/0/volume")
-        .and_then(Value::as_array);
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
-    let mut candles: Vec<Candle> = Vec::new();
+    let mut candles: Vec<Candle> = Vec::with_capacity(timestamps.len());
     for (i, ts) in timestamps.iter().enumerate() {
-        let Some(t_s) = ts else { continue };
-        let Some(Some(price)) = closes.get(i) else {
+        let Some(t_s) = v_i64(Some(ts)) else { continue };
+        let Some(price) = v_f64(closes.get(i)) else {
             continue;
         };
-        if !price.is_finite() || *price <= 0.0 {
+        if !price.is_finite() || price <= 0.0 {
             continue;
         }
-        let volume = volumes
-            .and_then(|values| values.get(i).copied().flatten())
-            .filter(|v| v.is_finite())
-            .or_else(|| v_f64(raw_volumes.and_then(|values| values.get(i))));
+        let volume = v_f64(volumes.get(i));
         candles.push(Candle {
-            t_ms: normalize_ts_ms(*t_s),
-            price: *price,
+            t_ms: normalize_ts_ms(t_s),
+            price,
             volume,
         });
     }
@@ -1153,7 +1208,7 @@ fn build_snapshot(
 /// - Failure without a cached copy -> symbol is reported in `failed_symbols` only.
 /// - If nothing can be returned at all -> `Err(last error)`.
 fn merge_with_cache(
-    cache: &Mutex<HashMap<String, QuoteSnapshot>>,
+    cache: &Mutex<LastGoodCache>,
     results: Vec<(String, Result<QuoteSnapshot, DataError>)>,
 ) -> Result<(Vec<QuoteSnapshot>, Vec<String>), DataError> {
     let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1341,9 +1396,8 @@ mod tests {
             }
         );
 
-        // The typed deserialization path succeeds on the real fixture.
-        let typed: RawChartResult =
-            serde_json::from_value(p["chart"]["result"][0].clone()).expect("typed parse");
+        // The typed deserialization path succeeds directly from the borrowed Value.
+        let typed = RawChartResult::deserialize(&p["chart"]["result"][0]).expect("typed parse");
         assert_eq!(typed.meta.unwrap().symbol.as_deref(), Some("AAPL"));
     }
 
@@ -1364,8 +1418,7 @@ mod tests {
         assert_eq!(1_797_627_600i64 % 86_400, 75_600); // 75600 s = 21.0 h
 
         // Typed path yields identical windows.
-        let typed_meta: RawMeta =
-            serde_json::from_value(p["chart"]["result"][0]["meta"].clone()).unwrap();
+        let typed_meta = RawMeta::deserialize(&p["chart"]["result"][0]["meta"]).unwrap();
         assert_eq!(
             windows_from(typed_meta.current_trading_period.as_ref(), Some(periods)),
             raw
@@ -1775,6 +1828,51 @@ mod tests {
     }
 
     #[test]
+    fn candle_arrays_read_by_reference_with_per_element_value_fallback() {
+        // Valid typed meta plus mixed numeric/string/null candle entries: the borrowed
+        // typed meta path succeeds and the arrays are read straight from the Value.
+        let t0 = 1_797_519_600i64;
+        let payload = json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": "MIXED",
+                        "shortName": "Mixed Co",
+                        "regularMarketPrice": 12.5,
+                        "previousClose": 12.0
+                    },
+                    "timestamp": [t0, t0 + 300, null, "bad", t0 + 600],
+                    "indicators": { "quote": [{
+                        "close": ["10.5", 11.0, 12.0, 13.0, 0.0],
+                        "volume": ["200", 300, null, 400, 500]
+                    }] }
+                }],
+                "error": null
+            }
+        });
+        let view = parse_chart_view(&payload).expect("mixed candle arrays parse");
+        assert_eq!(view.symbol, "MIXED");
+        assert_eq!(view.name, "Mixed Co");
+        assert_eq!(view.regular_price, Some(12.5));
+        assert_eq!(view.prev_close, Some(12.0));
+        assert_eq!(
+            view.candles,
+            vec![
+                Candle {
+                    t_ms: t0 * 1000,
+                    price: 10.5,
+                    volume: Some(200.0),
+                },
+                Candle {
+                    t_ms: (t0 + 300) * 1000,
+                    price: 11.0,
+                    volume: Some(300.0),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn chart_error_is_reported_as_api_error() {
         let payload = json!({
             "chart": {
@@ -1850,7 +1948,7 @@ mod tests {
 
     #[test]
     fn cache_fallback_marks_stale_and_reports_failures() {
-        let cache: Mutex<HashMap<String, QuoteSnapshot>> = Mutex::new(HashMap::new());
+        let cache: Mutex<LastGoodCache> = Mutex::new(LastGoodCache::default());
 
         // First batch: one success, one failure with no cached copy.
         let good = QuoteSnapshot {
@@ -1890,13 +1988,157 @@ mod tests {
         assert_eq!(failed, vec!["aaa".to_string(), "BBB".to_string()]);
 
         // Total failure with an empty cache -> Err carrying the last error.
-        let empty: Mutex<HashMap<String, QuoteSnapshot>> = Mutex::new(HashMap::new());
+        let empty: Mutex<LastGoodCache> = Mutex::new(LastGoodCache::default());
         let err = merge_with_cache(
             &empty,
             vec![("ZZZ".to_string(), Err(DataError::RateLimited))],
         )
         .unwrap_err();
         assert!(matches!(err, DataError::RateLimited), "got {err:?}");
+    }
+
+    fn test_quote(symbol: &str, price: f64) -> QuoteSnapshot {
+        QuoteSnapshot {
+            symbol: symbol.to_string(),
+            name: symbol.to_string(),
+            regular_price: price,
+            regular_prev_close: price - 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn last_good_cache_is_bounded_and_evicts_oldest_unprotected() {
+        let cache: Mutex<LastGoodCache> = Mutex::new(LastGoodCache::with_cap(2));
+        let (snaps, failed) = merge_with_cache(
+            &cache,
+            vec![
+                ("AAA".to_string(), Ok(test_quote("AAA", 10.0))),
+                ("BBB".to_string(), Ok(test_quote("BBB", 20.0))),
+                ("CCC".to_string(), Ok(test_quote("CCC", 30.0))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(snaps.len(), 3); // the current batch is always returned in full
+        assert!(failed.is_empty());
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert!(!guard.entries.contains_key("AAA"));
+        assert!(guard.entries.contains_key("BBB"));
+        assert!(guard.entries.contains_key("CCC"));
+        assert_eq!(guard.order.iter().map(String::as_str).collect::<Vec<_>>(), vec!["BBB", "CCC"]);
+    }
+
+    #[test]
+    fn protected_watchlist_survives_cache_churn_and_keeps_stale_fallback() {
+        let cache: Mutex<LastGoodCache> = Mutex::new(LastGoodCache::with_cap(2));
+        // A watchlist larger than the cap stays whole while protected.
+        cache
+            .lock()
+            .unwrap()
+            .set_protected(&["AAPL".to_string(), "MSFT".to_string(), "NVDA".to_string()]);
+        merge_with_cache(
+            &cache,
+            vec![
+                ("AAPL".to_string(), Ok(test_quote("AAPL", 10.0))),
+                ("MSFT".to_string(), Ok(test_quote("MSFT", 20.0))),
+                ("NVDA".to_string(), Ok(test_quote("NVDA", 30.0))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cache.lock().unwrap().entries.len(), 3);
+
+        // Preview/search churn can never evict a protected watchlist snapshot.
+        for i in 0..10 {
+            let symbol = format!("P{i}");
+            merge_with_cache(
+                &cache,
+                vec![(symbol.clone(), Ok(test_quote(&symbol, 1.0)))],
+            )
+            .unwrap();
+        }
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.entries.len(), 3);
+            for symbol in ["AAPL", "MSFT", "NVDA"] {
+                assert!(guard.entries.contains_key(symbol), "{symbol} was evicted");
+            }
+        }
+
+        // A later all-failed refresh still returns stale quotes for the watchlist.
+        let (snaps, failed) = merge_with_cache(
+            &cache,
+            vec![
+                ("aapl".to_string(), Err(DataError::RateLimited)),
+                ("MSFT".to_string(), Err(DataError::Network("offline".into()))),
+                ("NVDA".to_string(), Err(DataError::RateLimited)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(failed, vec!["aapl", "MSFT", "NVDA"]);
+        assert_eq!(snaps.len(), 3);
+        assert!(snaps.iter().all(|s| s.stale));
+
+        // Shrinking the protected set prunes immediately; the oldest unprotected
+        // entry goes first while the protected entry stays.
+        cache.lock().unwrap().set_protected(&[" msft ".to_string()]);
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert!(guard.entries.contains_key("MSFT"));
+        assert!(guard.entries.contains_key("NVDA"));
+        assert!(!guard.entries.contains_key("AAPL"));
+    }
+
+    #[test]
+    fn client_protected_symbols_bound_cache_across_preview_fetches() {
+        let client = YahooClient::new();
+        merge_with_cache(
+            &client.cache,
+            vec![
+                ("aapl".to_string(), Ok(test_quote("AAPL", 10.0))),
+                ("MSFT".to_string(), Ok(test_quote("MSFT", 20.0))),
+                ("NVDA".to_string(), Ok(test_quote("NVDA", 30.0))),
+            ],
+        )
+        .unwrap();
+        client.set_protected_symbols(&[" aapl ".to_string(), "nvda".to_string(), "".to_string()]);
+        {
+            let guard = client.cache.lock().unwrap();
+            assert!(guard.protected.contains("AAPL"));
+            assert!(guard.protected.contains("NVDA"));
+            assert!(!guard.protected.contains("MSFT"));
+            assert!(!guard.protected.contains(""));
+        }
+
+        for i in 0..LAST_GOOD_CACHE_CAP + 5 {
+            let symbol = format!("P{i}");
+            merge_with_cache(
+                &client.cache,
+                vec![(symbol.clone(), Ok(test_quote(&symbol, 1.0)))],
+            )
+            .unwrap();
+        }
+        {
+            let guard = client.cache.lock().unwrap();
+            assert_eq!(guard.entries.len(), LAST_GOOD_CACHE_CAP);
+            assert!(guard.entries.contains_key("AAPL"));
+            assert!(guard.entries.contains_key("NVDA"));
+            assert!(!guard.entries.contains_key("MSFT"));
+        }
+
+        let (snaps, failed) = merge_with_cache(
+            &client.cache,
+            vec![
+                ("AAPL".to_string(), Err(DataError::RateLimited)),
+                ("MSFT".to_string(), Err(DataError::RateLimited)),
+                ("NVDA".to_string(), Err(DataError::RateLimited)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(failed.len(), 3);
+        let stale: Vec<&str> = snaps.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(stale, vec!["AAPL", "NVDA"]);
+        assert!(snaps.iter().all(|s| s.stale));
     }
 
     #[test]

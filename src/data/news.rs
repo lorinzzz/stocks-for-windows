@@ -822,6 +822,32 @@ fn clean_author(raw: &str) -> Option<String> {
     Some(author.to_owned())
 }
 
+const HEAD_END_TAG: &[u8] = b"</head>";
+
+/// Read at most `MAX_ARTICLE_BYTES` of the article, stopping early once
+/// `</head>` has been read. A read error still returns the partial head.
+fn read_article_head<R: Read>(reader: &mut R, deadline: Instant) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    while bytes.len() < MAX_ARTICLE_BYTES {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        let remaining = MAX_ARTICLE_BYTES - bytes.len();
+        let scan_from = bytes.len().saturating_sub(HEAD_END_TAG.len() - 1);
+        bytes.extend_from_slice(&buf[..n.min(remaining)]);
+        if contains_ascii_ci(&bytes[scan_from..], HEAD_END_TAG) {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Stream at most `MAX_ARTICLE_BYTES` of the article, stopping early once
 /// `</head>` has been read. A read error still returns the partial head.
 fn fetch_article_head(
@@ -842,24 +868,8 @@ fn fetch_article_head(
     if !response.status().is_success() {
         return None;
     }
-    let mut bytes = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
     let deadline = Instant::now() + THUMB_REQUEST_TIMEOUT;
-    while bytes.len() < MAX_ARTICLE_BYTES {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let n = match response.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        let remaining = MAX_ARTICLE_BYTES - bytes.len();
-        bytes.extend_from_slice(&buf[..n.min(remaining)]);
-        if contains_ascii_ci(&bytes, b"</head>") {
-            break;
-        }
-    }
+    let bytes = read_article_head(&mut response, deadline);
     if bytes.is_empty() {
         return None;
     }
@@ -2190,6 +2200,94 @@ mod tests {
         ] {
             assert_eq!(parse_article_author(html), None, "{html}");
         }
+    }
+
+    struct ChunkedReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        reads: usize,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: &[&[u8]]) -> Self {
+            Self {
+                chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.front_mut() else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            chunk.drain(..n);
+            if chunk.is_empty() {
+                self.chunks.pop_front();
+            }
+            self.reads += 1;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_article_head_detects_head_end_across_chunk_boundaries() {
+        let html = b"<html><head><title>Story</title></HeAd><body>tail</body></html>";
+        let tag_start = html
+            .windows(HEAD_END_TAG.len())
+            .position(|window| window.eq_ignore_ascii_case(HEAD_END_TAG))
+            .expect("fixture contains the end tag");
+
+        for split in tag_start..tag_start + HEAD_END_TAG.len() {
+            let mut reader =
+                ChunkedReader::new(&[&html[..split], &html[split..], b"<never read>"]);
+            let head = read_article_head(&mut reader, Instant::now() + Duration::from_secs(5));
+            assert_eq!(head, html, "split {split}");
+            assert_eq!(reader.reads, 2, "must stop once </head> is observed");
+        }
+    }
+
+    #[test]
+    fn read_article_head_respects_byte_cap() {
+        let mut oversized = Cursor::new(vec![b'a'; MAX_ARTICLE_BYTES + 4096]);
+        let head = read_article_head(&mut oversized, Instant::now() + Duration::from_secs(5));
+        assert_eq!(head.len(), MAX_ARTICLE_BYTES);
+
+        // A head end beyond the cap is not read or matched.
+        let mut late = vec![b'a'; MAX_ARTICLE_BYTES];
+        late.extend_from_slice(b"</head>");
+        let mut reader = ChunkedReader::new(&[&late]);
+        let head = read_article_head(&mut reader, Instant::now() + Duration::from_secs(5));
+        assert_eq!(head.len(), MAX_ARTICLE_BYTES);
+        assert!(!contains_ascii_ci(&head, HEAD_END_TAG));
+    }
+
+    struct ErrorAfterChunk {
+        chunk: Option<Vec<u8>>,
+    }
+
+    impl Read for ErrorAfterChunk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(chunk) = self.chunk.take() {
+                buf[..chunk.len()].copy_from_slice(&chunk);
+                return Ok(chunk.len());
+            }
+            Err(std::io::Error::other("stream failed"))
+        }
+    }
+
+    #[test]
+    fn read_article_head_returns_partial_head_on_read_error() {
+        let mut reader = ErrorAfterChunk {
+            chunk: Some(b"<html><head><meta name='author' content='Jane Doe'>".to_vec()),
+        };
+        let head = read_article_head(&mut reader, Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "<html><head><meta name='author' content='Jane Doe'>"
+        );
     }
 
     #[test]

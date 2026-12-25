@@ -220,6 +220,9 @@ enum ThumbJob {
     Feed {
         order: u64,
         symbol: String,
+        /// Published feed generation this batch belongs to. Lazy batches of
+        /// the same feed share it; a newer feed refresh gets a newer one.
+        generation: u64,
         items: Vec<NewsPrepared>,
     },
     Saved {
@@ -231,10 +234,152 @@ enum ThumbJob {
 
 /// Bounded concurrency for artwork/metadata work of one job order.
 const THUMB_CONCURRENCY: usize = 3;
+/// Pending lazy artwork rows after the initial batch of one published feed.
+/// A generation identifies a feed refresh, while `items` holds the remaining
+/// rows with their original model indices (sorted by model index).
+struct PendingFeed {
+    generation: u64,
+    total_rows: usize,
+    /// Lazy rows that have not been handed to the thumbnail worker yet,
+    /// sorted by their original model index.
+    items: VecDeque<NewsPrepared>,
+}
+
+/// One batch of lazy feed rows selected by viewport scheduling. The callback
+/// assigns its execution order before sending the `ThumbJob`.
+struct ScheduledFeedBatch {
+    symbol: String,
+    generation: u64,
+    items: Vec<NewsPrepared>,
+}
+
+/// Ownership and lazy-batch state per feed key (`""` is Business News, a
+/// non-empty key is the ticker feed for that symbol). Each published feed has
+/// its own generation and pending rows, so stale responses/viewport callbacks
+/// cannot overwrite or consume another feed's pending work.
+#[derive(Default)]
+struct FeedArtworkState {
+    feeds: HashMap<String, PendingFeed>,
+}
+
+impl FeedArtworkState {
+    fn publish_feed(
+        &mut self,
+        symbol: &str,
+        generation: u64,
+        total_rows: usize,
+        pending: Vec<NewsPrepared>,
+    ) {
+        if symbol.is_empty() {
+            self.feeds.remove(symbol);
+        } else {
+            // Only the selected ticker feed keeps lazy rows in memory; the
+            // Business feed ("" key) may stay pending while browsing a ticker.
+            self.feeds.retain(|key, _| key.is_empty() || key == symbol);
+        }
+        self.feeds.insert(
+            symbol.to_owned(),
+            PendingFeed {
+                generation,
+                total_rows,
+                items: pending.into(),
+            },
+        );
+    }
+
+    fn current_generation(&self, symbol: &str) -> Option<u64> {
+        self.feeds.get(symbol).map(|feed| feed.generation)
+    }
+
+    fn is_current(&self, symbol: &str, generation: u64) -> bool {
+        self.current_generation(symbol) == Some(generation)
+    }
+
+    /// Retire lazy rows for ticker feeds other than `keep` (the Business feed
+    /// is a separate owner and is preserved).
+    fn retire_ticker_except(&mut self, keep: &str) {
+        self.feeds.retain(|key, _| {
+            key.is_empty() || (!keep.is_empty() && key == keep)
+        });
+    }
+
+    /// Retire the Business feed's lazy rows when leaving/reopening that page.
+    fn retire_business(&mut self) {
+        self.feeds.remove("");
+    }
+
+    /// Return lazy thumbnail batches for stories visible in the reported
+    /// model-index range (plus lookahead). Batches are filled to `batch_size`
+    /// from the earliest pending row in view, without touching pending rows
+    /// skipped by a jump; rows above/below the viewport stay lazy until the
+    /// viewport reaches them. Other feeds' pending rows are never touched.
+    fn take_for_viewport(
+        &mut self,
+        symbol: &str,
+        first_visible: usize,
+        last_visible: usize,
+        batch_size: usize,
+    ) -> Vec<ScheduledFeedBatch> {
+        let Some(feed) = self.feeds.get_mut(symbol) else {
+            return Vec::new();
+        };
+        if batch_size == 0 || feed.total_rows == 0 || feed.items.is_empty() {
+            return Vec::new();
+        }
+        // A report from a scroll position of a longer previous feed is stale
+        // for this generation; let the new model's own report drive it.
+        if first_visible >= feed.total_rows {
+            return Vec::new();
+        }
+        let first = first_visible;
+        let last = last_visible
+            .max(first_visible)
+            .min(feed.total_rows - 1)
+            .saturating_add(THUMB_VIEWPORT_AHEAD)
+            .min(feed.total_rows - 1);
+        let mut batches = Vec::new();
+        // Pending rows are sorted by model index. Find the first one at or
+        // below the visible range so a jump does not drain rows that were
+        // skipped above it.
+        while let Some(start_pos) = feed
+            .items
+            .iter()
+            .position(|item| item.model_index >= first)
+        {
+            let start_index = feed.items[start_pos].model_index;
+            if start_index > last {
+                break;
+            }
+            // Fill one bounded batch from contiguous model indices starting
+            // at the first visible pending row (including nearby lookahead).
+            let window_end = start_index
+                .saturating_add(batch_size - 1)
+                .min(feed.total_rows - 1);
+            let mut end_pos = start_pos + 1;
+            while end_pos < feed.items.len()
+                && end_pos - start_pos < batch_size
+                && feed.items[end_pos].model_index <= window_end
+            {
+                end_pos += 1;
+            }
+            let items: Vec<NewsPrepared> = feed.items.drain(start_pos..end_pos).collect();
+            batches.push(ScheduledFeedBatch {
+                symbol: symbol.to_owned(),
+                generation: feed.generation,
+                items,
+            });
+        }
+        batches
+    }
+}
+
 /// Stories whose artwork is resolved up front per feed load; the rest are
 /// queued in batches as the user scrolls near the bottom, so a 30-story
 /// feed does not fetch/decode every image before it is seen.
 const THUMB_BATCH: usize = 12;
+/// Extra story rows requested ahead of the last visible row so the next lazy
+/// artwork batch starts before a story scrolls into view.
+const THUMB_VIEWPORT_AHEAD: usize = 4;
 /// Fixed artwork worker pool. The extra slot beyond `THUMB_CONCURRENCY` is
 /// reserved for newer work: when the user switches symbols, the newest ticker
 /// job can start while an older job's blocking requests are still returning.
@@ -256,6 +401,7 @@ struct NewsUi {
     saved_seq: Arc<AtomicU64>,
     order_seq: Arc<AtomicU64>,
     focus: Shared<DetailFocus>,
+    feed_art: Shared<FeedArtworkState>,
 }
 
 /// Bounded article-URL -> image-URL map. Used when a story is saved or opened
@@ -332,40 +478,36 @@ impl StoryImageIndex {
     }
 }
 
-/// Keep the newest job per independent work key (one ticker feed per symbol,
-/// the Business feed, the Saved page), then serve the latest work first.
-/// Coalescing is per key so a Business job never discards a queued ticker
-/// job (needed when the user returns to the ticker feed), and a newer Saved
-/// job is not starved by an older Feed job.
+/// Drop jobs superseded by a newer generation of the same stream (newer feed
+/// refresh for a symbol, or newer Saved Stories generation) and serve the
+/// newest work first. Jobs from the same feed generation are kept together so
+/// disjoint lazy batches preserve their rows; the scheduler still drops
+/// overlapping queued rows in favor of the newer batch.
 fn coalesce_thumb_jobs(jobs: Vec<ThumbJob>) -> Vec<ThumbJob> {
-    let mut feeds: Vec<ThumbJob> = Vec::new();
-    let mut saved: Option<ThumbJob> = None;
-    for job in jobs {
-        match &job {
-            ThumbJob::Feed { symbol, .. } => {
-                let existing = feeds.iter_mut().find(|candidate| match candidate {
-                    ThumbJob::Feed { symbol: s, .. } => s == symbol,
-                    ThumbJob::Saved { .. } => false,
-                });
-                if let Some(slot) = existing {
-                    if job.order() > slot.order() {
-                        *slot = job;
-                    }
-                } else {
-                    feeds.push(job);
-                }
+    let mut latest_feed: HashMap<String, u64> = HashMap::new();
+    let mut latest_saved = 0u64;
+    for job in &jobs {
+        match job {
+            ThumbJob::Feed {
+                symbol, generation, ..
+            } => {
+                let slot = latest_feed.entry(symbol.clone()).or_default();
+                *slot = (*slot).max(*generation);
             }
-            ThumbJob::Saved { .. } => {
-                if saved.as_ref().is_none_or(|slot| job.order() > slot.order()) {
-                    saved = Some(job);
-                }
+            ThumbJob::Saved { seq, .. } => {
+                latest_saved = latest_saved.max(*seq);
             }
         }
     }
-    let mut batch = feeds;
-    if let Some(job) = saved {
-        batch.push(job);
-    }
+    let mut batch: Vec<ThumbJob> = jobs
+        .into_iter()
+        .filter(|job| match job {
+            ThumbJob::Feed {
+                symbol, generation, ..
+            } => latest_feed.get(symbol) == Some(generation),
+            ThumbJob::Saved { seq, .. } => *seq == latest_saved,
+        })
+        .collect();
     batch.sort_by_key(|job| std::cmp::Reverse(job.order()));
     batch
 }
@@ -381,13 +523,19 @@ impl ThumbJob {
     /// (already carrying `image_path`) are not queued.
     fn into_tasks(self) -> Vec<ThumbTask> {
         match self {
-            ThumbJob::Feed { order, symbol, items } => items
+            ThumbJob::Feed {
+                order,
+                symbol,
+                generation,
+                items,
+            } => items
                 .into_iter()
                 .filter(|item| item.image_path.is_none())
                 .map(|item| ThumbTask {
                     order,
                     kind: ThumbTaskKind::Feed {
                         symbol: symbol.clone(),
+                        generation,
                     },
                     index: item.model_index,
                     item,
@@ -430,20 +578,55 @@ struct ThumbTask {
 }
 
 /// Which feed/page a thumbnail task belongs to (also its superseding key).
+/// Feed generations distinguish a lazy batch of the current feed (disjoint
+/// rows are preserved) from a stale refresh of the same symbol (superseded).
 #[derive(Clone, Debug)]
 enum ThumbTaskKind {
     /// Ticker feed for `symbol`, or the Business News feed for `""`.
-    Feed { symbol: String },
+    Feed { symbol: String, generation: u64 },
     /// Saved Stories page generation `seq`.
     Saved { seq: u64 },
 }
 
 impl ThumbTaskKind {
-    /// Tasks for the same work key supersede each other while still queued.
-    fn same_work(&self, other: &Self) -> bool {
+    /// Tasks for the same stream can supersede one another when queued.
+    fn same_stream(&self, other: &Self) -> bool {
         match (self, other) {
-            (ThumbTaskKind::Feed { symbol: a }, ThumbTaskKind::Feed { symbol: b }) => a == b,
+            (
+                ThumbTaskKind::Feed { symbol: a, .. },
+                ThumbTaskKind::Feed { symbol: b, .. },
+            ) => a == b,
             (ThumbTaskKind::Saved { .. }, ThumbTaskKind::Saved { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `self` (at `order`/`index`) supersedes an already queued task.
+    /// A newer feed generation (or Saved generation) retires every queued row
+    /// from the old generation; within one generation only the same row is
+    /// replaced so disjoint lazy batches of a feed never cancel each other.
+    fn supersedes(&self, order: u64, index: usize, older: &ThumbTask) -> bool {
+        if !self.same_stream(&older.kind) {
+            return false;
+        }
+        match (self, &older.kind) {
+            (
+                ThumbTaskKind::Feed { generation: new_gen, .. },
+                ThumbTaskKind::Feed { generation: old_gen, .. },
+            ) => {
+                if new_gen != old_gen {
+                    new_gen > old_gen
+                } else {
+                    older.index == index && older.order <= order
+                }
+            }
+            (ThumbTaskKind::Saved { seq: new_seq }, ThumbTaskKind::Saved { seq: old_seq }) => {
+                if new_seq != old_seq {
+                    new_seq > old_seq
+                } else {
+                    older.index == index && older.order <= order
+                }
+            }
             _ => false,
         }
     }
@@ -452,9 +635,16 @@ impl ThumbTaskKind {
 /// Deterministic-ish priority for a thumbnail task at execution time. This is
 /// re-checked before every network attempt (but cannot interrupt a request
 /// that is already in flight).
-fn thumb_task_relevant(kind: &ThumbTaskKind, focus: &DetailFocus, saved_current: u64) -> bool {
+fn thumb_task_relevant(
+    kind: &ThumbTaskKind,
+    focus: &DetailFocus,
+    saved_current: u64,
+    feed_art: &FeedArtworkState,
+) -> bool {
     match kind {
-        ThumbTaskKind::Feed { symbol } => thumb_feed_relevant(focus, symbol),
+        ThumbTaskKind::Feed { symbol, generation } => {
+            feed_art.is_current(symbol, *generation) && thumb_feed_relevant(focus, symbol)
+        }
         ThumbTaskKind::Saved { seq } => *seq == saved_current && focus.page == 2,
     }
 }
@@ -475,12 +665,16 @@ struct ThumbScheduler {
 }
 
 impl ThumbScheduler {
-    /// Queue one task. Older queued (not yet started) tasks for the same work
-    /// key are dropped, since the newer job supersedes them.
+    /// Queue one task. Older queued (not yet started) tasks are dropped only
+    /// when superseded: a newer generation retires the same stream's older
+    /// queued rows, while within one generation just the replaced row is
+    /// dropped. Disjoint batches of the same feed therefore all stay queued.
     fn enqueue(&mut self, task: ThumbTask) {
+        let order = task.order;
+        let index = task.index;
         let kind = task.kind.clone();
         self.queue
-            .retain(|queued| !(queued.kind.same_work(&kind) && queued.order < task.order));
+            .retain(|queued| !kind.supersedes(order, index, queued));
         self.queue.push(task);
     }
 
@@ -665,6 +859,7 @@ struct ThumbTaskRunner<'a> {
     story_images: &'a Shared<StoryImageIndex>,
     thumb_focus: &'a Shared<DetailFocus>,
     saved_seq: &'a Arc<AtomicU64>,
+    feed_art: &'a Shared<FeedArtworkState>,
     dirty: &'a Arc<AtomicBool>,
     weak: &'a slint::Weak<MainWindow>,
 }
@@ -675,8 +870,9 @@ impl ThumbTaskRunner<'_> {
             kind, index, mut item, ..
         } = task;
         let alive = || {
-            let focus = self.thumb_focus.lock().unwrap();
-            thumb_task_relevant(&kind, &focus, self.saved_seq.load(Ordering::SeqCst))
+            let focus = self.thumb_focus.lock().unwrap().clone();
+            let art = self.feed_art.lock().unwrap();
+            thumb_task_relevant(&kind, &focus, self.saved_seq.load(Ordering::SeqCst), &art)
         };
         if !alive() {
             return;
@@ -697,10 +893,14 @@ impl ThumbTaskRunner<'_> {
         let weak = self.weak.clone();
         let kind_ui = kind.clone();
         let saved_ui = self.saved_seq.clone();
+        let feed_art_ui = self.feed_art.clone();
         let _ = invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
             match kind_ui {
-                ThumbTaskKind::Feed { symbol } => {
+                ThumbTaskKind::Feed { symbol, generation } => {
+                    if !feed_art_ui.lock().unwrap().is_current(&symbol, generation) {
+                        return;
+                    }
                     if symbol.is_empty() {
                         if app.get_news_page() == 1 {
                             apply_story_thumb(&app.get_page_news(), index, &item);
@@ -1675,19 +1875,25 @@ fn show_symbol(
     app: &MainWindow,
     snapshots: &Shared<SnapshotCache>,
     quote_stats: &Shared<StatsCache>,
-    focus: &Shared<DetailFocus>,
+    news_ui: &NewsUi,
     tx: &Sender<Request>,
     symbol: &str,
 ) {
     let range = range_at(app.get_selected_range());
     {
-        let mut current = focus.lock().unwrap();
+        let mut current = news_ui.focus.lock().unwrap();
         current.symbol = symbol.to_owned();
         current.range = range;
         current.page = 0;
     }
     app.set_news_page(0);
+    // Business News is a separate full-page feed; leaving it for the ticker
+    // retires its lazy rows even when the tab/page switch bypasses
+    // `open_news_page`.
+    news_ui.feed_art.lock().unwrap().retire_business();
     if app.get_selected_symbol() != symbol {
+        // Ticker lazy rows belong to the selected symbol only.
+        news_ui.feed_art.lock().unwrap().retire_ticker_except(symbol);
         clear_chart(app);
         app.set_detail_news(ModelRc::default());
         app.set_detail_name("".into());
@@ -1840,7 +2046,7 @@ fn activate_tab(
     index: usize,
     snapshots: &Shared<SnapshotCache>,
     quote_stats: &Shared<StatsCache>,
-    focus: &Shared<DetailFocus>,
+    news_ui: &NewsUi,
     tx: &Sender<Request>,
 ) {
     let (active, tab) = {
@@ -1848,7 +2054,7 @@ fn activate_tab(
         let active = index.min(t.len().saturating_sub(1));
         (active, t.get(active).cloned().unwrap_or_default())
     };
-    show_symbol(app, snapshots, quote_stats, focus, tx, &tab.symbol);
+    show_symbol(app, snapshots, quote_stats, news_ui, tx, &tab.symbol);
     sync_tabs(app, tabs, active as i32);
     if tab.news_page == 0 {
         restore_news_scroll(app, tab.news_scroll);
@@ -1876,8 +2082,12 @@ fn open_news_page(
     app.set_news_page(page);
     // Publish the visible page so the thumbnail worker stops work for the
     // page the user just left (between item fetches; in-flight HTTP is not
-    // interrupted).
+    // interrupted). Update focus before retiring lazy rows so an in-flight
+    // response cannot republish pending rows after they are retired.
     news_ui.focus.lock().unwrap().page = page;
+    // Business News is always reloaded explicitly; retire its old lazy rows
+    // so stale work cannot become relevant again when the page is reopened.
+    news_ui.feed_art.lock().unwrap().retire_business();
     if page == 1 {
         app.set_page_news(ModelRc::default());
         // Reopening the page is an explicit refresh: bypass the cache.
@@ -2312,14 +2522,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     ));
     let saved_seq = Arc::new(AtomicU64::new(0));
     let order_seq = Arc::new(AtomicU64::new(0));
-    let pending_thumbs: Shared<Option<(String, Vec<NewsPrepared>)>> =
-        Arc::new(Mutex::new(None));
+    let feed_seq = Arc::new(AtomicU64::new(0));
+    let feed_art: Shared<FeedArtworkState> = Arc::new(Mutex::new(FeedArtworkState::default()));
     let news_ui = NewsUi {
         thumb_tx: thumb_tx.clone(),
         story_images: story_images.clone(),
         saved_seq: saved_seq.clone(),
         order_seq: order_seq.clone(),
         focus: focus.clone(),
+        feed_art: feed_art.clone(),
     };
     // One ThumbCache instance shared by the quote worker (warm seeding) and
     // the artwork worker; its in-memory directory index must not diverge.
@@ -2345,6 +2556,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let story_images_w = story_images.clone();
         let saved_seq_w = saved_seq.clone();
         let thumb_focus = focus.clone();
+        let feed_art_w = feed_art.clone();
         let article_images_path_w = article_images_path.clone();
         let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
         let dirty = Arc::new(AtomicBool::new(false));
@@ -2361,6 +2573,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let story_images_w = story_images_w.clone();
             let saved_seq_w = saved_seq_w.clone();
             let thumb_focus = thumb_focus.clone();
+            let feed_art_w = feed_art_w.clone();
             let article_images_path_w = article_images_path_w.clone();
             let dirty = dirty.clone();
             let client = thumb_client.clone();
@@ -2387,6 +2600,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         story_images: &story_images_w,
                         thumb_focus: &thumb_focus,
                         saved_seq: &saved_seq_w,
+                        feed_art: &feed_art_w,
                         dirty: &dirty,
                         weak: &weak,
                     }
@@ -2486,7 +2700,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     {
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tabs = tabs.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
@@ -2501,7 +2715,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 // on the new feed.
                 app.set_pending_news_scroll(-1.0);
             }
-            show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, symbol);
+            show_symbol(&app, &snapshots, &quote_stats, &news_ui, &tx, symbol);
             if from_search && app.get_detail_price().is_empty() {
                 app.set_detail_name(row.name);
                 app.set_detail_price(row.price);
@@ -2639,43 +2853,43 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         });
     }
     {
-        // Queue the next thumbnail batch for the visible feed when the
-        // user scrolls near its bottom; later stories resolve lazily
-        // instead of all up front.
+        // Queue lazy thumbnail batches for the visible story range (plus a
+        // small lookahead) whenever the feed reports its viewport: initial
+        // layout, resize/column changes, restored scroll and jumps included.
         let weak = app.as_weak();
-        let pending = pending_thumbs.clone();
+        let feed_art = feed_art.clone();
         let thumb_tx = thumb_tx.clone();
         let order_seq = order_seq.clone();
-        app.on_news_near_bottom(move || {
+        app.on_news_viewport(move |key, first, last| {
             let Some(app) = weak.upgrade() else { return };
             let wanted = match app.get_news_page() {
                 0 => app.get_selected_symbol().to_string(),
                 1 => String::new(),
                 _ => return,
             };
-            let mut slot = pending.lock().unwrap();
-            let Some((symbol, mut items)) = slot.take() else {
-                return;
-            };
-            if symbol != wanted {
-                *slot = Some((symbol, items));
+            if (wanted.is_empty() && app.get_news_page() == 0)
+                || key.as_str() != wanted
+                || first < 0
+                || last < first
+            {
                 return;
             }
-            let batch_len = items.len().min(THUMB_BATCH);
-            let rest = items.split_off(batch_len);
-            *slot = if rest.is_empty() {
-                None
-            } else {
-                Some((symbol.clone(), rest))
-            };
-            drop(slot);
-            thumb_tx
-                .send(ThumbJob::Feed {
-                    order: order_seq.fetch_add(1, Ordering::SeqCst) + 1,
-                    symbol,
-                    items,
-                })
-                .ok();
+            let batches = feed_art.lock().unwrap().take_for_viewport(
+                &wanted,
+                first as usize,
+                last as usize,
+                THUMB_BATCH,
+            );
+            for batch in batches {
+                thumb_tx
+                    .send(ThumbJob::Feed {
+                        order: order_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                        symbol: batch.symbol,
+                        generation: batch.generation,
+                        items: batch.items,
+                    })
+                    .ok();
+            }
         });
     }
     {
@@ -3134,7 +3348,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let pending_removal_list = pending_removal_list.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tabs = tabs.clone();
         let change_mode = change_mode.clone();
         let sort = sort.clone();
@@ -3167,7 +3381,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 let next = rows.row_data(previous_index.min(rows.row_count().saturating_sub(1)))
                     .map_or_else(String::new, |row| row.symbol.to_string());
                 update_active_tab(&app, &tabs, &next);
-                show_symbol(&app, &snapshots, &quote_stats, &focus, &tx, &next);
+                show_symbol(&app, &snapshots, &quote_stats, &news_ui, &tx, &next);
             }
             // Keep the membership dialog honest if it is still open behind the
             // confirmation (a global removal unchecks every list).
@@ -3199,7 +3413,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_open_symbol_in_new_tab(move |symbol| {
@@ -3210,7 +3424,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 t.push(TabState::new(symbol.to_string()));
                 t.len() - 1
             };
-            activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
+            activate_tab(
+                &app, &tabs, active, &snapshots, &quote_stats, &news_ui, &tx,
+            );
         });
     }
 
@@ -3220,13 +3436,15 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_tab_selected(move |i| {
             let app = weak.unwrap();
             save_active_tab(&app, &tabs);
-            activate_tab(&app, &tabs, i.max(0) as usize, &snapshots, &quote_stats, &focus, &tx);
+            activate_tab(
+                &app, &tabs, i.max(0) as usize, &snapshots, &quote_stats, &news_ui, &tx,
+            );
         });
     }
 
@@ -3234,7 +3452,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_new_tab_opened(move || {
@@ -3245,7 +3463,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 t.push(TabState::default());
                 t.len() - 1
             };
-            activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
+            activate_tab(
+                &app, &tabs, active, &snapshots, &quote_stats, &news_ui, &tx,
+            );
         });
     }
 
@@ -3253,7 +3473,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_tab_closed(move |i| {
@@ -3265,7 +3485,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if tabs.lock().unwrap().len() <= 1 {
                 // Never close the last tab: it becomes an empty one.
                 tabs.lock().unwrap()[0] = TabState::default();
-                activate_tab(&app, &tabs, 0, &snapshots, &quote_stats, &focus, &tx);
+                activate_tab(
+                    &app, &tabs, 0, &snapshots, &quote_stats, &news_ui, &tx,
+                );
                 return;
             }
             let previous_active = app.get_active_tab().max(0) as usize;
@@ -3278,7 +3500,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 (active, idx == previous_active)
             };
             if closed_active {
-                activate_tab(&app, &tabs, active, &snapshots, &quote_stats, &focus, &tx);
+                activate_tab(
+                    &app, &tabs, active, &snapshots, &quote_stats, &news_ui, &tx,
+                );
             } else {
                 // The displayed tab did not change; only its index did.
                 sync_tabs(&app, &tabs, active as i32);
@@ -3290,7 +3514,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let tabs = tabs.clone();
         let snapshots = snapshots.clone();
         let quote_stats = quote_stats.clone();
-        let focus = focus.clone();
+        let news_ui = news_ui.clone();
         let tx = tx.clone();
         let weak = app.as_weak();
         app.on_tab_cycle_requested(move |backward| {
@@ -3303,7 +3527,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let step = if backward { -1 } else { 1 };
             let next = ((active as i32 + step + len as i32) % len as i32) as usize;
             save_active_tab(&app, &tabs);
-            activate_tab(&app, &tabs, next, &snapshots, &quote_stats, &focus, &tx);
+            activate_tab(
+                &app, &tabs, next, &snapshots, &quote_stats, &news_ui, &tx,
+            );
         });
     }
 
@@ -3709,7 +3935,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let story_images_qw = story_images.clone();
     let thumb_cache_qw = thumb_cache.clone();
     let order_seq_qw = order_seq.clone();
-    let pending_thumbs_qw = pending_thumbs.clone();
+    let feed_seq_qw = feed_seq.clone();
+    let feed_art_qw = feed_art.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         let mut news_cache = NewsCache::default();
@@ -3729,6 +3956,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // if selection changed while this request was queued.
                         let selected = focus_w.lock().unwrap().symbol.clone();
                         let symbols = refresh_symbols_with_selected(symbols, &selected);
+                        client.set_protected_symbols(&protected_symbols(&store_w, &selected));
                         let (snaps, _failed) = match client.fetch_snapshots(&symbols) {
                             Ok(fetched) => fetched,
                             // A network failure says nothing about the market
@@ -3914,6 +4142,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // keeps the selected preview current); fetch once otherwise.
                         let mut quote = snapshots_w.lock().unwrap().get(&symbol).cloned();
                         if quote.is_none() {
+                            client.set_protected_symbols(&protected_symbols(&store_w, &symbol));
                             if let Ok((quotes, _)) =
                                 client.fetch_snapshots(std::slice::from_ref(&symbol))
                             {
@@ -3975,6 +4204,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             continue;
                         }
                         if !snapshots_w.lock().unwrap().contains_key(&symbol) {
+                            client.set_protected_symbols(&protected_symbols(&store_w, &symbol));
                             if let Ok((quotes, _)) =
                                 client.fetch_snapshots(std::slice::from_ref(&symbol))
                             {
@@ -4007,7 +4237,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                     }
                     Request::News { symbol, force } => {
                         let business = symbol.is_empty();
-                        if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                        // Ticker news is only relevant while its symbol is
+                        // selected; Business News only while page 1 is shown.
+                        if !thumb_feed_relevant(&focus_w.lock().unwrap(), &symbol) {
                             continue;
                         }
                         // Explicit refreshes drop the cached feed; otherwise a
@@ -4042,7 +4274,10 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 items
                             }
                         };
-                        if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
+                        // Drop a response whose feed was left (or whose page
+                        // changed) while the request was in flight; it must not
+                        // publish pending/lazy state for another feed.
+                        if !thumb_feed_relevant(&focus_w.lock().unwrap(), &symbol) {
                             continue;
                         }
                         let mut prepared: Vec<NewsPrepared> = items
@@ -4072,13 +4307,44 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // early saves and persist the bounded index.
                         remember_news_images(&story_images_qw, &prepared);
 
+                        // Publish this feed generation and its lazy rows
+                        // before the UI model changes, so the viewport report
+                        // triggered by the new model finds its own pending
+                        // batch ready. Check focus and publish under the same
+                        // locks the artwork runner uses, so a response for a
+                        // feed that was just left cannot republish stale
+                        // pending rows after retirement. A newer refresh
+                        // replaces the old owner.
+                        let generation = feed_seq_qw.fetch_add(1, Ordering::SeqCst) + 1;
+                        let total_rows = prepared.len();
+                        // The model gets the whole feed; `prepared` keeps only
+                        // the eagerly seeded/resolved initial batch.
+                        let ui_items = prepared.clone();
+                        let pending = if total_rows > THUMB_BATCH {
+                            prepared.split_off(THUMB_BATCH)
+                        } else {
+                            Vec::new()
+                        };
+                        {
+                            let focus = focus_w.lock().unwrap();
+                            let mut feed_art = feed_art_qw.lock().unwrap();
+                            if !thumb_feed_relevant(&focus, &symbol) {
+                                continue;
+                            }
+                            feed_art.publish_feed(&symbol, generation, total_rows, pending);
+                        }
+
                         // Text first (never waits on thumbnails)...
                         let weak = weak.clone();
-                        let ui_items = prepared.clone();
                         let ui_symbol = symbol.clone();
+                        let feed_art_ui = feed_art_qw.clone();
                         let _ = invoke_from_event_loop(move || {
                             let app = weak.unwrap();
-                            // Ignore a late response for a symbol no longer shown.
+                            // Ignore a stale refresh for a feed generation that
+                            // was already superseded before this ran.
+                            if !feed_art_ui.lock().unwrap().is_current(&ui_symbol, generation) {
+                                return;
+                            }
                             if business && app.get_news_page() == 1 {
                                 let items = ui_items.iter().map(into_news_item).collect::<Vec<_>>();
                                 app.set_page_news(ModelRc::new(VecModel::from(items)));
@@ -4092,23 +4358,14 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         // still have none, in the background and in place
                         // (bounded concurrency, stale results dropped).
                         // Seeded rows are not queued; rows past the batch
-                        // wait in the pending slot for a scroll near the
-                        // bottom instead of fetching/decoding up front.
-                        let pending = if prepared.len() > THUMB_BATCH {
-                            prepared.split_off(THUMB_BATCH)
-                        } else {
-                            Vec::new()
-                        };
-                        *pending_thumbs_qw.lock().unwrap() = if pending.is_empty() {
-                            None
-                        } else {
-                            Some((symbol.clone(), pending))
-                        };
+                        // wait in the generation's pending owner for viewport
+                        // scheduling instead of fetching/decoding up front.
                         if needs_thumbs {
                             thumb_tx_w
                                 .send(ThumbJob::Feed {
                                     order: order_seq_qw.fetch_add(1, Ordering::SeqCst) + 1,
                                     symbol,
+                                    generation,
                                     items: prepared,
                                 })
                                 .ok();
@@ -5275,42 +5532,88 @@ mod tests {
         }
     }
 
+    fn prepared_at(index: usize) -> NewsPrepared {
+        let mut item = prepared_news(&format!("https://example.com/{index}"), None);
+        item.model_index = index;
+        item
+    }
+
+    fn pending_feed(start: usize, total: usize) -> Vec<NewsPrepared> {
+        (start..total).map(prepared_at).collect()
+    }
+
+    fn batch_indices(batch: &[ScheduledFeedBatch]) -> Vec<usize> {
+        batch
+            .iter()
+            .flat_map(|job| job.items.iter().map(|item| item.model_index))
+            .collect()
+    }
+
     #[test]
-    fn coalesce_thumb_jobs_keeps_each_key_and_serves_latest_first() {
-        let feed = |order: u64, symbol: &str| ThumbJob::Feed {
+    fn coalesce_thumb_jobs_preserves_disjoint_same_feed_batches_and_drops_stale_generations() {
+        let feed = |order: u64, symbol: &str, generation: u64, index: usize| ThumbJob::Feed {
             order,
             symbol: symbol.into(),
-            items: vec![prepared_news("https://example.com/a", None)],
+            generation,
+            items: vec![prepared_at(index)],
         };
-        // A Business job queued after a ticker feed keeps the ticker job
-        // (needed when returning to the ticker feed), and the newest job runs
-        // first.
-        let batch = coalesce_thumb_jobs(vec![feed(1, "AAPL"), feed(2, ""), feed(3, "AAPL")]);
+        // Two disjoint batches of the same current feed generation coexist,
+        // while older generations of the same feed are dropped. Business is
+        // an independent key and survives. Newest work is served first.
+        let batch = coalesce_thumb_jobs(vec![
+            feed(1, "AAPL", 10, 0),
+            feed(2, "AAPL", 10, 12),
+            feed(3, "AAPL", 9, 24),
+            feed(4, "", 5, 0),
+            feed(6, "", 4, 12),
+        ]);
         assert_eq!(
             batch.iter().map(ThumbJob::order).collect::<Vec<_>>(),
-            vec![3, 2]
+            vec![4, 2, 1]
         );
-        match &batch[0] {
-            ThumbJob::Feed { symbol, .. } => assert_eq!(symbol, "AAPL", "newest ticker job kept"),
-            ThumbJob::Saved { .. } => panic!("expected ticker feed first"),
-        }
-        match &batch[1] {
-            ThumbJob::Feed { symbol, .. } => assert_eq!(symbol, "", "Business job survives"),
-            ThumbJob::Saved { .. } => panic!("expected Business feed"),
-        }
+        let bytes = batch
+            .iter()
+            .filter_map(|job| match job {
+                ThumbJob::Feed {
+                    symbol,
+                    generation,
+                    items,
+                    ..
+                } if symbol == "AAPL" => Some((*generation, items[0].model_index)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bytes, vec![(10, 12), (10, 0)]);
+        assert!(matches!(
+            &batch[0],
+            ThumbJob::Feed { symbol, generation: 5, .. } if symbol.is_empty()
+        ));
+        assert!(
+            !batch.iter().any(|job| matches!(
+                job,
+                ThumbJob::Feed { generation: 9 | 4, .. }
+            )),
+            "older feed generations are stale"
+        );
 
-        // A newer Saved job is not starved by an older Feed job.
-        let saved = ThumbJob::Saved {
-            seq: 1,
-            order: 4,
+        // A newer Saved job is not starved by an older Feed job; an older
+        // Saved generation is dropped.
+        let saved_new = ThumbJob::Saved {
+            seq: 2,
+            order: 8,
             items: vec![],
         };
-        let batch = coalesce_thumb_jobs(vec![saved, feed(2, "AAPL")]);
+        let saved_old = ThumbJob::Saved {
+            seq: 1,
+            order: 7,
+            items: vec![],
+        };
+        let batch = coalesce_thumb_jobs(vec![saved_old, feed(2, "AAPL", 10, 0), saved_new]);
         assert_eq!(
             batch.iter().map(ThumbJob::order).collect::<Vec<_>>(),
-            vec![4, 2]
+            vec![8, 2]
         );
-        assert!(matches!(batch[0], ThumbJob::Saved { .. }));
+        assert!(matches!(batch[0], ThumbJob::Saved { seq: 2, .. }));
         assert!(matches!(batch[1], ThumbJob::Feed { .. }));
     }
 
@@ -5335,11 +5638,12 @@ mod tests {
         assert!(thumb_feed_relevant(&focus, "AAPL"));
     }
 
-    fn thumb_task(order: u64, symbol: &str, index: usize) -> ThumbTask {
+    fn thumb_task(order: u64, symbol: &str, generation: u64, index: usize) -> ThumbTask {
         ThumbTask {
             order,
             kind: ThumbTaskKind::Feed {
                 symbol: symbol.into(),
+                generation,
             },
             index,
             item: prepared_news(&format!("https://example.com/{symbol}/{index}"), None),
@@ -5350,7 +5654,7 @@ mod tests {
     fn thumb_scheduler_reserves_a_worker_for_the_newest_ticker_job() {
         let mut sched = ThumbScheduler::default();
         for index in 0..5 {
-            sched.enqueue(thumb_task(10, "AAPL", index));
+            sched.enqueue(thumb_task(10, "AAPL", 1, index));
         }
         // The old job fills the per-order cap; no fourth old item starts.
         for _ in 0..THUMB_CONCURRENCY {
@@ -5364,10 +5668,10 @@ mod tests {
         // A symbol switch queues the newest ticker job; it starts immediately
         // on the reserved worker even though the old job's requests are still
         // in flight.
-        sched.enqueue(thumb_task(11, "NVDA", 0));
+        sched.enqueue(thumb_task(11, "NVDA", 2, 0));
         let newest = sched.take_next().expect("reserved slot serves newest job");
         assert_eq!(newest.order, 11);
-        assert!(matches!(newest.kind, ThumbTaskKind::Feed { ref symbol } if symbol == "NVDA"));
+        assert!(matches!(newest.kind, ThumbTaskKind::Feed { ref symbol, .. } if symbol == "NVDA"));
 
         // When one old request returns, the old job resumes and its cap still
         // bounds its parallelism.
@@ -5387,22 +5691,54 @@ mod tests {
     }
 
     #[test]
-    fn thumb_scheduler_newer_job_replaces_only_queued_same_key_work() {
+    fn thumb_scheduler_keeps_disjoint_same_feed_batches_and_replaces_old_generations() {
         let mut sched = ThumbScheduler::default();
-        sched.enqueue(thumb_task(1, "AAPL", 0));
-        sched.enqueue(thumb_task(1, "AAPL", 1));
-        sched.enqueue(thumb_task(1, "", 0)); // Business job from the same burst
-        sched.enqueue(thumb_task(2, "AAPL", 0)); // newer ticker job
+        sched.enqueue(thumb_task(1, "AAPL", 10, 0));
+        sched.enqueue(thumb_task(1, "AAPL", 10, 1));
+        sched.enqueue(thumb_task(1, "", 5, 0)); // Business job from the same burst
+        sched.enqueue(thumb_task(2, "AAPL", 10, 12)); // next lazy batch, same generation
+        assert_eq!(sched.queue.len(), 4, "same-feed disjoint rows stay queued");
 
-        let first = sched.take_next().expect("newest ticker");
-        assert_eq!((first.order, first.index), (2, 0));
-        let second = sched.take_next().expect("Business job is preserved");
-        assert_eq!(second.order, 1);
+        // Within one generation a repeated row replaces only itself.
+        sched.enqueue(thumb_task(3, "AAPL", 10, 12));
+        assert_eq!(
+            sched
+                .queue
+                .iter()
+                .filter(|task| {
+                    matches!(&task.kind, ThumbTaskKind::Feed { symbol, generation: 10 } if symbol == "AAPL")
+                        && task.index == 12
+                })
+                .count(),
+            1,
+            "only the replaced row is dropped"
+        );
+        assert_eq!(sched.queue.len(), 4);
+
+        // A newer feed generation retires all queued rows from the older
+        // generation of that symbol, but leaves Business and other streams.
+        sched.enqueue(thumb_task(4, "AAPL", 11, 0));
+        let first = sched.take_next().expect("newest ticker generation");
+        assert_eq!((first.order, first.index), (4, 0));
         assert!(
-            matches!(second.kind, ThumbTaskKind::Feed { ref symbol } if symbol.is_empty()),
+            matches!(first.kind, ThumbTaskKind::Feed { generation: 11, .. }),
+            "stale generation never starts"
+        );
+        let mut remaining = Vec::new();
+        while let Some(task) = sched.take_next() {
+            remaining.push((task.order, task.index, task.kind.clone()));
+        }
+        assert!(
+            remaining.iter().all(|(_, _, kind)| !matches!(kind, ThumbTaskKind::Feed { generation: 10, .. })),
+            "older AAPL generation rows were superseded: {remaining:?}"
+        );
+        assert!(
+            remaining.iter().any(|(_, _, kind)| matches!(
+                kind,
+                ThumbTaskKind::Feed { symbol, generation: 5 } if symbol.is_empty()
+            )),
             "Business work is a separate key"
         );
-        assert!(sched.queue.is_empty(), "older queued AAPL tasks were superseded");
     }
 
     #[test]
@@ -5419,6 +5755,7 @@ mod tests {
         let job = ThumbJob::Feed {
             order: 5,
             symbol: "AAPL".into(),
+            generation: 7,
             items,
         };
         let tasks = job.into_tasks();
@@ -5429,35 +5766,209 @@ mod tests {
             "seeded row 1 is skipped without shifting the remaining row indices"
         );
         assert!(tasks.iter().all(|task| task.order == 5));
+        assert!(tasks.iter().all(|task| matches!(
+            task.kind,
+            ThumbTaskKind::Feed { generation: 7, .. }
+        )));
     }
 
     #[test]
-    fn thumb_scheduler_task_relevance_tracks_focus_and_saved_generation() {
+    fn thumb_scheduler_task_relevance_tracks_focus_feed_owner_and_saved_generation() {
+        let mut art = FeedArtworkState::default();
+        art.publish_feed("AAPL", 7, 20, pending_feed(12, 20));
+        art.publish_feed("", 6, 20, pending_feed(12, 20));
         let saved = ThumbTaskKind::Saved { seq: 7 };
         let mut focus = DetailFocus {
             symbol: "AAPL".into(),
             range: ChartRange::D1,
             page: 2,
         };
-        assert!(thumb_task_relevant(&saved, &focus, 7));
-        assert!(!thumb_task_relevant(&saved, &focus, 8), "page generation changed");
+        assert!(thumb_task_relevant(&saved, &focus, 7, &art));
+        assert!(!thumb_task_relevant(&saved, &focus, 8, &art), "page generation changed");
         focus.page = 0;
-        assert!(!thumb_task_relevant(&saved, &focus, 7), "Saved page left");
+        assert!(!thumb_task_relevant(&saved, &focus, 7, &art), "Saved page left");
 
         let ticker = ThumbTaskKind::Feed {
             symbol: "AAPL".into(),
+            generation: 7,
         };
-        assert!(thumb_task_relevant(&ticker, &focus, 7), "ticker work kept for return");
+        assert!(thumb_task_relevant(&ticker, &focus, 7, &art), "ticker work kept for return");
         assert!(
-            !thumb_task_relevant(&ThumbTaskKind::Feed { symbol: "NVDA".into() }, &focus, 7),
-            "stale ticker task is skipped"
+            !thumb_task_relevant(
+                &ThumbTaskKind::Feed {
+                    symbol: "AAPL".into(),
+                    generation: 6,
+                },
+                &focus,
+                7,
+                &art,
+            ),
+            "old feed generation is stale even for the selected symbol"
         );
+        assert!(
+            !thumb_task_relevant(
+                &ThumbTaskKind::Feed {
+                    symbol: "NVDA".into(),
+                    generation: 7,
+                },
+                &focus,
+                7,
+                &art,
+            ),
+            "feed with no current owner/ticker mismatch is skipped"
+        );
+        focus.symbol = "NVDA".into();
+        assert!(
+            !thumb_task_relevant(&ticker, &focus, 7, &art),
+            "retired ticker feed stays irrelevant even if selected"
+        );
+        focus.symbol = "AAPL".into();
         focus.page = 1;
         assert!(thumb_task_relevant(
-            &ThumbTaskKind::Feed { symbol: String::new() },
+            &ThumbTaskKind::Feed {
+                symbol: String::new(),
+                generation: 6,
+            },
             &focus,
-            7
+            7,
+            &art,
         ));
+        assert!(
+            !thumb_task_relevant(
+                &ThumbTaskKind::Feed {
+                    symbol: String::new(),
+                    generation: 5,
+                },
+                &focus,
+                7,
+                &art,
+            ),
+            "superseded Business generation is skipped"
+        );
+        focus.page = 2;
+        assert!(!thumb_task_relevant(
+            &ThumbTaskKind::Feed {
+                symbol: String::new(),
+                generation: 6,
+            },
+            &focus,
+            7,
+            &art,
+        ));
+    }
+
+    #[test]
+    fn feed_artwork_viewport_batches_cover_visible_stories_and_large_viewports() {
+        let mut art = FeedArtworkState::default();
+        art.publish_feed("AAPL", 5, 30, pending_feed(THUMB_BATCH, 30));
+        // 1-column viewport showing 0..11 reaches the next pending row within
+        // the lookahead; one full batch is queued, not every remaining row.
+        let first = art.take_for_viewport("AAPL", 0, 11, THUMB_BATCH);
+        assert_eq!(batch_indices(&first), (12..24).collect::<Vec<_>>());
+        assert_eq!(first[0].symbol, "AAPL");
+        assert_eq!(first[0].generation, 5);
+        assert!(
+            art.take_for_viewport("AAPL", 0, 11, THUMB_BATCH).is_empty(),
+            "same viewport does not reschedule already queued rows"
+        );
+
+        // 2/3-column grids report story indices, not row indices: stories
+        // 0..19 in a 3-column layout only reach story 20 + ahead 4 => pending
+        // starts at 24, so nothing runs until the visible range reaches it.
+        assert!(
+            art.take_for_viewport("AAPL", 0, 19, THUMB_BATCH).is_empty(),
+            "rows below the lookahead stay lazy"
+        );
+        assert!(
+            art.take_for_viewport("AAPL", 30, 40, THUMB_BATCH).is_empty(),
+            "a stale viewport beyond the feed does not drain pending rows"
+        );
+        let tail = art.take_for_viewport("AAPL", 0, 20, THUMB_BATCH);
+        assert_eq!(batch_indices(&tail), (24..30).collect::<Vec<_>>());
+        assert!(art.take_for_viewport("AAPL", 0, 29, THUMB_BATCH).is_empty());
+
+        // A viewport spanning more than one batch schedules every visible
+        // batch in bounded jobs.
+        let mut wide = FeedArtworkState::default();
+        wide.publish_feed("AAPL", 6, 30, pending_feed(THUMB_BATCH, 30));
+        let all = wide.take_for_viewport("AAPL", 0, 29, THUMB_BATCH);
+        assert_eq!(all.len(), 2);
+        assert_eq!(batch_indices(&all), (12..30).collect::<Vec<_>>());
+        assert!(all.iter().all(|batch| batch.items.len() <= THUMB_BATCH));
+    }
+
+    #[test]
+    fn feed_artwork_viewport_jump_does_not_drain_skipped_rows() {
+        let mut art = FeedArtworkState::default();
+        art.publish_feed("AAPL", 9, 60, pending_feed(THUMB_BATCH, 60));
+        let jump = art.take_for_viewport("AAPL", 40, 42, THUMB_BATCH);
+        assert_eq!(
+            batch_indices(&jump),
+            (40..52).collect::<Vec<_>>(),
+            "a jump loads visible rows and nearby lookahead, not rows 12..39"
+        );
+        assert_eq!(art.feeds["AAPL"].items.len(), 60 - THUMB_BATCH - 12);
+        assert!(art.feeds["AAPL"].items.iter().any(|item| item.model_index == 12));
+        assert!(art.feeds["AAPL"].items.iter().any(|item| item.model_index == 39));
+        assert!(art
+            .take_for_viewport("AAPL", 40, 42, THUMB_BATCH)
+            .is_empty());
+
+        // Scrolling back up services the newly visible skipped rows on demand.
+        let back = art.take_for_viewport("AAPL", 20, 22, THUMB_BATCH);
+        assert_eq!(batch_indices(&back), (20..32).collect::<Vec<_>>());
+        assert!(art.feeds["AAPL"].items.iter().any(|item| item.model_index == 12));
+        let top = art.take_for_viewport("AAPL", 0, 11, THUMB_BATCH);
+        assert_eq!(
+            batch_indices(&top),
+            (12..20).collect::<Vec<_>>(),
+            "pending rows at the top resolve when they actually enter view"
+        );
+    }
+
+    #[test]
+    fn feed_artwork_ownership_isolation_and_generation_replacement() {
+        let mut art = FeedArtworkState::default();
+        art.publish_feed("AAPL", 1, 30, pending_feed(THUMB_BATCH, 30));
+        art.publish_feed("", 2, 30, pending_feed(THUMB_BATCH, 30));
+
+        // A Business viewport consumes only the Business owner's pending rows.
+        let business = art.take_for_viewport("", 0, 11, THUMB_BATCH);
+        assert_eq!(batch_indices(&business), (12..24).collect::<Vec<_>>());
+        assert_eq!((business[0].symbol.as_str(), business[0].generation), ("", 2));
+        assert_eq!(
+            art.feeds["AAPL"].items.len(),
+            30 - THUMB_BATCH,
+            "ticker pending rows are untouched by the Business viewport"
+        );
+
+        // A newer Business publication owns new generation/pending state.
+        art.publish_feed("", 3, 40, pending_feed(THUMB_BATCH, 40));
+        assert_eq!(art.current_generation(""), Some(3));
+        assert_eq!(art.feeds[""].items.len(), 40 - THUMB_BATCH);
+        assert!(!art.is_current("", 2));
+        let refreshed = art.take_for_viewport("", 0, 11, THUMB_BATCH);
+        assert_eq!(refreshed[0].generation, 3);
+
+        // Publishing a ticker retires other ticker feeds but preserves the
+        // Business owner, which is a separate page/feed key.
+        art.publish_feed("NVDA", 4, 20, pending_feed(THUMB_BATCH, 20));
+        assert_eq!(art.current_generation("AAPL"), None);
+        assert_eq!(art.current_generation(""), Some(3));
+        assert_eq!(art.current_generation("NVDA"), Some(4));
+        assert!(art.take_for_viewport("AAPL", 0, 29, THUMB_BATCH).is_empty());
+
+        art.publish_feed("MSFT", 5, 20, pending_feed(THUMB_BATCH, 20));
+        assert_eq!(art.current_generation("NVDA"), None);
+        assert_eq!(art.current_generation("MSFT"), Some(5));
+        assert_eq!(art.current_generation(""), Some(3));
+
+        art.retire_ticker_except("MSFT");
+        assert_eq!(art.current_generation("MSFT"), Some(5));
+        assert_eq!(art.current_generation(""), Some(3));
+        art.retire_business();
+        assert_eq!(art.current_generation(""), None);
+        assert_eq!(art.current_generation("MSFT"), Some(5));
     }
 
     #[test]
