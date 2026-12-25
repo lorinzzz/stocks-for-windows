@@ -117,7 +117,6 @@ component NewsCard inherits Rectangle {
 
     background: Theme.elevated-card;
     border-radius: 12px;
-    height: card-layout.preferred-height;
 
     // Whole-card click target first so the action controls declared later
     // sit above it and do not open the story when clicked.
@@ -136,6 +135,7 @@ component NewsCard inherits Rectangle {
         spacing: 8px;
 
         HorizontalLayout {
+            vertical-stretch: 1;
             spacing: 14px;
             cross-axis-alignment: start;
 
@@ -383,6 +383,13 @@ component NewsDivider inherits Rectangle {
     callback committed();
 
     height: 6px;
+    // Drag range derived from pixel floors: the news feed keeps at least
+    // 90px and the chart at least 140px of the split region, so the divider
+    // can travel most of the pane instead of a narrow band around 40%.
+    private property <float> min-share:
+        (90px / max(1px, root.split-space)).clamp(0.08, 0.35);
+    private property <float> max-share: max(root.min-share,
+        (1.0 - 140px / max(1px, root.split-space)).clamp(0.5, 0.85));
     private property <length> press-y: 0px;
     private property <length> start-space: 300px;
     private property <float> start-share: 0.4;
@@ -406,12 +413,12 @@ component NewsDivider inherits Rectangle {
                 root.start-space = root.split-space;
                 root.start-share = root.share;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                // A small range on purpose: the graph/news balance is a fine
-                // adjustment, not a full collapse. Mirrors ViewState 0.35..0.45.
+                // Drag 1:1 with the pointer, bounded by the pixel floors
+                // above (chart >=140px, news >=90px of the split region).
                 root.share = (root.start-share
                     - (self.absolute-position.y + self.mouse-y - root.press-y)
                         / max(1px, root.start-space))
-                    .clamp(0.35, 0.45);
+                    .clamp(root.min-share, root.max-share);
             } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                 && root.dragging) {
                 root.dragging = false;
@@ -462,7 +469,8 @@ export component DetailPane inherits Rectangle {
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
-    // Graph/news split, persisted by the app shell (0.35..0.45).
+    // Graph/news split, persisted by the app shell; the divider clamps it
+    // by pixel floors (chart >=140px, news >=90px) rather than a narrow band.
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
     // Per-tab news scroll. `pending-news-scroll` holds a positive offset that

@@ -17,11 +17,11 @@ pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 460.0;
 pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
-// The News feed's share of the chart/news split: a deliberately narrow range
-// around the 0.4 default. The pair is sized by the window, so the two panes
-// scale together rather than having fixed pixel floors.
-pub(crate) const MIN_NEWS_SHARE: f32 = 0.35;
-pub(crate) const MAX_NEWS_SHARE: f32 = 0.45;
+// The News feed's share of the chart/news split: broad persisted bounds
+// around the 0.4 default. The divider applies tighter pixel-floor clamps
+// (chart >=140px, news >=90px of the split region) while dragging.
+pub(crate) const MIN_NEWS_SHARE: f32 = 0.15;
+pub(crate) const MAX_NEWS_SHARE: f32 = 0.75;
 pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;
 
 /// One tab's view context. Market data and the chart range stay shared; the

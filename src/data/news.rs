@@ -45,8 +45,11 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 
 const FEED_ENDPOINT: &str = "https://feeds.finance.yahoo.com/rss/2.0/headline";
 
-/// Mirrors the macOS Stocks news card: at most five headlines per symbol.
-const MAX_ITEMS: usize = 5;
+/// Headlines kept per feed. The RSS snapshots are finite (Yahoo ticker
+/// feeds carry ~20 items, CNBC carries 30) and have no pagination, so keep
+/// everything available up to this cap; the grid scrolls through older
+/// stories instead of ending after the first few.
+const MAX_ITEMS: usize = 30;
 
 /// Short request budget so a dead feed never stalls the UI for long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -119,7 +122,7 @@ pub struct NewsItem {
 
 /// Fetch the latest headlines for `symbol` from Yahoo's public RSS feed.
 ///
-/// Returns at most five items. An invalid symbol (anything outside
+/// Returns at most `MAX_ITEMS` items. An invalid symbol (anything outside
 /// `[A-Za-z0-9.^-]`) short-circuits to an empty `Vec` without a request; any
 /// network/HTTP/parse failure also degrades to an empty `Vec`.
 pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str) -> Vec<NewsItem> {
@@ -1567,9 +1570,9 @@ mod tests {
     }
 
     #[test]
-    fn caps_at_five_items() {
+    fn caps_at_max_items() {
         let mut xml = String::from("<rss><channel>");
-        for i in 0..7 {
+        for i in 0..(MAX_ITEMS + 5) {
             xml.push_str(&format!(
                 "<item><title>Headline {i}</title><link>https://example.com/{i}</link></item>"
             ));
@@ -1579,7 +1582,7 @@ mod tests {
         let items = parse_feed(&xml, fixed_now());
         assert_eq!(items.len(), MAX_ITEMS);
         assert_eq!(items[0].title, "Headline 0");
-        assert_eq!(items[4].title, "Headline 4");
+        assert_eq!(items[MAX_ITEMS - 1].title, format!("Headline {}", MAX_ITEMS - 1));
     }
 
     #[test]
@@ -1726,9 +1729,9 @@ mod tests {
 
     #[test]
     fn parses_images_when_feed_provides_them() {
-        // The fixture has six items; parse_feed keeps the first five.
+        // The fixture has six items; all are below the cap and kept.
         let items = parse_feed(IMAGE_FIXTURE, fixed_now());
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
 
         assert_eq!(
             items[0].image.as_deref(),
