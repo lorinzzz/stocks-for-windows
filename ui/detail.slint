@@ -248,6 +248,9 @@ export component NewsFeed inherits Flickable {
     in property <length> feed-min-height: 90px;
     callback opened(string, string, string);
     callback action(string, string, string, bool);
+    // Fired on scroll near the bottom so the shell can queue the next
+    // thumbnail batch instead of resolving every story up front.
+    callback near-bottom();
 
     // Apple Stocks lays ticker/business news out as an adaptive grid, not a
     // single-column list: one column in a narrow pane (the full-width card
@@ -262,6 +265,13 @@ export component NewsFeed inherits Flickable {
         : root.columns == 2 ? 112px : 140px;
     private property <int> row-count: root.news.length == 0 ? 0
         : (root.news.length + root.columns - 1) / root.columns;
+
+    changed content-y => {
+        if (root.content-height > root.height
+            && root.content-y <= -(root.content-height - root.height - 800px)) {
+            root.near-bottom();
+        }
+    }
 
     min-height: root.feed-min-height;
     preferred-height: root.feed-preferred-height;
@@ -466,6 +476,7 @@ export component DetailPane inherits Rectangle {
     in property <length> feed-width;
     callback range-selected(int);
     callback news-opened(string, string, string);   // url, title, publisher
+    callback news-near-bottom();
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
@@ -1090,6 +1101,7 @@ export component DetailPane inherits Rectangle {
             feed-width: root.feed-width;
             news: root.news;
             opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+            near-bottom => { root.news-near-bottom(); }
             action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
         }
     }

@@ -203,6 +203,10 @@ struct NewsPrepared {
     url: String,
     image_url: Option<String>,
     image_path: Option<PathBuf>,
+    /// Row in the feed/page model this item applies to. Thumbnail batches
+    /// sent later (lazy loading past the first batch) keep their original
+    /// indices instead of restarting at zero.
+    model_index: usize,
 }
 
 /// Thumbnail download job handed to the dedicated thumbnail worker, so slow
@@ -227,6 +231,10 @@ enum ThumbJob {
 
 /// Bounded concurrency for artwork/metadata work of one job order.
 const THUMB_CONCURRENCY: usize = 3;
+/// Stories whose artwork is resolved up front per feed load; the rest are
+/// queued in batches as the user scrolls near the bottom, so a 30-story
+/// feed does not fetch/decode every image before it is seen.
+const THUMB_BATCH: usize = 12;
 /// Fixed artwork worker pool. The extra slot beyond `THUMB_CONCURRENCY` is
 /// reserved for newer work: when the user switches symbols, the newest ticker
 /// job can start while an older job's blocking requests are still returning.
@@ -375,25 +383,23 @@ impl ThumbJob {
         match self {
             ThumbJob::Feed { order, symbol, items } => items
                 .into_iter()
-                .enumerate()
-                .filter(|(_, item)| item.image_path.is_none())
-                .map(|(index, item)| ThumbTask {
+                .filter(|item| item.image_path.is_none())
+                .map(|item| ThumbTask {
                     order,
                     kind: ThumbTaskKind::Feed {
                         symbol: symbol.clone(),
                     },
-                    index,
+                    index: item.model_index,
                     item,
                 })
                 .collect(),
             ThumbJob::Saved { seq, order, items } => items
                 .into_iter()
-                .enumerate()
-                .filter(|(_, item)| item.image_path.is_none())
-                .map(|(index, item)| ThumbTask {
+                .filter(|item| item.image_path.is_none())
+                .map(|item| ThumbTask {
                     order,
                     kind: ThumbTaskKind::Saved { seq },
-                    index,
+                    index: item.model_index,
                     item,
                 })
                 .collect(),
@@ -1485,17 +1491,21 @@ fn remember_news_images(story_images: &Shared<StoryImageIndex>, items: &[NewsPre
     }
 }
 
-/// Seed already-known artwork on a prepared feed before the text-first paint:
-/// prefer the already-resolved image URL (persisted across launches), else the
-/// feed-native image URL, and attach the cached 160px file when it is on disk.
-/// Warm reloads therefore keep showing artwork instead of flashing publisher
-/// tiles. Returns whether any row still needs the thumbnail worker.
+/// Seed already-known artwork on the first `THUMB_BATCH` rows of a prepared
+/// feed before the text-first paint: prefer the already-resolved image URL
+/// (persisted across launches), else the feed-native image URL, and attach
+/// the cached 160px file when it is on disk. Later rows are seeded when
+/// their thumbnail batch is queued on scroll. Returns whether any row in
+/// the first batch still needs the thumbnail worker.
 fn seed_feed_artwork(
     items: &mut [NewsPrepared],
     story_images: &Shared<StoryImageIndex>,
     cache: &news::ThumbCache,
 ) -> bool {
-    for item in items.iter_mut() {
+    for (index, item) in items.iter_mut().enumerate() {
+        if index >= THUMB_BATCH {
+            break;
+        }
         if item.image_path.is_some() {
             continue;
         }
@@ -1513,7 +1523,10 @@ fn seed_feed_artwork(
             item.image_path = Some(path);
         }
     }
-    items.iter().any(|item| item.image_path.is_none())
+    items
+        .iter()
+        .take(THUMB_BATCH)
+        .any(|item| item.image_path.is_none())
 }
 
 /// Persist the bounded article-to-image index (best effort, off the UI thread).
@@ -2299,6 +2312,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     ));
     let saved_seq = Arc::new(AtomicU64::new(0));
     let order_seq = Arc::new(AtomicU64::new(0));
+    let pending_thumbs: Shared<Option<(String, Vec<NewsPrepared>)>> =
+        Arc::new(Mutex::new(None));
     let news_ui = NewsUi {
         thumb_tx: thumb_tx.clone(),
         story_images: story_images.clone(),
@@ -2617,6 +2632,46 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             if !symbol.is_empty() {
                 open_web_url(&quote_url(&symbol));
             }
+        });
+    }
+    {
+        // Queue the next thumbnail batch for the visible feed when the
+        // user scrolls near its bottom; later stories resolve lazily
+        // instead of all up front.
+        let weak = app.as_weak();
+        let pending = pending_thumbs.clone();
+        let thumb_tx = thumb_tx.clone();
+        let order_seq = order_seq.clone();
+        app.on_news_near_bottom(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let wanted = match app.get_news_page() {
+                0 => app.get_selected_symbol().to_string(),
+                1 => String::new(),
+                _ => return,
+            };
+            let mut slot = pending.lock().unwrap();
+            let Some((symbol, mut items)) = slot.take() else {
+                return;
+            };
+            if symbol != wanted {
+                *slot = Some((symbol, items));
+                return;
+            }
+            let batch_len = items.len().min(THUMB_BATCH);
+            let rest = items.split_off(batch_len);
+            *slot = if rest.is_empty() {
+                None
+            } else {
+                Some((symbol.clone(), rest))
+            };
+            drop(slot);
+            thumb_tx
+                .send(ThumbJob::Feed {
+                    order: order_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                    symbol,
+                    items,
+                })
+                .ok();
         });
     }
     {
@@ -3650,6 +3705,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let story_images_qw = story_images.clone();
     let thumb_cache_qw = thumb_cache.clone();
     let order_seq_qw = order_seq.clone();
+    let pending_thumbs_qw = pending_thumbs.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         let mut news_cache = NewsCache::default();
@@ -3987,7 +4043,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         }
                         let mut prepared: Vec<NewsPrepared> = items
                             .into_iter()
-                            .map(|n| NewsPrepared {
+                            .enumerate()
+                            .map(|(index, n)| NewsPrepared {
                                 title: n.title,
                                 publisher: n.publisher,
                                 published: n.published,
@@ -3995,6 +4052,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 url: n.url,
                                 image_url: n.image,
                                 image_path: None,
+                                model_index: index,
                             })
                             .collect();
 
@@ -4026,9 +4084,22 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         });
 
                         // ...then let the thumbnail worker resolve og:image /
-                        // fetch artwork for rows that still have none, in the
-                        // background and in place (bounded concurrency, stale
-                        // results dropped). Seeded rows are not queued.
+                        // fetch artwork for the first batch of rows that
+                        // still have none, in the background and in place
+                        // (bounded concurrency, stale results dropped).
+                        // Seeded rows are not queued; rows past the batch
+                        // wait in the pending slot for a scroll near the
+                        // bottom instead of fetching/decoding up front.
+                        let pending = if prepared.len() > THUMB_BATCH {
+                            prepared.split_off(THUMB_BATCH)
+                        } else {
+                            Vec::new()
+                        };
+                        *pending_thumbs_qw.lock().unwrap() = if pending.is_empty() {
+                            None
+                        } else {
+                            Some((symbol.clone(), pending))
+                        };
                         if needs_thumbs {
                             thumb_tx_w
                                 .send(ThumbJob::Feed {
@@ -4321,11 +4392,15 @@ fn show_saved_stories(
         .collect();
     let prepared: Vec<NewsPrepared> = {
         let images = news_ui.story_images.lock().unwrap();
-        saved
+        let mut prepared: Vec<NewsPrepared> = saved
             .all()
             .iter()
             .map(|story| saved_story_prepared(story, &images))
-            .collect()
+            .collect();
+        for (index, item) in prepared.iter_mut().enumerate() {
+            item.model_index = index;
+        }
+        prepared
     };
     // Placeholder rows only (no synchronous disk/network work), then bounded
     // artwork resolution for every row (legacy saves included).
@@ -4364,6 +4439,7 @@ fn saved_story_prepared(
         url: story.url.clone(),
         image_url,
         image_path: None,
+        model_index: 0,
     }
 }
 
@@ -5191,6 +5267,7 @@ mod tests {
             url: url.to_string(),
             image_url: image_url.map(str::to_owned),
             image_path: None,
+            model_index: 0,
         }
     }
 
@@ -5332,6 +5409,9 @@ mod tests {
             prepared_news("https://example.com/2", None),
         ];
         items[1].image_path = Some(PathBuf::from("cached.png"));
+        for (index, item) in items.iter_mut().enumerate() {
+            item.model_index = index;
+        }
         let job = ThumbJob::Feed {
             order: 5,
             symbol: "AAPL".into(),

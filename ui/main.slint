@@ -193,6 +193,7 @@ export component MainWindow inherits Window {
     callback range-selected(int);
     callback custom-range-dragged(int, int);   // series indices from a chart drag
     callback news-opened(string, string, string);   // url, title, publisher
+    callback news-near-bottom();
     callback story-action(string, string, string, bool);
     callback news-page-requested(int);
     // User-initiated page switch (Business News, Saved Stories, Back). The
@@ -391,6 +392,7 @@ export component MainWindow inherits Window {
             feed-width: root.detail-width;
             news: root.detail-news;
             news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+            news-near-bottom => { root.news-near-bottom(); }
             story-action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
             more-data => { root.more-data(); }
             add-earnings-event => { root.add-earnings-event(); }
@@ -445,6 +447,7 @@ export component MainWindow inherits Window {
                     news: root.page-news;
                     empty-message: root.news-page == 1 ? "No recent headlines available." : "No saved stories yet.";
                     opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
+                    near-bottom => { root.news-near-bottom(); }
                     action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
                 }
             }
