@@ -2,7 +2,7 @@
 //!
 //! Contract (orchestrator-fixed):
 //!   pub struct NewsItem { title, publisher, published, url }
-//!   pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str) -> Vec<NewsItem>;
+//!   pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str, company: Option<&str>) -> Vec<NewsItem>;
 //!
 //! Feed: https://feeds.finance.yahoo.com/rss/2.0/headline?s={SYMBOL}&region=US&lang=en-US
 //!
@@ -125,7 +125,11 @@ pub struct NewsItem {
 /// Returns at most `MAX_ITEMS` items. An invalid symbol (anything outside
 /// `[A-Za-z0-9.^-]`) short-circuits to an empty `Vec` without a request; any
 /// network/HTTP/parse failure also degrades to an empty `Vec`.
-pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str) -> Vec<NewsItem> {
+pub fn fetch_news(
+    client: &reqwest::blocking::Client,
+    symbol: &str,
+    company: Option<&str>,
+) -> Vec<NewsItem> {
     let symbol = symbol.trim();
     if !is_valid_symbol(symbol) {
         return Vec::new();
@@ -135,12 +139,17 @@ pub fn fetch_news(client: &reqwest::blocking::Client, symbol: &str) -> Vec<NewsI
         "{FEED_ENDPOINT}?s={}&region=US&lang=en-US",
         encode_component(symbol)
     );
-    fetch_feed(client, &url)
+    let needles = relevance_needles(symbol, company);
+    fetch_feed(client, &url, &needles)
 }
 
 /// CNBC's public top-news feed supplies the market-wide view.
 pub fn fetch_business_news(client: &reqwest::blocking::Client) -> Vec<NewsItem> {
-    let mut items = fetch_feed(client, "https://www.cnbc.com/id/10001147/device/rss/rss.html");
+    let mut items = fetch_feed(
+        client,
+        "https://www.cnbc.com/id/10001147/device/rss/rss.html",
+        &[],
+    );
     for item in &mut items {
         if item.publisher == "Yahoo Finance" {
             item.publisher = "CNBC".to_owned();
@@ -149,7 +158,7 @@ pub fn fetch_business_news(client: &reqwest::blocking::Client) -> Vec<NewsItem> 
     items
 }
 
-fn fetch_feed(client: &reqwest::blocking::Client, url: &str) -> Vec<NewsItem> {
+fn fetch_feed(client: &reqwest::blocking::Client, url: &str, needles: &[String]) -> Vec<NewsItem> {
     let response = client
         .get(url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -170,20 +179,33 @@ fn fetch_feed(client: &reqwest::blocking::Client, url: &str) -> Vec<NewsItem> {
     let Ok(body) = response.text() else {
         return Vec::new();
     };
-    parse_feed(&body, Utc::now())
+    parse_feed_ranked(&body, Utc::now(), needles)
 }
 
 /// Parse an RSS document into at most `MAX_ITEMS` usable headlines.
 ///
 /// `now` anchors the relative-time labels so tests stay deterministic.
+#[cfg(test)]
 fn parse_feed(xml: &str, now: DateTime<Utc>) -> Vec<NewsItem> {
-    let mut items = Vec::new();
-    let mut pos = 0;
+    parse_feed_ranked(xml, now, &[])
+}
 
-    while items.len() < MAX_ITEMS {
-        let Some(start) = find_item_open(xml, pos) else {
-            break;
-        };
+/// Parse a feed, then order it for display. Yahoo's per-symbol RSS is
+/// relevance-ordered, not chronological: a mostly-relevant block comes
+/// first, then sector/market filler whose dates jump around. When at
+/// least five items actually mention the symbol/company, drop the filler
+/// tier; either way, sort newest-first within what remains (stable for
+/// dateless items) so scrolling never sees dates jump backwards.
+fn parse_feed_ranked(xml: &str, now: DateTime<Utc>, needles: &[String]) -> Vec<NewsItem> {
+    struct Entry {
+        item: NewsItem,
+        when: Option<DateTime<Utc>>,
+        haystack: String,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut pos = 0;
+    while let Some(start) = find_item_open(xml, pos) {
         let name_end = start + "<item".len();
         let Some(gt) = xml[name_end..].find('>') else {
             break;
@@ -192,17 +214,74 @@ fn parse_feed(xml: &str, now: DateTime<Utc>) -> Vec<NewsItem> {
         let Some(close) = find_ci(xml, "</item", content_start) else {
             break;
         };
-        if let Some(item) = parse_item(&xml[content_start..close], now) {
-            items.push(item);
+        let block = &xml[content_start..close];
+        if let Some((item, when)) = parse_item(block, now) {
+            let description = extract_tag(block, "description")
+                .map(|raw| clean_text(&raw))
+                .unwrap_or_default();
+            let haystack = format!("{} {}", item.title, description).to_lowercase();
+            entries.push(Entry {
+                item,
+                when,
+                haystack,
+            });
         }
         pos = close + "</item".len();
     }
 
-    items
+    if !needles.is_empty() {
+        let relevant = entries
+            .iter()
+            .filter(|entry| needles.iter().any(|needle| entry.haystack.contains(needle)))
+            .count();
+        if relevant >= 5 {
+            entries.retain(|entry| {
+                needles
+                    .iter()
+                    .any(|needle| entry.haystack.contains(needle))
+            });
+        }
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.when));
+    entries.truncate(MAX_ITEMS);
+    entries.into_iter().map(|entry| entry.item).collect()
+}
+
+/// Lowercase needles identifying stories about one symbol: its ticker core
+/// (leading `^` and trailing `=X` stripped, first alphanumeric run) and the
+/// company name's first word (e.g. "Apple" for AAPL when the ticker itself
+/// is rarely spelled out).
+fn relevance_needles(symbol: &str, company: Option<&str>) -> Vec<String> {
+    let mut needles: Vec<String> = Vec::new();
+    let mut push = |needle: String| {
+        if needle.len() >= 2 && !needles.contains(&needle) {
+            needles.push(needle);
+        }
+    };
+    let trimmed = symbol.trim().trim_start_matches('^');
+    let core = trimmed
+        .strip_suffix("=X")
+        .or_else(|| trimmed.strip_suffix("=x"))
+        .unwrap_or(trimmed);
+    if let Some(first) = core
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|part| !part.is_empty())
+    {
+        push(first.to_lowercase());
+    }
+    if let Some(name) = company {
+        if let Some(first) = name
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .find(|part| part.len() >= 3)
+        {
+            push(first.to_lowercase());
+        }
+    }
+    needles
 }
 
 /// One `<item>` block -> `NewsItem`; `None` when the title or link is missing.
-fn parse_item(block: &str, now: DateTime<Utc>) -> Option<NewsItem> {
+fn parse_item(block: &str, now: DateTime<Utc>) -> Option<(NewsItem, Option<DateTime<Utc>>)> {
     let title = extract_tag(block, "title")
         .map(|raw| clean_text(&raw))
         .unwrap_or_default();
@@ -218,18 +297,22 @@ fn parse_item(block: &str, now: DateTime<Utc>) -> Option<NewsItem> {
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "Yahoo Finance".to_string());
 
-    let published = extract_tag(block, "pubDate")
-        .and_then(|raw| parse_pub_date(&clean_text(&raw)))
+    let when = extract_tag(block, "pubDate")
+        .and_then(|raw| parse_pub_date(&clean_text(&raw)));
+    let published = when
         .map(|when| relative_label(when, now))
         .unwrap_or_default();
 
-    Some(NewsItem {
-        title,
-        publisher,
-        published,
-        url,
-        image: extract_image_url(block),
-    })
+    Some((
+        NewsItem {
+            title,
+            publisher,
+            published,
+            url,
+            image: extract_image_url(block),
+        },
+        when,
+    ))
 }
 
 /// Position of the next real `<item` opening tag (not `<items>` etc.).
@@ -1586,6 +1669,43 @@ mod tests {
     }
 
     #[test]
+    fn ranked_feed_drops_filler_and_sorts_newest_first() {
+        // Five IREN stories out of order, then two newer peer/filler items.
+        let mut xml = String::from("<rss><channel>");
+        let relevant = [
+            ("Wed, 23 Dec 2026 10:00:00 +0000", "IREN middle"),
+            ("Thu, 24 Dec 2026 09:00:00 +0000", "IREN newest"),
+            ("Tue, 22 Dec 2026 08:00:00 +0000", "IREN oldest"),
+            ("Wed, 23 Dec 2026 20:00:00 +0000", "IREN newer"),
+            ("Tue, 22 Dec 2026 15:00:00 +0000", "IREN older"),
+        ];
+        for (date, title) in relevant {
+            xml.push_str(&format!(
+                "<item><title>{title}</title><link>https://example.com/{title}</link><pubDate>{date}</pubDate></item>"
+            ));
+        }
+        for title in ["Peer newest filler", "Peer older filler"] {
+            xml.push_str(&format!(
+                "<item><title>{title}</title><link>https://example.com/{title}</link><pubDate>Thu, 24 Dec 2026 23:00:00 +0000</pubDate></item>"
+            ));
+        }
+        xml.push_str("</channel></rss>");
+
+        let ranked = parse_feed_ranked(&xml, fixed_now(), &["iren".to_string()]);
+        let titles: Vec<&str> = ranked.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["IREN newest", "IREN newer", "IREN middle", "IREN older", "IREN oldest"]
+        );
+
+        // Below the relevance threshold nothing is dropped; the whole feed
+        // is simply newest-first.
+        let all = parse_feed_ranked(&xml, fixed_now(), &["qqqm".to_string()]);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[0].title, "Peer newest filler");
+    }
+
+    #[test]
     fn decodes_xml_entities() {
         assert_eq!(
             decode_entities("a &amp; b &lt;tag&gt; &quot;q&quot; &#39;s&#39; &apos;t&apos;"),
@@ -1682,7 +1802,7 @@ mod tests {
         let client = offline_client();
         for symbol in ["", "   ", "AAP L", "AAP;L", "BRK/B", "aapl\r\nX"] {
             assert!(
-                fetch_news(&client, symbol).is_empty(),
+                fetch_news(&client, symbol, None).is_empty(),
                 "symbol {symbol:?} must not be fetched"
             );
         }

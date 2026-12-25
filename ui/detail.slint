@@ -384,12 +384,12 @@ component NewsDivider inherits Rectangle {
 
     height: 6px;
     // Drag range derived from pixel floors: the news feed keeps at least
-    // 90px and the chart at least 140px of the split region, so the divider
-    // can travel most of the pane instead of a narrow band around 40%.
+    // 140px and the chart at least 220px of the split region, so the divider
+    // travels widely but cannot nearly collapse either pane.
     private property <float> min-share:
-        (90px / max(1px, root.split-space)).clamp(0.08, 0.35);
+        (140px / max(1px, root.split-space)).clamp(0.12, 0.35);
     private property <float> max-share: max(root.min-share,
-        (1.0 - 140px / max(1px, root.split-space)).clamp(0.5, 0.85));
+        (1.0 - 220px / max(1px, root.split-space)).clamp(0.55, 0.68));
     private property <length> press-y: 0px;
     private property <length> start-space: 300px;
     private property <float> start-share: 0.4;
@@ -414,7 +414,7 @@ component NewsDivider inherits Rectangle {
                 root.start-share = root.share;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
                 // Drag 1:1 with the pointer, bounded by the pixel floors
-                // above (chart >=140px, news >=90px of the split region).
+                // above (chart >=220px, news >=140px of the split region).
                 root.share = (root.start-share
                     - (self.absolute-position.y + self.mouse-y - root.press-y)
                         / max(1px, root.start-space))
@@ -470,7 +470,7 @@ export component DetailPane inherits Rectangle {
     callback more-data();
     callback add-earnings-event();
     // Graph/news split, persisted by the app shell; the divider clamps it
-    // by pixel floors (chart >=140px, news >=90px) rather than a narrow band.
+    // by pixel floors (chart >=220px, news >=140px) rather than a narrow band.
     in-out property <float> news-share: 0.4;
     callback news-share-committed();
     // Per-tab news scroll. `pending-news-scroll` holds a positive offset that

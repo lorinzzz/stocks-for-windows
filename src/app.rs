@@ -3962,7 +3962,19 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 let items = if business {
                                     news::fetch_business_news(&search_client)
                                 } else {
-                                    news::fetch_news(&search_client, &symbol)
+                                    // Company name (when a quote has landed)
+                                    // widens the relevance tier beyond the
+                                    // bare ticker for feeds like Yahoo's.
+                                    let company = snapshots_w
+                                        .lock()
+                                        .unwrap()
+                                        .get(&symbol)
+                                        .map(|quote| quote.name.clone());
+                                    news::fetch_news(
+                                        &search_client,
+                                        &symbol,
+                                        company.as_deref(),
+                                    )
                                 };
                                 // Empty feeds mean a failure (or no news) and
                                 // are never cached, so they are retried.
