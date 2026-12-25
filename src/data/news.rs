@@ -64,7 +64,7 @@ const MAX_IMAGE_URL: usize = 2048;
 /// tens of KB; anything bigger is not a thumbnail.
 pub const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
 
-/// Normalized cached artwork is tiny (160x160 JPEG is 4-12 KB); anything
+/// Normalized cached artwork is tiny (128x128 JPEG is a few KB); anything
 /// larger than this is rejected so the UI never decodes a full-size original.
 pub const MAX_NORMALIZED_BYTES: usize = 256 * 1024;
 
@@ -76,7 +76,9 @@ pub const MAX_SOURCE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ARTICLE_BYTES: usize = 1536 * 1024;
 
 /// Artwork is normalized to this square size (center-cropped) before caching.
-pub const THUMB_SIZE: u32 = 160;
+/// Display sizes are 96–140px, so 128px keeps decoded memory ~36% lower
+/// than 160px with at most a slight upscale in the 1-column layout.
+pub const THUMB_SIZE: u32 = 128;
 
 /// Decoded source pixel cap (4 MP, roughly 16 MB as RGBA) and strict
 /// per-axis cap handed to the image decoder before allocating anything.
@@ -946,7 +948,7 @@ fn decode_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
     reader.decode().ok()
 }
 
-/// Center-crop and downscale source artwork to a 160x160 thumbnail encoded as
+/// Center-crop and downscale source artwork to a THUMB_SIZE square thumbnail encoded as
 /// JPEG (RGB) or PNG (alpha). Tiny images (icons/logos) and anything over the
 /// byte/pixel caps are rejected. This is the only form ever cached for Slint.
 pub fn normalize_thumb_bytes(source: &[u8]) -> Option<Vec<u8>> {
@@ -1483,7 +1485,7 @@ pub fn save_article_images(
 
 /// Download (or reuse) the thumbnail for `url` and return its cached path.
 /// Cache hits are served directly; misses are fetched with the public-URL /
-/// redirect policy, streamed under a byte cap, downscaled to 160x160 and only
+/// redirect policy, streamed under a byte cap, downscaled to THUMB_SIZE and only
 /// then written to the cache, so Slint never decodes a full-size original.
 /// Any network/HTTP/content failure degrades to `None` (placeholder tile).
 pub fn fetch_thumb(

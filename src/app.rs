@@ -2349,6 +2349,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
         let dirty = Arc::new(AtomicBool::new(false));
         let scheduler = Arc::new((Mutex::new(ThumbScheduler::default()), Condvar::new()));
+        // One shared client (one connection pool) for all artwork workers;
+        // cloning a reqwest Client shares its pool and runtime.
+        let thumb_client = news::default_thumb_client().ok();
 
         for _ in 0..THUMB_WORKERS {
             let scheduler = scheduler.clone();
@@ -2360,8 +2363,9 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             let thumb_focus = thumb_focus.clone();
             let article_images_path_w = article_images_path_w.clone();
             let dirty = dirty.clone();
+            let client = thumb_client.clone();
             std::thread::spawn(move || {
-                let Ok(client) = news::default_thumb_client() else {
+                let Some(client) = client else {
                     return;
                 };
                 loop {
