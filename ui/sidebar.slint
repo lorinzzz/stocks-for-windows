@@ -129,7 +129,9 @@ component WatchRow inherits Rectangle {
             : root.is-selected ? Theme.selection-fill
             : root.hover-fill;
         border-width: root.dragging || root.is-selected ? 1px : 0px;
-        border-color: Theme.accent;
+        // Selected outline is a softer translucent accent; dragging keeps
+        // the solid accent so the lifted card reads stronger.
+        border-color: root.dragging ? Theme.accent : Theme.accent.with-alpha(0.55);
         drop-shadow-blur: root.dragging ? 14px : 0px;
         drop-shadow-color: root.dragging ? #000000B0 : transparent;
         drop-shadow-offset-y: root.dragging ? 5px : 0px;
