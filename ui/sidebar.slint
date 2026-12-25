@@ -93,10 +93,7 @@ component WatchRow inherits Rectangle {
     // Set once a drag begins: the release that ends it must not also select.
     private property <bool> suppress-click: false;
 
-    // Compact two-line pitch measured from the current macOS sidebar: symbol
-    // and price share the first line, name and badge the second. The optional
-    // extended-hours line still fits inside the same pitch as a third line.
-    height: 72px;
+    height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
     private property <length> right-edge: root.width - 38px;
     private property <length> label-x: 18px;
@@ -107,31 +104,26 @@ component WatchRow inherits Rectangle {
         ? 0px
         : min(80px, max(43px, root.width - 253px));
     private property <length> spark-x: root.right-edge - 82px - root.spark-width;
-    private property <length> line-y: root.row-data.secondary == "" ? 11px : 2px;
+    private property <length> line-y: root.row-data.secondary == "" ? 20px : 10px;
     private property <color> hover-fill: row-touch.has-hover ? Theme.elevated-card : transparent;
     animate hover-fill { duration: 120ms; }
 
     // Selection switches immediately between symbols; only hover fades.
     // Symmetric 12px margins leave room inside the
     // right edge for the small circular remove control (Apple keeps it in
-    // the row, not floating outside the bubble). The selected row keeps
-    // Apple's accent outline around the filled pill (the sidebar always owns
-    // keyboard focus, so the selection is the focused row). While dragging,
-    // the pill turns into a lifted card: elevated fill, accent outline and a
-    // drop shadow so the row reads as picked up.
+    // the row, not floating outside the bubble). While dragging, the pill
+    // turns into a lifted card: elevated fill, accent outline and a drop
+    // shadow so the row reads as picked up.
     Rectangle {
         x: 12px;
-        y: 1px;
         width: parent.width - 24px;
-        height: parent.height - 2px;
+        height: parent.height - 6px;
         border-radius: 10px;
         background: root.dragging ? Theme.elevated-card
             : root.is-selected ? Theme.selection-fill
             : root.hover-fill;
-        border-width: root.dragging || root.is-selected ? 1px : 0px;
-        // Selected outline is a softer translucent accent; dragging keeps
-        // the solid accent so the lifted card reads stronger.
-        border-color: root.dragging ? Theme.accent : Theme.accent.with-alpha(0.55);
+        border-width: root.dragging ? 1px : 0px;
+        border-color: Theme.accent;
         drop-shadow-blur: root.dragging ? 14px : 0px;
         drop-shadow-color: root.dragging ? #000000B0 : transparent;
         drop-shadow-offset-y: root.dragging ? 5px : 0px;
@@ -170,7 +162,6 @@ component WatchRow inherits Rectangle {
     // the stroke pattern never applies to the curve or to a missing quote.
     if root.row-data.spark-commands != "" : Rectangle {
         x: root.spark-x;
-        y: root.line-y + 8px;
         width: root.spark-width;
         height: 30px;
         Path {
@@ -247,7 +238,7 @@ component WatchRow inherits Rectangle {
     // Extended-hours moves have their own sign and fit inside the same pitch.
     if root.row-data.secondary != "" : Text {
         x: root.label-x;
-        y: badge.y + badge.height + 2px;
+        y: badge.y + badge.height + 5px;
         width: root.right-edge - self.x;
         height: 18px;
         text: root.row-data.secondary;
@@ -400,9 +391,9 @@ export component Sidebar inherits Rectangle {
     in property <bool> overlay-open: false;
     private property <int> drag-index: -1;
     private property <int> drag-target: -1;
-    // WatchRow height (72px above) is the row pitch used to translate the
+    // WatchRow height (90px above) is the row pitch used to translate the
     // pointer delta into a target row. Keep in sync with WatchRow.height.
-    private property <length> row-pitch: 72px;
+    private property <length> row-pitch: 90px;
 
     width: root.sidebar-width;
     background: Theme.panel-bg;
