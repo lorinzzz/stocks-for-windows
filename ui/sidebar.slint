@@ -96,7 +96,7 @@ component WatchRow inherits Rectangle {
     height: 90px;
     private property <color> trend: root.row-data.gain ? Theme.gain : Theme.loss;
     private property <length> right-edge: root.width - 38px;
-    private property <length> label-x: 18px;
+    private property <length> label-x: 24px;
     // The sparkline grows with the sidebar, but leaves the symbol/name labels
     // room to stretch too (up to 140px). At the narrowest width it yields
     // entirely so the ticker stays readable.
