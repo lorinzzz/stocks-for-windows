@@ -127,31 +127,33 @@ component NewsCard inherits Rectangle {
 
     card-layout := VerticalLayout {
         padding-left: 16px;
-        padding-right: 12px;
-        padding-top: 12px;
+        padding-right: 14px;
+        padding-top: 14px;
         padding-bottom: 10px;
         spacing: 8px;
 
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 14px;
+            cross-axis-alignment: start;
 
             VerticalLayout {
+                horizontal-stretch: 1;
                 vertical-stretch: 1;
-                spacing: 4px;
+                spacing: 5px;
 
                 Text {
                     text: root.publisher.to-uppercase();
                     font-family: Theme.font-text;
-                    font-size: 11px;
-                    font-weight: 600;
-                    letter-spacing: 0.6px;
+                    font-size: 12px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
                     color: Theme.text-secondary;
                     overflow: elide;
                 }
                 Text {
                     text: root.headline;
                     font-family: Theme.font-display;
-                    font-size: 17px;
+                    font-size: 18px;
                     font-weight: 700;
                     color: Theme.text-primary;
                     wrap: word-wrap;
@@ -160,36 +162,25 @@ component NewsCard inherits Rectangle {
                 }
             }
 
-            // Reserved square artwork slot on every card: a normalized 160px
-            // thumbnail when loaded, otherwise the publisher tile. The fixed
-            // size keeps card heights/scroll stable as thumbnails arrive.
-            Rectangle {
-                width: 108px;
-                height: 108px;
-                border-radius: 10px;
+            // Artwork only for a real publisher image. Without one (or while
+            // none is available) no placeholder tile is drawn and the text
+            // fills the full card width.
+            if root.has-thumb : Rectangle {
+                width: 140px;
+                height: 140px;
+                border-radius: 12px;
                 clip: true;
                 background: root.tile-color;
-                if root.has-thumb : Image {
+                Image {
                     width: 100%;
                     height: 100%;
                     source: root.thumb;
                     image-fit: cover;
                 }
-                if !root.has-thumb : Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.tile-initial;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    font-family: Theme.font-display;
-                    font-size: 42px;
-                    font-weight: 700;
-                    color: #F2F2F7;
-                }
             }
         }
 
-        // Bottom row: timestamp left, story actions right under the artwork.
+        // Bottom row: timestamp/byline left, story actions right.
         HorizontalLayout {
             height: 24px;
             spacing: 6px;
@@ -462,6 +453,11 @@ export component DetailPane inherits Rectangle {
     private property <color> plot-color: root.hovering && !root.show-custom-range
         ? Theme.accent : root.trend;
     private property <color> change-trend: root.gain ? Theme.gain : Theme.loss;
+    // For multi-day ranges the Mac header shows the selected period's move
+    // beside the quote; 1D keeps the regular-session daily move.
+    private property <bool> has-period-change: root.range-index > 0 && !root.period-change.is-empty;
+    private property <color> quote-change-color: root.has-period-change
+        ? root.trend : root.change-trend;
     private property <color> grid-color: Theme.separator.with-alpha(0.55);
     private property <length> inset: 16px;
     private property <length> gutter: 74px;
@@ -680,11 +676,11 @@ export component DetailPane inherits Rectangle {
                             vertical-alignment: center;
                         }
                         Text {
-                            text: root.change;
+                            text: root.has-period-change ? root.period-change : root.change;
                             font-family: Theme.font-text;
                             font-size: 15px;
                             font-weight: 600;
-                            color: root.change-trend;
+                            color: root.quote-change-color;
                             vertical-alignment: center;
                             horizontal-alignment: right;
                         }
@@ -692,14 +688,6 @@ export component DetailPane inherits Rectangle {
                     if root.range-index > 0 && root.range-index < root.range-captions.length : HorizontalLayout {
                         height: 16px;
                         spacing: 6px;
-                        if !root.period-change.is-empty : Text {
-                            text: root.period-change;
-                            font-family: Theme.font-text;
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: root.trend;
-                            vertical-alignment: center;
-                        }
                         Text {
                             text: root.range-captions[root.range-index];
                             color: Theme.text-secondary;

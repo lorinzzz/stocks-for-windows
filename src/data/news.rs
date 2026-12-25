@@ -652,15 +652,86 @@ fn resolve_image_reference(content: &str, base: Option<&reqwest::Url>) -> Option
     }
 }
 
-/// Read publisher-provided artwork candidates after feed-native options fail.
-pub fn article_image_urls(client: &reqwest::blocking::Client, article_url: &str) -> Vec<String> {
+/// Article metadata gathered from the single existing head fetch: artwork
+/// candidates plus a real author/byline when the page advertises one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArticleMetadata {
+    pub image_urls: Vec<String>,
+    pub author: Option<String>,
+}
+
+/// Read publisher-provided artwork candidates and byline metadata after
+/// feed-native options fail. Uses the same single head request; never issues a
+/// second request and never invents an author when the page has none.
+pub fn article_metadata(client: &reqwest::blocking::Client, article_url: &str) -> ArticleMetadata {
     let article_url = article_url.trim();
     if !is_safe_public_url(article_url) {
-        return Vec::new();
+        return ArticleMetadata::default();
     }
-    fetch_article_head(client, article_url).map_or_else(Vec::new, |(html, final_url)| {
-        parse_article_image_urls(&html, final_url.as_str())
+    fetch_article_head(client, article_url).map_or_else(ArticleMetadata::default, |(html, final_url)| {
+        ArticleMetadata {
+            image_urls: parse_article_image_urls(&html, final_url.as_str()),
+            author: parse_article_author(&html),
+        }
     })
+}
+
+/// Extract a genuine byline from standard `meta` tags already present in the
+/// article head (`name="author"`, `property="article:author"`). URLs, handles
+/// and implausibly long values are rejected so no invented text reaches UI.
+fn parse_article_author(html: &str) -> Option<String> {
+    const KEYS: [&str; 5] = [
+        "author",
+        "article:author",
+        "og:article:author",
+        "parsely-author",
+        "sailthru.author",
+    ];
+    let mut from = 0;
+    let mut scanned = 0usize;
+    while let Some((start, end)) = find_open_tag(html, "meta", from) {
+        let tag = &html[start..end];
+        let key = attr_value(tag, "property")
+            .or_else(|| attr_value(tag, "name"))
+            .or_else(|| attr_value(tag, "itemprop"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if KEYS.contains(&key.as_str()) {
+            if let Some(content) = attr_value(tag, "content") {
+                if let Some(author) = clean_author(&content) {
+                    return Some(author);
+                }
+            }
+        }
+        from = end;
+        scanned += 1;
+        if scanned >= 512 {
+            break;
+        }
+    }
+    None
+}
+
+/// Normalize a candidate author value; reject URLs, social handles and
+/// unreasonably long strings.
+fn clean_author(raw: &str) -> Option<String> {
+    let decoded = clean_text(&raw.replace('\u{00a0}', " "));
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    let author = collapsed.trim().trim_start_matches("by ").trim();
+    if author.is_empty()
+        || author.len() > 80
+        || author.starts_with('@')
+        || author.starts_with("http://")
+        || author.starts_with("https://")
+        || author.contains("://")
+        || author.contains('\n')
+        || author.contains('<')
+        || author.contains('>')
+    {
+        return None;
+    }
+    Some(author.to_owned())
 }
 
 /// Stream at most `MAX_ARTICLE_BYTES` of the article, stopping early once
@@ -1971,6 +2042,29 @@ mod tests {
             None,
             "SVG is not raster artwork"
         );
+    }
+
+    #[test]
+    fn article_author_is_extracted_only_from_real_metadata() {
+        let named = r#"<head><meta property="og:image" content="https://img.example.com/a.jpg">
+            <meta name="author" content="Brit Morse"></head>"#;
+        assert_eq!(parse_article_author(named).as_deref(), Some("Brit Morse"));
+
+        let property = r#"<head><meta property="article:author" content="  Jane&nbsp;Doe  "></head>"#;
+        assert_eq!(parse_article_author(property).as_deref(), Some("Jane Doe"));
+
+        let by_prefix = r#"<head><meta name="author" content="by Alex Lee"></head>"#;
+        assert_eq!(parse_article_author(by_prefix).as_deref(), Some("Alex Lee"));
+
+        // URLs, handles and missing metadata never become a byline.
+        for html in [
+            r#"<head><meta property="article:author" content="https://example.com/author/brit"></head>"#,
+            r#"<head><meta name="author" content="@britmorse"></head>"#,
+            r#"<head><meta name="author" content=""></head>"#,
+            r#"<head><title>No author here</title></head>"#,
+        ] {
+            assert_eq!(parse_article_author(html), None, "{html}");
+        }
     }
 
     #[test]

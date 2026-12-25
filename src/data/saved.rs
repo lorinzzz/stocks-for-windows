@@ -58,6 +58,10 @@ pub struct SavedStory {
     /// tile); `None` is omitted from newly written JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
+    /// Optional real byline extracted from article metadata. Older JSON rows
+    /// lack this field and deserialize to `None`; `None` is omitted on write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// Production storage path: `%APPDATA%\stocks\saved-stories.json` (on
@@ -139,6 +143,7 @@ impl SavedStories {
 
         let mut entry = SavedStory { url, ..story };
         entry.image_url = clean_image_url(entry.image_url);
+        entry.author = clean_author(entry.author);
         self.items.push(entry);
         self.sort_newest_first();
         self.items.truncate(MAX_STORIES);
@@ -180,6 +185,7 @@ impl SavedStories {
         for story in &mut self.items {
             story.url = story.url.trim().to_string();
             story.image_url = clean_image_url(story.image_url.take());
+            story.author = clean_author(story.author.take());
         }
         self.items.retain(|story| !story.url.is_empty());
         self.sort_newest_first();
@@ -206,6 +212,13 @@ fn same_url(a: &str, b: &str) -> bool {
 fn clean_image_url(url: Option<String>) -> Option<String> {
     url.map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
+}
+
+/// Trim an optional real byline; blank values become `None`.
+fn clean_author(author: Option<String>) -> Option<String> {
+    author
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
 }
 
 /// Sibling temp path so the final rename stays on one volume.
@@ -277,6 +290,7 @@ mod tests {
             publisher: publisher.to_string(),
             saved_at,
             image_url: None,
+            author: None,
         }
     }
 

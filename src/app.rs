@@ -197,6 +197,9 @@ struct NewsPrepared {
     title: String,
     publisher: String,
     published: String,
+    /// Real byline from article metadata when the existing head fetch found
+    /// one; never synthesized from the publisher or title.
+    author: Option<String>,
     url: String,
     image_url: Option<String>,
     image_path: Option<PathBuf>,
@@ -253,6 +256,7 @@ struct NewsUi {
 #[derive(Default)]
 struct StoryImageIndex {
     images: HashMap<String, String>,
+    authors: HashMap<String, String>,
     order: VecDeque<String>,
 }
 
@@ -273,12 +277,33 @@ impl StoryImageIndex {
                 break;
             };
             self.images.remove(&oldest);
+            self.authors.remove(&oldest);
         }
         changed
     }
 
     fn get(&self, article_url: &str) -> Option<String> {
         self.images.get(article_url.trim()).cloned()
+    }
+
+    /// Remember a real byline for the current process so saving a story can
+    /// persist it; bounded alongside the image index.
+    fn insert_author(&mut self, article_url: &str, author: &str) {
+        let key = article_url.trim();
+        let author = author.trim();
+        if key.is_empty() || author.is_empty() {
+            return;
+        }
+        if self.authors.len() >= STORY_IMAGE_CAP && !self.authors.contains_key(key) {
+            if let Some(oldest) = self.order.front() {
+                self.authors.remove(oldest);
+            }
+        }
+        self.authors.insert(key.to_owned(), author.to_owned());
+    }
+
+    fn get_author(&self, article_url: &str) -> Option<String> {
+        self.authors.get(article_url.trim()).cloned()
     }
 
     /// Entries oldest-first, bounded, for persistence.
@@ -485,28 +510,40 @@ impl ThumbScheduler {
 
 /// Bounded article metadata cache on the thumbnail worker. Stores hits and
 /// misses (`None`) so repeated refreshes of the same headlines skip HTML.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ThumbMeta {
+    image: Option<String>,
+    author: Option<String>,
+}
+
+impl ThumbMeta {
+    fn is_miss(&self) -> bool {
+        self.image.is_none() && self.author.is_none()
+    }
+}
+
 #[derive(Default)]
 struct ThumbMetaCache {
-    entries: HashMap<String, (Option<String>, Instant)>,
+    entries: HashMap<String, (ThumbMeta, Instant)>,
     order: VecDeque<String>,
 }
 
 impl ThumbMetaCache {
-    /// `Some(Some(url))` = resolved hit, `Some(None)` = cached miss,
-    /// `None` = not looked up yet.
-    fn get(&self, article_url: &str) -> Option<Option<String>> {
-        let (url, checked) = self.entries.get(article_url)?;
-        (url.is_some() || checked.elapsed() < THUMB_MISS_TTL).then(|| url.clone())
+    /// `None` = not looked up yet (or an expired miss); otherwise the cached
+    /// artwork URL and/or real byline.
+    fn get(&self, article_url: &str) -> Option<ThumbMeta> {
+        let (meta, checked) = self.entries.get(article_url)?;
+        (!meta.is_miss() || checked.elapsed() < THUMB_MISS_TTL).then(|| meta.clone())
     }
 
-    fn insert(&mut self, article_url: &str, resolved: Option<String>) {
+    fn insert(&mut self, article_url: &str, image: Option<String>, author: Option<String>) {
         let key = article_url.trim().to_owned();
         if key.is_empty() {
             return;
         }
         self.order.retain(|existing| existing != &key);
         self.order.push_back(key.clone());
-        self.entries.insert(key, (resolved, Instant::now()));
+        self.entries.insert(key, (ThumbMeta { image, author }, Instant::now()));
         while self.entries.len() > THUMB_META_CAP {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -543,6 +580,13 @@ fn fill_story_thumb(
         .filter(|url| news::is_usable_image_url(url))
         .map(news::preferred_image_url);
     let cached = meta.lock().unwrap().get(&item.url);
+    if item.author.is_none() {
+        if let Some(author) = cached.as_ref().and_then(|m| m.author.clone()) {
+            story_images.lock().unwrap().insert_author(&item.url, &author);
+            item.author = Some(author);
+        }
+    }
+    let cached_miss = cached.as_ref().is_some_and(ThumbMeta::is_miss);
     let remembered = story_images.lock().unwrap().get(&item.url);
     let mut attempted = Vec::new();
     let aborted = std::cell::Cell::new(false);
@@ -563,16 +607,21 @@ fn fill_story_thumb(
         path.map(|path| (url, path))
     };
     let mut artwork = cached
-        .clone()
-        .flatten()
+        .as_ref()
+        .and_then(|m| m.image.clone())
         .into_iter()
         .chain(remembered)
         .chain(feed_image)
         .find_map(&mut download);
-    if artwork.is_none() && !aborted.get() && cached != Some(None) && alive() {
-        artwork = news::article_image_urls(client, &item.url)
-            .into_iter()
-            .find_map(&mut download);
+    if artwork.is_none() && !aborted.get() && !cached_miss && alive() {
+        // Reuse the existing single head fetch for both artwork candidates and
+        // a real byline; no extra request is made for the author.
+        let metadata = news::article_metadata(client, &item.url);
+        if let Some(author) = metadata.author.as_deref() {
+            story_images.lock().unwrap().insert_author(&item.url, author);
+            item.author = Some(author.to_owned());
+        }
+        artwork = metadata.image_urls.into_iter().find_map(&mut download);
     }
     if aborted.get() || !alive() {
         // Stale: leave the item unresolved for the next look at this feed and
@@ -581,13 +630,17 @@ fn fill_story_thumb(
     }
     if let Some((url, path)) = artwork {
         let changed = story_images.lock().unwrap().insert(&item.url, &url);
-        meta.lock().unwrap().insert(&item.url, Some(url.clone()));
+        meta.lock()
+            .unwrap()
+            .insert(&item.url, Some(url.clone()), item.author.clone());
         item.image_url = Some(url);
         item.image_path = Some(path);
         changed
     } else {
-        if cached != Some(None) {
-            meta.lock().unwrap().insert(&item.url, None);
+        if !cached_miss {
+            meta.lock()
+                .unwrap()
+                .insert(&item.url, None, item.author.clone());
         }
         item.image_url = None;
         item.image_path = None;
@@ -632,7 +685,7 @@ impl ThumbTaskRunner<'_> {
         ) {
             self.dirty.store(true, Ordering::Relaxed);
         }
-        if item.image_path.is_none() || !alive() {
+        if (item.image_path.is_none() && item.author.is_none()) || !alive() {
             return;
         }
         let weak = self.weak.clone();
@@ -930,7 +983,7 @@ struct SeriesPrepared {
     axis_labels: Vec<String>,
     axis_x_labels: Vec<String>,
     volume_bars: Vec<f32>,
-    /// Formatted signed percent from the first to the last candle of the
+    /// Formatted signed absolute move from the first to the last candle of the
     /// selected period (empty on 1D, where the quote's daily change rules).
     period_change: String,
     /// `None` when the period move is unavailable (single/empty series); the
@@ -1000,13 +1053,26 @@ fn prepare_series(
 ) -> SeriesPrepared {
     let prices: Vec<f64> = series.candles.iter().map(|c| c.price).collect();
     // Period move is computed from the selected series, never from the
-    // quote's daily change. The quote still supplies the primary change line
-    // and the separate extended-hours line in the header.
+    // quote's daily change. The header replaces its quote-row change with
+    // this absolute move for multi-day ranges; the extended-hours line stays
+    // separate below the header.
     let (period_change, period_gain) = if prices.len() < 2 || series.range == ChartRange::D1 {
         (String::new(), None)
     } else {
-        let move_ = session::custom_range_display(prices.first().copied(), prices.last().copied());
-        (move_.change, Some(move_.gain))
+        match (prices.first().copied(), prices.last().copied()) {
+            (Some(start), Some(end)) if start.is_finite() && end.is_finite() => {
+                let movement = end - start;
+                if movement.is_finite() {
+                    (
+                        session::format_change_abs(movement, ""),
+                        Some(movement > 0.0),
+                    )
+                } else {
+                    (String::new(), None)
+                }
+            }
+            _ => (String::new(), None),
+        }
     };
     let baseline_y = if series.range == ChartRange::D1 {
         previous_close_y(&prices, prev_close)
@@ -1332,6 +1398,19 @@ fn news_tile_color(publisher: &str) -> slint::Color {
 /// thread: `Image` is not `Send`, so thumbnails are decoded here from the
 /// paths the thumbnail worker cached (always normalized 160px files; the
 /// publisher tile is passed along as the pre-load/missing fallback).
+/// Compose the card's meta line: relative time and real byline when present.
+/// Never invents a missing half.
+fn news_meta(published: &str, author: Option<&str>) -> String {
+    let published = published.trim();
+    let author = author.map(str::trim).filter(|a| !a.is_empty());
+    match (published.is_empty(), author) {
+        (true, None) => String::new(),
+        (true, Some(author)) => author.to_owned(),
+        (false, None) => published.to_owned(),
+        (false, Some(author)) => format!("{published} · {author}"),
+    }
+}
+
 fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
     let thumb = item
         .image_path
@@ -1343,7 +1422,7 @@ fn into_news_item(item: &NewsPrepared) -> crate::NewsItem {
     crate::NewsItem {
         title: item.title.as_str().into(),
         publisher: item.publisher.as_str().into(),
-        published: item.published.as_str().into(),
+        published: news_meta(&item.published, item.author.as_deref()).into(),
         url: item.url.as_str().into(),
         thumb,
         has_thumb,
@@ -1362,16 +1441,27 @@ fn apply_story_thumb(current: &ModelRc<crate::NewsItem>, index: usize, item: &Ne
     let Some(mut row) = current.row_data(index) else {
         return;
     };
-    if row.url.as_str() != item.url || row.has_thumb {
+    if row.url.as_str() != item.url {
         return;
     }
-    if let Some(image) = item
-        .image_path
-        .as_deref()
-        .and_then(|path| slint::Image::load_from_path(path).ok())
-    {
-        row.thumb = image;
-        row.has_thumb = true;
+    let mut changed = false;
+    if !row.has_thumb {
+        if let Some(image) = item
+            .image_path
+            .as_deref()
+            .and_then(|path| slint::Image::load_from_path(path).ok())
+        {
+            row.thumb = image;
+            row.has_thumb = true;
+            changed = true;
+        }
+    }
+    let meta = news_meta(&item.published, item.author.as_deref());
+    if !meta.is_empty() && row.published.as_str() != meta {
+        row.published = meta.into();
+        changed = true;
+    }
+    if changed {
         current.set_row_data(index, row);
     }
 }
@@ -1385,6 +1475,11 @@ fn remember_news_images(story_images: &Shared<StoryImageIndex>, items: &[NewsPre
         if !index.images.contains_key(item.url.trim()) {
             if let Some(image_url) = item.image_url.as_deref() {
                 index.insert(&item.url, image_url);
+            }
+        }
+        if let Some(author) = item.author.as_deref() {
+            if index.get_author(&item.url).as_deref() != Some(author) {
+                index.insert_author(&item.url, author);
             }
         }
     }
@@ -2494,13 +2589,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
         let story_images_ui = story_images.clone();
         app.on_news_opened(move |url, title, publisher| {
             let url = url.to_string();
-            let image_url = story_images_ui.lock().unwrap().get(&url);
+            let (image_url, author) = {
+                let index = story_images_ui.lock().unwrap();
+                (index.get(&url), index.get_author(&url))
+            };
             *copy.lock().unwrap() = Some(crate::data::saved::SavedStory {
                 title: title.to_string(),
                 url: url.clone(),
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
                 image_url,
+                author,
             });
             open_web_url(&url);
         });
@@ -2610,13 +2709,17 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 copy_to_clipboard(&url);
                 return;
             }
-            let image_url = story_images_ui.lock().unwrap().get(&url);
+            let (image_url, author) = {
+                let index = story_images_ui.lock().unwrap();
+                (index.get(&url), index.get_author(&url))
+            };
             toggle_saved_story(&saved, path.as_deref(), crate::data::saved::SavedStory {
                 title: title.to_string(),
                 url: url.to_string(),
                 publisher: publisher.to_string(),
                 saved_at: now_ms(),
                 image_url,
+                author,
             });
             let app = weak.unwrap();
             if app.get_news_page() == 2 {
@@ -3876,6 +3979,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                                 title: n.title,
                                 publisher: n.publisher,
                                 published: n.published,
+                                author: None,
                                 url: n.url,
                                 image_url: n.image,
                                 image_path: None,
@@ -4196,6 +4300,7 @@ fn show_saved_stories(
         .map(|story| crate::NewsItem {
             title: story.title.as_str().into(),
             publisher: story.publisher.as_str().into(),
+            published: news_meta("", story.author.as_deref()).into(),
             url: story.url.as_str().into(),
             tile_initial: news::tile_initial(&story.publisher).as_str().into(),
             tile_color: news_tile_color(&story.publisher),
@@ -4243,6 +4348,7 @@ fn saved_story_prepared(
         title: story.title.clone(),
         publisher: story.publisher.clone(),
         published: String::new(),
+        author: story.author.clone(),
         url: story.url.clone(),
         image_url,
         image_path: None,
@@ -4477,7 +4583,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = prepare_series(&series, 0, Some(115.0));
-        assert_eq!(prepared.period_change, "+20.00%");
+        assert_eq!(prepared.period_change, "+20.00");
         assert_eq!(prepared.period_gain, Some(true));
         assert_eq!(prepared.baseline_y, None); // no 1D dotted line on long ranges
 
@@ -4490,7 +4596,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = prepare_series(&down, 0, None);
-        assert_eq!(prepared.period_change, "−16.67%");
+        assert_eq!(prepared.period_change, "−20.00");
         assert_eq!(prepared.period_gain, Some(false));
 
         // 1D keeps the quote's daily change: no period text, real baseline.
@@ -4536,7 +4642,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = prepare_series(&series, 0, None);
-        assert_eq!(prepared.period_change, "+12.24%");
+        assert_eq!(prepared.period_change, "+12.00");
         // Computing period performance never rewrites the quote's numbers.
         assert_eq!(row.change, "+2.40");
         assert_eq!(row.secondary, "After hours +0.59%");
@@ -4698,6 +4804,7 @@ mod tests {
             publisher: "Test".into(),
             saved_at,
             image_url: None,
+            author: None,
         };
         // Two windows each loaded the (empty) file before either saved.
         let window_a: Shared<SavedStories> = Arc::new(Mutex::new(SavedStories::load(&path)));
@@ -4747,6 +4854,7 @@ mod tests {
             publisher: "Test".into(),
             saved_at: 1,
             image_url: None,
+            author: None,
         };
         assert_eq!(toggle_saved_story(&window, Some(&path), story), None);
         assert!(window.lock().unwrap().is_empty(), "failed save is not published");
@@ -5029,10 +5137,10 @@ mod tests {
     fn thumb_meta_cache_remembers_hits_and_misses_within_cap() {
         let mut meta = ThumbMetaCache::default();
         assert_eq!(meta.get("https://example.com/a"), None, "not looked up");
-        meta.insert("https://example.com/a", None);
+        meta.insert("https://example.com/a", None, None);
         assert_eq!(
             meta.get("https://example.com/a"),
-            Some(None),
+            Some(ThumbMeta::default()),
             "cached miss avoids refetching HTML"
         );
         meta.entries.get_mut("https://example.com/a").unwrap().1 =
@@ -5041,16 +5149,21 @@ mod tests {
         meta.insert(
             "https://example.com/a",
             Some("https://img.example.com/a.jpg".into()),
+            Some("Brit Morse".into()),
         );
         assert_eq!(
             meta.get("https://example.com/a"),
-            Some(Some("https://img.example.com/a.jpg".into()))
+            Some(ThumbMeta {
+                image: Some("https://img.example.com/a.jpg".into()),
+                author: Some("Brit Morse".into()),
+            })
         );
 
         for i in 0..THUMB_META_CAP + 4 {
             meta.insert(
                 &format!("https://example.com/{i}"),
                 Some(format!("https://img.example.com/{i}.jpg")),
+                None,
             );
         }
         assert_eq!(meta.entries.len(), THUMB_META_CAP);
@@ -5062,6 +5175,7 @@ mod tests {
             title: url.to_string(),
             publisher: "P".into(),
             published: String::new(),
+            author: None,
             url: url.to_string(),
             image_url: image_url.map(str::to_owned),
             image_path: None,
@@ -5314,6 +5428,7 @@ mod tests {
             publisher: "Reuters".into(),
             saved_at: 1,
             image_url: None,
+            author: None,
         };
         let prepared = saved_story_prepared(&legacy, &images);
         assert_eq!(
