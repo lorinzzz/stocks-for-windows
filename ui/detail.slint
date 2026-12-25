@@ -108,6 +108,9 @@ component NewsCard inherits Rectangle {
     in property <bool> has-thumb;
     in property <string> tile-initial;
     in property <color> tile-color;
+    // Real artwork size: 140px for a full-width card, smaller inside the
+    // multi-column news grid (see NewsFeed).
+    in property <length> art-size: 140px;
     callback opened();
     callback action(bool); // true saves or unsaves; false copies the link
     private property <bool> actions-open;
@@ -166,8 +169,8 @@ component NewsCard inherits Rectangle {
             // none is available) no placeholder tile is drawn and the text
             // fills the full card width.
             if root.has-thumb : Rectangle {
-                width: 140px;
-                height: 140px;
+                width: root.art-size;
+                height: root.art-size;
                 border-radius: 12px;
                 clip: true;
                 background: root.tile-color;
@@ -233,6 +236,10 @@ component NewsCard inherits Rectangle {
 
 export component NewsFeed inherits Flickable {
     in property <[NewsItem]> news;
+    // Detail-area width supplied by the parent (window minus sidebar). The
+    // column breakpoints key off this rather than the Flickable's own
+    // layout-produced width, which would be a binding loop.
+    in property <length> feed-width;
     in property <string> empty-message: "No recent headlines available.";
     // The detail pane tunes the weight and preferred size; other pages keep
     // the defaults.
@@ -241,6 +248,20 @@ export component NewsFeed inherits Flickable {
     in property <length> feed-min-height: 90px;
     callback opened(string, string, string);
     callback action(string, string, string, bool);
+
+    // Apple Stocks lays ticker/business news out as an adaptive grid, not a
+    // single-column list: one column in a narrow pane (the full-width card
+    // in Apple's Mac still), two columns at medium widths (iPad detail), and
+    // three in a wide/maximized Mac window. Breakpoints are on the feed
+    // width itself, so page feeds widen the same way.
+    private property <int> columns: root.feed-width >= 1240px ? 3
+        : root.feed-width >= 820px ? 2 : 1;
+    private property <length> card-width:
+        (root.feed-width - 32px - (root.columns - 1) * 10px) / root.columns;
+    private property <length> grid-art-size: root.columns >= 3 ? 96px
+        : root.columns == 2 ? 112px : 140px;
+    private property <int> row-count: root.news.length == 0 ? 0
+        : (root.news.length + root.columns - 1) / root.columns;
 
     min-height: root.feed-min-height;
     preferred-height: root.feed-preferred-height;
@@ -259,16 +280,51 @@ export component NewsFeed inherits Flickable {
             font-size: 13px;
             color: Theme.text-secondary;
         }
-        for item in root.news : NewsCard {
-            publisher: item.publisher;
-            headline: item.title;
-            meta: item.published;
-            thumb: item.thumb;
-            has-thumb: item.has-thumb;
-            tile-initial: item.tile-initial;
-            tile-color: item.tile-color;
-            opened => { root.opened(item.url, item.title, item.publisher); }
-            action(save) => { root.action(item.url, item.title, item.publisher, save); }
+        // One row per column group; model order (and therefore the index
+        // used for per-row thumbnail updates) is unchanged.
+        for row in root.row-count : HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+
+            if row * root.columns < root.news.length : NewsCard {
+                width: root.card-width;
+                art-size: root.grid-art-size;
+                publisher: root.news[row * root.columns].publisher;
+                headline: root.news[row * root.columns].title;
+                meta: root.news[row * root.columns].published;
+                thumb: root.news[row * root.columns].thumb;
+                has-thumb: root.news[row * root.columns].has-thumb;
+                tile-initial: root.news[row * root.columns].tile-initial;
+                tile-color: root.news[row * root.columns].tile-color;
+                opened => { root.opened(root.news[row * root.columns].url, root.news[row * root.columns].title, root.news[row * root.columns].publisher); }
+                action(save) => { root.action(root.news[row * root.columns].url, root.news[row * root.columns].title, root.news[row * root.columns].publisher, save); }
+            }
+            if root.columns > 1 && row * root.columns + 1 < root.news.length : NewsCard {
+                width: root.card-width;
+                art-size: root.grid-art-size;
+                publisher: root.news[row * root.columns + 1].publisher;
+                headline: root.news[row * root.columns + 1].title;
+                meta: root.news[row * root.columns + 1].published;
+                thumb: root.news[row * root.columns + 1].thumb;
+                has-thumb: root.news[row * root.columns + 1].has-thumb;
+                tile-initial: root.news[row * root.columns + 1].tile-initial;
+                tile-color: root.news[row * root.columns + 1].tile-color;
+                opened => { root.opened(root.news[row * root.columns + 1].url, root.news[row * root.columns + 1].title, root.news[row * root.columns + 1].publisher); }
+                action(save) => { root.action(root.news[row * root.columns + 1].url, root.news[row * root.columns + 1].title, root.news[row * root.columns + 1].publisher, save); }
+            }
+            if root.columns > 2 && row * root.columns + 2 < root.news.length : NewsCard {
+                width: root.card-width;
+                art-size: root.grid-art-size;
+                publisher: root.news[row * root.columns + 2].publisher;
+                headline: root.news[row * root.columns + 2].title;
+                meta: root.news[row * root.columns + 2].published;
+                thumb: root.news[row * root.columns + 2].thumb;
+                has-thumb: root.news[row * root.columns + 2].has-thumb;
+                tile-initial: root.news[row * root.columns + 2].tile-initial;
+                tile-color: root.news[row * root.columns + 2].tile-color;
+                opened => { root.opened(root.news[row * root.columns + 2].url, root.news[row * root.columns + 2].title, root.news[row * root.columns + 2].publisher); }
+                action(save) => { root.action(root.news[row * root.columns + 2].url, root.news[row * root.columns + 2].title, root.news[row * root.columns + 2].publisher, save); }
+            }
         }
     }
 }
@@ -398,6 +454,9 @@ export component DetailPane inherits Rectangle {
     in property <[float]> volume-bars;
     in property <[StatItem]> stats;
     in property <[NewsItem]> news;
+    // Detail-area width from the shell (window minus sidebar); drives the
+    // news grid's column breakpoints without a layout binding loop.
+    in property <length> feed-width;
     callback range-selected(int);
     callback news-opened(string, string, string);   // url, title, publisher
     callback story-action(string, string, string, bool);
@@ -1020,6 +1079,7 @@ export component DetailPane inherits Rectangle {
             feed-preferred-height: 0px;
             feed-min-height: 0px;
             content-y <=> root.news-content-y;
+            feed-width: root.feed-width;
             news: root.news;
             opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }

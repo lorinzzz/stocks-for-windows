@@ -115,10 +115,11 @@ Sources: reference stills and video frames analyzed at
   It appears only from today through 14 days before the report
   (`EARNINGS_LOOKAHEAD_DAYS` in `src/data/quote.rs`); past or farther dates are
   hidden.
-- News cards: `#1C1C1E` rounded 12 px; publisher 11/600 uppercase tracked;
-  headline 17/700, max 3 lines; meta 12 gray; thumbnail 108 px rounded 10 px
-  **only when the feed supplies an image**; `…` expands `Save / Unsave` and
-  `Copy Link`.
+- News cards: adaptive grid (1 column <820 px detail width, 2 <1240 px,
+  3 ≥1240 px); `#1C1C1E` rounded 12 px; publisher 12/700 uppercase tracked;
+  headline 18/700, max 3 lines; time/byline meta 12 secondary; artwork
+  140/112/96 px by column count, omitted entirely when no usable image
+  exists; `…` expands `Save / Unsave` and `Copy Link`.
 
 ## 5. Watchlist management and menus
 

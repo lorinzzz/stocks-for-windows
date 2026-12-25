@@ -169,6 +169,10 @@ export component MainWindow inherits Window {
         max(200px, min(460px, root.width - 6px - 450px));
     private property <length> effective-sidebar-width:
         min(root.sidebar-width, root.sidebar-max-width);
+    // Width available to the detail column; drives the news grid's column
+    // breakpoints (see NewsFeed in ui/detail.slint).
+    private property <length> detail-width:
+        root.width - root.effective-sidebar-width - 1px;
     // News feed's share of the chart/news split (see ui/detail.slint).
     in-out property <float> news-share: 0.4;
 
@@ -384,6 +388,7 @@ export component MainWindow inherits Window {
             earnings-text: root.detail-earnings;
             custom-range-text: root.detail-custom-range-text;
             custom-range-dragged(a, b) => { root.custom-range-dragged(a, b); }
+            feed-width: root.detail-width;
             news: root.detail-news;
             news-opened(url, title, publisher) => { root.news-opened(url, title, publisher); }
             story-action(url, title, publisher, save) => { root.story-action(url, title, publisher, save); }
@@ -436,6 +441,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 NewsFeed {
+                    feed-width: root.detail-width;
                     news: root.page-news;
                     empty-message: root.news-page == 1 ? "No recent headlines available." : "No saved stories yet.";
                     opened(url, title, publisher) => { root.news-opened(url, title, publisher); }

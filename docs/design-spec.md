@@ -105,7 +105,7 @@ The sidebar is always visible (no show/hide control ships).
 - Per-symbol headlines come from Yahoo's public RSS feed
   (`feeds.finance.yahoo.com/rss/2.0/headline?s={SYMBOL}&region=US&lang=en-US`).
 - The market-wide Business News page uses CNBC's public top-news RSS feed.
-- Card: `#1C1C1E`, radius 12, 16/14 px padding; publisher 12/700 uppercase with tracking, headline 18/700 (max 3 lines), time/byline meta 12 secondary; real publisher-page artwork is 140 px square, while cards without usable artwork draw no placeholder; `…` sits below the content and expands `Save / Unsave` and `Copy Link`.
+- Cards lay out as an adaptive grid: 1 column (<820 px detail width, 140 px artwork), 2 columns (<1240 px, 112 px artwork), 3 columns (≥1240 px, 96 px artwork). Card: `#1C1C1E`, radius 12, 16/14 px padding; publisher 12/700 uppercase with tracking, headline 18/700 (max 3 lines), time/byline meta 12 secondary; cards without usable artwork draw no placeholder; `…` sits below the content and expands `Save / Unsave` and `Copy Link`.
 - The whole card opens the story in the default browser.
 - Saved stories persist locally (max 100, newest first) and are listed on the Saved Stories page.
 
