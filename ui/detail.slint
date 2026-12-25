@@ -114,83 +114,10 @@ component NewsCard inherits Rectangle {
 
     background: Theme.elevated-card;
     border-radius: 12px;
-    height: story.preferred-height;
+    height: card-layout.preferred-height;
 
-    story := HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 12px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 12px;
-
-        VerticalLayout {
-            vertical-stretch: 1;
-            spacing: 4px;
-
-            Text {
-                text: root.publisher.to-uppercase();
-                font-family: Theme.font-text;
-                font-size: 11px;
-                font-weight: 600;
-                letter-spacing: 0.6px;
-                color: Theme.text-secondary;
-                overflow: elide;
-            }
-            Text {
-                text: root.headline;
-                font-family: Theme.font-display;
-                font-size: 17px;
-                font-weight: 700;
-                color: Theme.text-primary;
-                wrap: word-wrap;
-                max-lines: 3;
-                overflow: elide;
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                Text {
-                    text: root.meta;
-                    font-family: Theme.font-text;
-                    font-size: 12px;
-                    color: Theme.text-secondary;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-                Rectangle { width: 28px; height: 18px; }
-            }
-        }
-
-        // Reserved square artwork slot on every card: a normalized 160px
-        // thumbnail when loaded, otherwise the publisher tile. The fixed
-        // size keeps card heights/scroll stable as thumbnails arrive.
-        Rectangle {
-            width: 108px;
-            height: 108px;
-            border-radius: 10px;
-            clip: true;
-            background: root.tile-color;
-            if root.has-thumb : Image {
-                width: 100%;
-                height: 100%;
-                source: root.thumb;
-                image-fit: cover;
-            }
-            if !root.has-thumb : Text {
-                width: 100%;
-                height: 100%;
-                text: root.tile-initial;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                font-family: Theme.font-display;
-                font-size: 42px;
-                font-weight: 700;
-                color: #F2F2F7;
-            }
-        }
-    }
-
-    // Whole-card click target as a sibling of the layout: inside a
-    // VerticalLayout a TouchArea has no preferred height and collapses to 0px.
+    // Whole-card click target first so the action controls declared later
+    // sit above it and do not open the story when clicked.
     card-touch := TouchArea {
         width: parent.width;
         height: parent.height;
@@ -198,29 +125,115 @@ component NewsCard inherits Rectangle {
         clicked => { root.opened(); }
     }
 
-    HorizontalLayout {
-        x: parent.width - self.width - 130px;
-        y: parent.height - self.height - 10px;
-        width: self.preferred-width;
-        height: 24px;
-        spacing: 6px;
-        for label[i] in (root.actions-open ? ["Save / Unsave", "Copy Link", "…"] : ["…"]) : TouchArea {
-            width: action-label.preferred-width + 12px;
-            mouse-cursor: pointer;
-            accessible-role: button;
-            accessible-label: label == "…" ? "Story actions" : label;
-            clicked => {
-                if label == "…" { root.actions-open = !root.actions-open; }
-                else { root.actions-open = false; root.action(label == "Save / Unsave"); }
-            }
-            Rectangle {
-                border-radius: 6px;
-                background: parent.has-hover ? Theme.separator : Theme.elevated-card;
-                action-label := Text {
-                    text: label;
-                    color: Theme.text-primary;
+    card-layout := VerticalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        padding-top: 12px;
+        padding-bottom: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 4px;
+
+                Text {
+                    text: root.publisher.to-uppercase();
                     font-family: Theme.font-text;
-                    font-size: 12px;
+                    font-size: 11px;
+                    font-weight: 600;
+                    letter-spacing: 0.6px;
+                    color: Theme.text-secondary;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.headline;
+                    font-family: Theme.font-display;
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                    max-lines: 3;
+                    overflow: elide;
+                }
+            }
+
+            // Reserved square artwork slot on every card: a normalized 160px
+            // thumbnail when loaded, otherwise the publisher tile. The fixed
+            // size keeps card heights/scroll stable as thumbnails arrive.
+            Rectangle {
+                width: 108px;
+                height: 108px;
+                border-radius: 10px;
+                clip: true;
+                background: root.tile-color;
+                if root.has-thumb : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.thumb;
+                    image-fit: cover;
+                }
+                if !root.has-thumb : Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.tile-initial;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    font-family: Theme.font-display;
+                    font-size: 42px;
+                    font-weight: 700;
+                    color: #F2F2F7;
+                }
+            }
+        }
+
+        // Bottom row: timestamp left, story actions right under the artwork.
+        HorizontalLayout {
+            height: 24px;
+            spacing: 6px;
+            cross-axis-alignment: center;
+
+            Text {
+                text: root.meta;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            action-row := HorizontalLayout {
+                spacing: 4px;
+                alignment: end;
+                cross-axis-alignment: center;
+                for label[i] in (root.actions-open ? ["Save / Unsave", "Copy Link", "…"] : ["…"]) : TouchArea {
+                    width: action-label.preferred-width + 12px;
+                    height: 24px;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: label == "…" ? "Story actions" : label;
+                    clicked => {
+                        if label == "…" { root.actions-open = !root.actions-open; }
+                        else { root.actions-open = false; root.action(label == "Save / Unsave"); }
+                    }
+                    Rectangle {
+                        border-radius: 6px;
+                        background: parent.has-hover ? Theme.separator : transparent;
+                        action-label := Text {
+                            width: 100%;
+                            height: 100%;
+                            text: label;
+                            color: label == "…" ? Theme.text-secondary : Theme.text-primary;
+                            font-family: Theme.font-text;
+                            font-size: label == "…" ? 15px : 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
                 }
             }
         }
@@ -444,6 +457,10 @@ export component DetailPane inherits Rectangle {
     // Chart line/area and period caption follow the selected period; the
     // quote's primary change keeps its own regular-session color.
     private property <color> trend: root.chart-gain ? Theme.gain : Theme.loss;
+    // Hovering recolors the plot blue, matching the reference (readout,
+    // crosshair, dot, line and area all share the accent).
+    private property <color> plot-color: root.hovering && !root.show-custom-range
+        ? Theme.accent : root.trend;
     private property <color> change-trend: root.gain ? Theme.gain : Theme.loss;
     private property <color> grid-color: Theme.separator.with-alpha(0.55);
     private property <length> inset: 16px;
@@ -489,19 +506,96 @@ export component DetailPane inherits Rectangle {
     // point-at takes distance along the line, not candle index. Bisect the
     // monotone x coordinate on Slint's cached path to get the actual drawn y,
     // including flat series and sub-cent moves lost in formatted axis labels.
-    pure function advance(t: float, step: float) -> float {
-        return line.point-at(t + step).x < root.cross-x ? t + step : t;
+    pure function advance-to(x: length, t: float, step: float) -> float {
+        return line.point-at(t + step).x < x ? t + step : t;
     }
     // Five bisections narrow the interval by 32; four passes give 20 bits
     // of precision without scanning the series on every pointer movement.
-    pure function refine(t: float, span: float) -> float {
-        return advance(advance(advance(advance(advance(t, span / 2), span / 4),
-            span / 8), span / 16), span / 32);
+    pure function refine-to(x: length, t: float, span: float) -> float {
+        return advance-to(x, advance-to(x, advance-to(x, advance-to(x,
+            advance-to(x, t, span / 2), span / 4), span / 8), span / 16), span / 32);
     }
-    private property <float> path-position:
-        refine(refine(refine(refine(0, 1), 1 / 32), 1 / 1024), 1 / 32768);
-    private property <length> cross-y: root.series.length == 1 ? plot.height / 2
-        : line.point-at(root.path-position).y;
+    pure function path-position-at(x: length) -> float {
+        return refine-to(x, refine-to(x, refine-to(x, refine-to(x, 0, 1), 1 / 32),
+            1 / 1024), 1 / 32768);
+    }
+    // Drawn y of the cached path at horizontal position x (plot coordinates).
+    pure function line-y-at(x: length) -> length {
+        return root.series.length == 1 ? plot.height / 2
+            : line.point-at(root.path-position-at(x)).y;
+    }
+    private property <length> cross-y: root.line-y-at(root.cross-x);
+
+    // ---- custom-range heading formatting (mirrors session::format_change_*) ----
+    pure function pad3(v: float) -> string {
+        let s = v.to-fixed(0);
+        return v < 10 ? "00" + s : v < 100 ? "0" + s : s;
+    }
+    // Non-recursive (Slint rejects self-calling pure functions): groups up to
+    // a trillion, which is far beyond any displayed change.
+    pure function grouped-whole(v: float) -> string {
+        let w = max(0.0, floor(v));
+        if w >= 1000000000 {
+            let g4 = floor(w / 1000000000);
+            let r3 = w - g4 * 1000000000;
+            let g3 = floor(r3 / 1000000);
+            let r2 = r3 - g3 * 1000000;
+            let g2 = floor(r2 / 1000);
+            let g1 = r2 - g2 * 1000;
+            return g4.to-fixed(0) + "," + root.pad3(g3) + "," + root.pad3(g2) + "," + root.pad3(g1);
+        }
+        if w >= 1000000 {
+            let g3 = floor(w / 1000000);
+            let r2 = w - g3 * 1000000;
+            let g2 = floor(r2 / 1000);
+            let g1 = r2 - g2 * 1000;
+            return g3.to-fixed(0) + "," + root.pad3(g2) + "," + root.pad3(g1);
+        }
+        if w >= 1000 {
+            let g2 = floor(w / 1000);
+            let g1 = w - g2 * 1000;
+            return g2.to-fixed(0) + "," + root.pad3(g1);
+        }
+        return w.to-fixed(0);
+    }
+    pure function unsigned2(v: float) -> string {
+        let a = abs(v);
+        let whole = floor(a);
+        let frac = round((a - whole) * 100);
+        if frac >= 100 {
+            return root.grouped-whole(whole + 1) + ".00";
+        }
+        let frac-text = frac.to-fixed(0);
+        return root.grouped-whole(whole) + "." + (frac < 10 ? "0" + frac-text : frac-text);
+    }
+    pure function signed2(v: float) -> string {
+        let rounded = round(v * 100) / 100;
+        return (rounded < 0 ? "−" : "+") + root.unsigned2(rounded);
+    }
+    // Selected endpoints' prices (0 when unavailable).
+    private property <float> custom-start-price:
+        root.series.length > 0 && root.range-start-index >= 0
+            && root.range-start-index < root.series.length
+            ? root.series[root.range-start-index].price : 0;
+    private property <float> custom-end-price:
+        root.series.length > 0 && root.range-end-index >= 0
+            && root.range-end-index < root.series.length
+            ? root.series[root.range-end-index].price : 0;
+    private property <float> custom-abs: root.custom-end-price - root.custom-start-price;
+    private property <float> custom-pct: root.custom-start-price > 0
+        ? (root.custom-end-price / root.custom-start-price - 1) * 100 : 0;
+    private property <bool> custom-gain: root.custom-start-price > 0 && root.custom-abs > 0;
+    private property <color> custom-color: root.custom-gain ? Theme.gain : Theme.loss;
+    private property <string> custom-heading-left:
+        root.range-start-index >= 0 && root.range-start-index < root.hover-dates.length
+            ? root.hover-dates[root.range-start-index] : "";
+    private property <string> custom-heading-right:
+        root.range-end-index >= 0 && root.range-end-index < root.hover-dates.length
+            ? root.hover-dates[root.range-end-index] : "";
+    private property <string> custom-change-text: root.custom-start-price > 0
+        ? root.signed2(root.custom-abs) : "—";
+    private property <string> custom-pct-text: root.custom-start-price > 0
+        ? root.signed2(root.custom-pct) + "%" : "—";
 
     background: Theme.window-bg;
     if root.symbol.is-empty : Text {
@@ -642,7 +736,43 @@ export component DetailPane inherits Rectangle {
         // Share the same strip so the plot never moves when hover begins.
         Rectangle {
             height: 40px;
-            if !root.hovering : Rectangle {
+            // Custom range heading: dates on line 1, absolute change and
+            // percent side by side on line 2, colored like the selection.
+            if root.show-custom-range : VerticalLayout {
+                width: parent.width - 2 * root.inset;
+                x: root.inset;
+                alignment: center;
+                spacing: 0px;
+                Text {
+                    text: root.custom-heading-left + " – " + root.custom-heading-right;
+                    font-family: Theme.font-text;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 14px;
+                    Text {
+                        text: root.custom-change-text;
+                        font-family: Theme.font-text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: root.custom-color;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.custom-pct-text;
+                        font-family: Theme.font-text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: root.custom-color;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            if !root.hovering && !root.show-custom-range : Rectangle {
                 width: parent.width - 2 * root.inset;
                 for label[i] in root.range-labels : Rectangle {
                     width: min(48px, parent.width / root.range-labels.length);
@@ -673,7 +803,7 @@ export component DetailPane inherits Rectangle {
                 }
             }
 
-            if root.hovering : VerticalLayout {
+            if root.hovering && !root.show-custom-range : VerticalLayout {
                 width: min(self.preferred-width, parent.width - 2 * root.inset);
                 x: (root.inset + root.cross-x - self.width / 2)
                     .clamp(root.inset, parent.width - root.inset - self.width);
@@ -731,8 +861,8 @@ export component DetailPane inherits Rectangle {
                     viewbox-height: 100;
                     fit: ImageFit.fill;
                     stroke-width: 2px;
-                    fill: @linear-gradient(180deg, root.trend.with-alpha(0.22) 0%,
-                        root.trend.with-alpha(0) 100%);
+                    fill: @linear-gradient(180deg, root.plot-color.with-alpha(0.22) 0%,
+                        root.plot-color.with-alpha(0) 100%);
                 }
                 // Previous-close baseline: dotted on 1D only (Apple's
                 // convention); longer ranges use the plain bottom axis line.
@@ -755,13 +885,13 @@ export component DetailPane inherits Rectangle {
                     viewbox-width: 100;
                     viewbox-height: 100;
                     fit: ImageFit.fill;
-                    stroke: root.trend;
+                    stroke: root.plot-color;
                     stroke-width: 2px;
                     stroke-line-cap: LineCap.round;
                     stroke-line-join: LineJoin.round;
                 }
 
-                if root.hovering : Rectangle {
+                if root.hovering && !root.show-custom-range : Rectangle {
                     // Crosshair spans the FULL plot height through the dot,
                     // in accent blue (vision-verified against Apple's
                     // hover-point.png: one continuous top-to-bottom line,
@@ -774,7 +904,7 @@ export component DetailPane inherits Rectangle {
                     background: Theme.accent;
                 }
                 // Leave the plot unclipped so the marker survives at the edges.
-                if root.hovering : Rectangle {
+                if root.hovering && !root.show-custom-range : Rectangle {
                     x: root.cross-x - self.width / 2;
                     y: root.cross-y - self.height / 2;
                     width: 21px;
@@ -794,7 +924,9 @@ export component DetailPane inherits Rectangle {
                     active: root.show-custom-range;
                     start-x: root.index-x(root.range-start-index);
                     end-x: root.index-x(root.range-end-index);
-                    range-text: root.custom-range-text;
+                    start-y: root.line-y-at(root.index-x(root.range-start-index));
+                    end-y: root.line-y-at(root.index-x(root.range-end-index));
+                    trend-color: root.custom-color;
                 }
 
                 plot-ta := TouchArea {

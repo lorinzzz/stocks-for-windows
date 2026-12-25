@@ -1,18 +1,20 @@
-// Custom-range drag overlay for the detail chart (v2 feature).
+// Custom-range drag overlay for the detail chart.
 //
 // Purely visual and input-transparent: there is deliberately NO TouchArea in
 // this component, so the chart's existing TouchArea keeps receiving the drag.
 // The orchestrator places this element over the chart plot and drives the
 // properties while the pointer is dragged; start-x/end-x are expressed in this
 // overlay's own width, i.e. the same coordinate space as the plot TouchArea's
-// mouse-x.
+// mouse-x. start-y/end-y are the chart-line positions at the two endpoints.
 import { Theme } from "theme.slint";
 
 export component CustomRangeOverlay inherits Rectangle {
     in property <bool> active;
     in property <length> start-x;     // relative to the overlay's own width
     in property <length> end-x;
-    in property <string> range-text;  // e.g. "$141.22  →  $145.10   +2.75%"
+    in property <length> start-y;     // chart line y at the drag origin
+    in property <length> end-y;
+    in property <color> trend-color: #30D158;
 
     visible: root.active;
     background: transparent;
@@ -20,56 +22,70 @@ export component CustomRangeOverlay inherits Rectangle {
     // Normalized span so a drag in either direction renders identically.
     private property <length> left-x: min(root.start-x, root.end-x);
     private property <length> right-x: max(root.start-x, root.end-x);
-    private property <length> span-width: root.right-x - root.left-x;
+    private property <length> span-width: max(0px, root.right-x - root.left-x);
 
-    // Translucent accent wash over the selected span (18% alpha matches the
-    // SelectionFill convention in docs/design-spec.md §3).
+    // Dim everything outside the selected range so the span reads as active.
     Rectangle {
-        x: root.left-x;
-        width: root.span-width;
-        background: Theme.accent.with-alpha(0.18);
+        x: 0;
+        y: 0;
+        width: max(0px, root.left-x);
+        height: parent.height;
+        background: Theme.window-bg.with-alpha(0.55);
+    }
+    Rectangle {
+        x: root.right-x;
+        y: 0;
+        width: max(0px, root.width - root.right-x);
+        height: parent.height;
+        background: Theme.window-bg.with-alpha(0.55);
     }
 
-    // 1px accent boundary lines at both ends of the span, full plot height.
+    // Translucent trend wash over the selected span. Matches the reference's
+    // colored range fill and the 18% SelectionFill convention.
     Rectangle {
         x: root.left-x;
+        y: 0;
+        width: root.span-width;
+        height: parent.height;
+        background: root.trend-color.with-alpha(0.18);
+    }
+
+    // 1px trend boundary lines at both ends of the span, full plot height.
+    Rectangle {
+        x: root.left-x;
+        y: 0;
         width: 1px;
-        background: Theme.accent;
+        height: parent.height;
+        background: root.trend-color;
     }
     Rectangle {
         x: root.right-x - 1px;
+        y: 0;
         width: 1px;
-        background: Theme.accent;
+        height: parent.height;
+        background: root.trend-color;
     }
 
-    // Floating readout: ~24px tall, horizontally centered over the span and
-    // clamped inside the overlay width so it never runs off either edge.
-    // Placed at the overlay's top edge (y: 0); the orchestrator offsets the
-    // overlay if the chip should float above the plot instead.
-    readout := Rectangle {
-        height: 24px;
-        width: min(readout-row.preferred-width, root.width);
-        x: (root.left-x + root.span-width / 2 - self.width / 2)
-            .clamp(0px, root.width - self.width);
-        y: 0px;
-        border-radius: 6px;
-        background: Theme.elevated-card;
-        border-width: 1px;
-        border-color: Theme.separator;
-
-        readout-row := HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            Text {
-                text: root.range-text;
-                font-family: Theme.font-text;
-                font-size: 12px;
-                font-weight: 700;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-        }
+    // Endpoint dots sit on the chart line at each boundary, with a
+    // window-colored ring that interrupts the boundary line like the hover dot.
+    Rectangle {
+        x: root.start-x - self.width / 2;
+        y: root.start-y - self.height / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.trend-color;
+        border-width: 2px;
+        border-color: Theme.window-bg;
+    }
+    Rectangle {
+        x: root.end-x - self.width / 2;
+        y: root.end-y - self.height / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.trend-color;
+        border-width: 2px;
+        border-color: Theme.window-bg;
     }
 }

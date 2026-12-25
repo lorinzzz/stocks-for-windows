@@ -29,9 +29,9 @@ use std::io::Write;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REGULAR_REFRESH_MS: u64 = 60_000;
@@ -63,12 +63,16 @@ enum Request {
 }
 
 /// What the detail pane is currently showing. The UI updates this
-/// synchronously on selection/range changes so the worker can drop
+/// synchronously on selection/range/page changes so the worker can drop
 /// superseded queued requests before spending a network call on them.
+/// `page` is the visible news page (0 ticker feed, 1 Business News, 2 Saved
+/// Stories); the thumbnail worker uses it to stop work for a page the user
+/// has already left (between item fetches, never mid-request).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DetailFocus {
     symbol: String,
     range: ChartRange,
+    page: i32,
 }
 
 impl DetailFocus {
@@ -200,21 +204,30 @@ struct NewsPrepared {
 
 /// Thumbnail download job handed to the dedicated thumbnail worker, so slow
 /// image hosts never block quote refreshes on the main worker. Feed jobs
+/// (ticker feed by symbol, or the Business News feed with an empty symbol)
 /// resolve missing artwork and then update the matching feed in place; saved
-/// jobs only fetch/load artwork for the saved rows in bounded batches.
+/// jobs resolve artwork for the Saved Stories rows in bounded batches.
+/// `order` is a shared monotonic sequence so the worker can serve the latest
+/// work first; `Saved.seq` is the page generation that retires stale jobs.
 enum ThumbJob {
     Feed {
+        order: u64,
         symbol: String,
         items: Vec<NewsPrepared>,
     },
     Saved {
         seq: u64,
+        order: u64,
         items: Vec<NewsPrepared>,
     },
 }
 
-/// Bounded concurrency for artwork/metadata work on the thumbnail worker.
+/// Bounded concurrency for artwork/metadata work of one job order.
 const THUMB_CONCURRENCY: usize = 3;
+/// Fixed artwork worker pool. The extra slot beyond `THUMB_CONCURRENCY` is
+/// reserved for newer work: when the user switches symbols, the newest ticker
+/// job can start while an older job's blocking requests are still returning.
+const THUMB_WORKERS: usize = THUMB_CONCURRENCY + 1;
 /// Article-URL -> resolved image-URL index shared with save/open handlers.
 const STORY_IMAGE_CAP: usize = 512;
 /// Per-worker cache of article metadata so feed refreshes do not refetch HTML.
@@ -222,16 +235,21 @@ const THUMB_META_CAP: usize = 256;
 const THUMB_MISS_TTL: Duration = Duration::from_secs(120);
 
 /// Shared handles used by the saved-page callbacks to enqueue bounded
-/// artwork loads and retire stale ones when the page is left.
+/// artwork loads and retire stale ones when the page is left. `focus` also
+/// carries the visible news page so feed jobs can stop between item fetches
+/// once the user leaves the page; `order_seq` numbers jobs across kinds.
 #[derive(Clone)]
 struct NewsUi {
     thumb_tx: Sender<ThumbJob>,
     story_images: Shared<StoryImageIndex>,
     saved_seq: Arc<AtomicU64>,
+    order_seq: Arc<AtomicU64>,
+    focus: Shared<DetailFocus>,
 }
 
 /// Bounded article-URL -> image-URL map. Used when a story is saved or opened
-/// so the saved row can persist the resolved artwork URL.
+/// so the saved row can persist the resolved artwork URL, and persisted to a
+/// small JSON index so artwork URLs survive restarts.
 #[derive(Default)]
 struct StoryImageIndex {
     images: HashMap<String, String>,
@@ -239,24 +257,229 @@ struct StoryImageIndex {
 }
 
 impl StoryImageIndex {
-    fn insert(&mut self, article_url: &str, image_url: &str) {
+    /// Insert or refresh a mapping. Returns whether the stored URL changed.
+    fn insert(&mut self, article_url: &str, image_url: &str) -> bool {
         let key = article_url.trim();
-        if key.is_empty() || image_url.trim().is_empty() {
-            return;
+        let image = image_url.trim();
+        if key.is_empty() || image.is_empty() {
+            return false;
         }
+        let changed = self.images.get(key).map(String::as_str) != Some(image);
         self.order.retain(|existing| existing != key);
         self.order.push_back(key.to_owned());
-        self.images.insert(key.to_owned(), image_url.trim().to_owned());
+        self.images.insert(key.to_owned(), image.to_owned());
         while self.images.len() > STORY_IMAGE_CAP {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             self.images.remove(&oldest);
         }
+        changed
     }
 
     fn get(&self, article_url: &str) -> Option<String> {
         self.images.get(article_url.trim()).cloned()
+    }
+
+    /// Entries oldest-first, bounded, for persistence.
+    fn snapshot(&self) -> Vec<(String, String)> {
+        self.order
+            .iter()
+            .filter_map(|key| self.images.get(key).map(|image| (key.clone(), image.clone())))
+            .collect()
+    }
+
+    /// Rebuild from persisted entries (oldest-first); the cap keeps the newest.
+    fn from_entries(entries: Vec<(String, String)>) -> Self {
+        let mut index = Self::default();
+        for (article, image) in entries {
+            index.insert(&article, &image);
+        }
+        index
+    }
+}
+
+/// Keep the newest job per independent work key (one ticker feed per symbol,
+/// the Business feed, the Saved page), then serve the latest work first.
+/// Coalescing is per key so a Business job never discards a queued ticker
+/// job (needed when the user returns to the ticker feed), and a newer Saved
+/// job is not starved by an older Feed job.
+fn coalesce_thumb_jobs(jobs: Vec<ThumbJob>) -> Vec<ThumbJob> {
+    let mut feeds: Vec<ThumbJob> = Vec::new();
+    let mut saved: Option<ThumbJob> = None;
+    for job in jobs {
+        match &job {
+            ThumbJob::Feed { symbol, .. } => {
+                let existing = feeds.iter_mut().find(|candidate| match candidate {
+                    ThumbJob::Feed { symbol: s, .. } => s == symbol,
+                    ThumbJob::Saved { .. } => false,
+                });
+                if let Some(slot) = existing {
+                    if job.order() > slot.order() {
+                        *slot = job;
+                    }
+                } else {
+                    feeds.push(job);
+                }
+            }
+            ThumbJob::Saved { .. } => {
+                if saved.as_ref().is_none_or(|slot| job.order() > slot.order()) {
+                    saved = Some(job);
+                }
+            }
+        }
+    }
+    let mut batch = feeds;
+    if let Some(job) = saved {
+        batch.push(job);
+    }
+    batch.sort_by_key(|job| std::cmp::Reverse(job.order()));
+    batch
+}
+
+impl ThumbJob {
+    fn order(&self) -> u64 {
+        match self {
+            ThumbJob::Feed { order, .. } | ThumbJob::Saved { order, .. } => *order,
+        }
+    }
+
+    /// Split one job into schedulable item tasks. Rows seeded from disk cache
+    /// (already carrying `image_path`) are not queued.
+    fn into_tasks(self) -> Vec<ThumbTask> {
+        match self {
+            ThumbJob::Feed { order, symbol, items } => items
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| item.image_path.is_none())
+                .map(|(index, item)| ThumbTask {
+                    order,
+                    kind: ThumbTaskKind::Feed {
+                        symbol: symbol.clone(),
+                    },
+                    index,
+                    item,
+                })
+                .collect(),
+            ThumbJob::Saved { seq, order, items } => items
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| item.image_path.is_none())
+                .map(|(index, item)| ThumbTask {
+                    order,
+                    kind: ThumbTaskKind::Saved { seq },
+                    index,
+                    item,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Whether a feed job is still relevant to the visible detail pane: the
+/// Business feed only while page 1 is showing, a ticker feed while its symbol
+/// is the selected focus (the ticker feed model is kept for return from the
+/// full-page feeds).
+fn thumb_feed_relevant(focus: &DetailFocus, symbol: &str) -> bool {
+    if symbol.is_empty() {
+        focus.page == 1
+    } else {
+        focus.matches_symbol(symbol)
+    }
+}
+
+/// One item of thumbnail work, schedulable independently of the rest of its
+/// job so a newer job never waits for a whole older job to finish. `index` is
+/// the row in the feed/page model the result applies to.
+struct ThumbTask {
+    order: u64,
+    kind: ThumbTaskKind,
+    index: usize,
+    item: NewsPrepared,
+}
+
+/// Which feed/page a thumbnail task belongs to (also its superseding key).
+#[derive(Clone, Debug)]
+enum ThumbTaskKind {
+    /// Ticker feed for `symbol`, or the Business News feed for `""`.
+    Feed { symbol: String },
+    /// Saved Stories page generation `seq`.
+    Saved { seq: u64 },
+}
+
+impl ThumbTaskKind {
+    /// Tasks for the same work key supersede each other while still queued.
+    fn same_work(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ThumbTaskKind::Feed { symbol: a }, ThumbTaskKind::Feed { symbol: b }) => a == b,
+            (ThumbTaskKind::Saved { .. }, ThumbTaskKind::Saved { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Deterministic-ish priority for a thumbnail task at execution time. This is
+/// re-checked before every network attempt (but cannot interrupt a request
+/// that is already in flight).
+fn thumb_task_relevant(kind: &ThumbTaskKind, focus: &DetailFocus, saved_current: u64) -> bool {
+    match kind {
+        ThumbTaskKind::Feed { symbol } => thumb_feed_relevant(focus, symbol),
+        ThumbTaskKind::Saved { seq } => *seq == saved_current && focus.page == 2,
+    }
+}
+
+/// Global item scheduler for the fixed thumbnail worker pool.
+///
+/// Tasks are served newest `order` first (the ticker the user just switched
+/// to), and at most `THUMB_CONCURRENCY` tasks of one order run at a time.
+/// With `THUMB_WORKERS = THUMB_CONCURRENCY + 1` threads, one worker is always
+/// free to start the latest job even while an older job's blocking requests
+/// are still occupying the rest. No new threads or requests are created per
+/// switch; queued work for an older job order is skipped by the relevance
+/// check when a worker picks it up.
+#[derive(Default)]
+struct ThumbScheduler {
+    queue: Vec<ThumbTask>,
+    active: HashMap<u64, usize>,
+}
+
+impl ThumbScheduler {
+    /// Queue one task. Older queued (not yet started) tasks for the same work
+    /// key are dropped, since the newer job supersedes them.
+    fn enqueue(&mut self, task: ThumbTask) {
+        let kind = task.kind.clone();
+        self.queue
+            .retain(|queued| !(queued.kind.same_work(&kind) && queued.order < task.order));
+        self.queue.push(task);
+    }
+
+    /// Take the newest task that may start now, or None when the queue is
+    /// empty or only tasks of saturated orders remain.
+    fn take_next(&mut self) -> Option<ThumbTask> {
+        let index = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| {
+                self.active.get(&task.order).copied().unwrap_or(0) < THUMB_CONCURRENCY
+            })
+            .max_by_key(|(_, task)| task.order)
+            .map(|(index, _)| index)?;
+        let task = self.queue.remove(index);
+        *self.active.entry(task.order).or_insert(0) += 1;
+        Some(task)
+    }
+
+    /// A taken task finished or was skipped. Returns whether all work is done
+    /// (used to persist the resolved image index once per burst).
+    fn finish(&mut self, order: u64) -> bool {
+        if let Some(count) = self.active.get_mut(&order) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.active.remove(&order);
+            }
+        }
+        self.queue.is_empty() && self.active.is_empty()
     }
 }
 
@@ -296,13 +519,23 @@ impl ThumbMetaCache {
 /// Resolve one story's artwork URL using the metadata cache, then fetch and
 /// normalize its thumbnail. Updates `image_url` on the prepared item and the
 /// shared story-image index (so later saves persist the URL).
+///
+/// `alive` is re-checked between attempts (before each image download and
+/// before the article metadata request). It cannot interrupt a request already
+/// in flight, but once it reports the task is stale the remaining attempts are
+/// skipped, no miss is cached, and the resolved mapping is not recorded.
+/// Returns whether the shared story-image index changed.
 fn fill_story_thumb(
     client: &reqwest::blocking::Client,
     cache: &news::ThumbCache,
     meta: &Shared<ThumbMetaCache>,
     story_images: &Shared<StoryImageIndex>,
     item: &mut NewsPrepared,
-) {
+    alive: &dyn Fn() -> bool,
+) -> bool {
+    if !alive() {
+        return false;
+    }
     let feed_image = item
         .image_url
         .as_deref()
@@ -310,66 +543,121 @@ fn fill_story_thumb(
         .filter(|url| news::is_usable_image_url(url))
         .map(news::preferred_image_url);
     let cached = meta.lock().unwrap().get(&item.url);
+    let remembered = story_images.lock().unwrap().get(&item.url);
     let mut attempted = Vec::new();
+    let aborted = std::cell::Cell::new(false);
     let mut download = |url: String| {
-        if attempted.contains(&url) {
+        if aborted.get() || attempted.contains(&url) {
+            return None;
+        }
+        if !alive() {
+            aborted.set(true);
             return None;
         }
         let path = news::fetch_thumb(client, cache, &url);
         attempted.push(url.clone());
+        if !alive() {
+            aborted.set(true);
+            return None;
+        }
         path.map(|path| (url, path))
     };
-    let artwork = cached
+    let mut artwork = cached
         .clone()
         .flatten()
         .into_iter()
+        .chain(remembered)
         .chain(feed_image)
-        .find_map(&mut download)
-        .or_else(|| {
-            if cached == Some(None) {
-                return None;
-            }
-            news::article_image_urls(client, &item.url)
-                .into_iter()
-                .find_map(download)
-        });
+        .find_map(&mut download);
+    if artwork.is_none() && !aborted.get() && cached != Some(None) && alive() {
+        artwork = news::article_image_urls(client, &item.url)
+            .into_iter()
+            .find_map(&mut download);
+    }
+    if aborted.get() || !alive() {
+        // Stale: leave the item unresolved for the next look at this feed and
+        // do not poison the metadata cache with a cancellation miss.
+        return false;
+    }
     if let Some((url, path)) = artwork {
-        story_images.lock().unwrap().insert(&item.url, &url);
+        let changed = story_images.lock().unwrap().insert(&item.url, &url);
         meta.lock().unwrap().insert(&item.url, Some(url.clone()));
         item.image_url = Some(url);
         item.image_path = Some(path);
+        changed
     } else {
         if cached != Some(None) {
             meta.lock().unwrap().insert(&item.url, None);
         }
         item.image_url = None;
         item.image_path = None;
+        false
     }
 }
 
-/// Run `work` over item indices with at most `THUMB_CONCURRENCY` threads.
-fn for_each_bounded<F>(indices: &[usize], work: F)
-where
-    F: Fn(usize) + Sync,
-{
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    if indices.is_empty() {
-        return;
-    }
-    let next = AtomicUsize::new(0);
-    let workers = THUMB_CONCURRENCY.min(indices.len());
-    let work = &work;
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let slot = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&index) = indices.get(slot) else {
-                    break;
-                };
-                work(index);
-            });
+/// Execute one scheduled thumbnail task on a worker thread. Ends early when
+/// the task is no longer relevant (focus/page changed); an in-flight request
+/// already started runs to completion but its result is applied only behind
+/// the UI-thread guards, and no further attempts are made for the task.
+struct ThumbTaskRunner<'a> {
+    client: &'a reqwest::blocking::Client,
+    cache: &'a news::ThumbCache,
+    meta: &'a Shared<ThumbMetaCache>,
+    story_images: &'a Shared<StoryImageIndex>,
+    thumb_focus: &'a Shared<DetailFocus>,
+    saved_seq: &'a Arc<AtomicU64>,
+    dirty: &'a Arc<AtomicBool>,
+    weak: &'a slint::Weak<MainWindow>,
+}
+
+impl ThumbTaskRunner<'_> {
+    fn run(&self, task: ThumbTask) {
+        let ThumbTask {
+            kind, index, mut item, ..
+        } = task;
+        let alive = || {
+            let focus = self.thumb_focus.lock().unwrap();
+            thumb_task_relevant(&kind, &focus, self.saved_seq.load(Ordering::SeqCst))
+        };
+        if !alive() {
+            return;
         }
-    });
+        if fill_story_thumb(
+            self.client,
+            self.cache,
+            self.meta,
+            self.story_images,
+            &mut item,
+            &alive,
+        ) {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        if item.image_path.is_none() || !alive() {
+            return;
+        }
+        let weak = self.weak.clone();
+        let kind_ui = kind.clone();
+        let saved_ui = self.saved_seq.clone();
+        let _ = invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            match kind_ui {
+                ThumbTaskKind::Feed { symbol } => {
+                    if symbol.is_empty() {
+                        if app.get_news_page() == 1 {
+                            apply_story_thumb(&app.get_page_news(), index, &item);
+                        }
+                    } else if app.get_selected_symbol() == symbol.as_str() {
+                        apply_story_thumb(&app.get_detail_news(), index, &item);
+                    }
+                }
+                ThumbTaskKind::Saved { seq } => {
+                    if saved_ui.load(Ordering::SeqCst) == seq && app.get_news_page() == 2 {
+                        apply_story_thumb(&app.get_page_news(), index, &item);
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1089,13 +1377,58 @@ fn apply_story_thumb(current: &ModelRc<crate::NewsItem>, index: usize, item: &Ne
 }
 
 /// Record resolved image URLs for the stories currently on screen so saving
-/// or opening a story can attach/persist its artwork URL.
+/// or opening a story can attach/persist its artwork URL. Returns whether
+/// the shared index changed (so the caller can persist it).
 fn remember_news_images(story_images: &Shared<StoryImageIndex>, items: &[NewsPrepared]) {
     let mut index = story_images.lock().unwrap();
     for item in items {
-        if let Some(image_url) = item.image_url.as_deref() {
-            index.insert(&item.url, image_url);
+        if !index.images.contains_key(item.url.trim()) {
+            if let Some(image_url) = item.image_url.as_deref() {
+                index.insert(&item.url, image_url);
+            }
         }
+    }
+}
+
+/// Seed already-known artwork on a prepared feed before the text-first paint:
+/// prefer the already-resolved image URL (persisted across launches), else the
+/// feed-native image URL, and attach the cached 160px file when it is on disk.
+/// Warm reloads therefore keep showing artwork instead of flashing publisher
+/// tiles. Returns whether any row still needs the thumbnail worker.
+fn seed_feed_artwork(
+    items: &mut [NewsPrepared],
+    story_images: &Shared<StoryImageIndex>,
+    cache: &news::ThumbCache,
+) -> bool {
+    for item in items.iter_mut() {
+        if item.image_path.is_some() {
+            continue;
+        }
+        let resolved = story_images.lock().unwrap().get(&item.url);
+        let feed_url = item
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| news::is_usable_image_url(url))
+            .map(news::preferred_image_url);
+        if let Some((url, path)) = resolved.into_iter().chain(feed_url).find_map(|url| {
+            news::cached_normalized_thumb(cache, &url).map(|path| (url, path))
+        }) {
+            item.image_url = Some(url);
+            item.image_path = Some(path);
+        }
+    }
+    items.iter().any(|item| item.image_path.is_none())
+}
+
+/// Persist the bounded article-to-image index (best effort, off the UI thread).
+fn persist_story_images(story_images: &Shared<StoryImageIndex>, path: Option<&Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let entries = story_images.lock().unwrap().snapshot();
+    if let Err(error) = news::save_article_images(path, &entries) {
+        eprintln!("Couldn't save Stocks news artwork index: {error}");
     }
 }
 
@@ -1243,6 +1576,7 @@ fn show_symbol(
         let mut current = focus.lock().unwrap();
         current.symbol = symbol.to_owned();
         current.range = range;
+        current.page = 0;
     }
     app.set_news_page(0);
     if app.get_selected_symbol() != symbol {
@@ -1432,6 +1766,10 @@ fn open_news_page(
     // Leaving the current page retires its thumbnail jobs between batches.
     news_ui.saved_seq.fetch_add(1, Ordering::SeqCst);
     app.set_news_page(page);
+    // Publish the visible page so the thumbnail worker stops work for the
+    // page the user just left (between item fetches; in-flight HTTP is not
+    // interrupted).
+    news_ui.focus.lock().unwrap().page = page;
     if page == 1 {
         app.set_page_news(ModelRc::default());
         // Reopening the page is an explicit refresh: bypass the cache.
@@ -1854,94 +2192,127 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     // Shared by the chart, quote, and artwork workers to retire old requests.
     let focus: Shared<DetailFocus> = Arc::new(Mutex::new(DetailFocus::default()));
     let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbJob>();
-    let story_images: Shared<StoryImageIndex> =
-        Arc::new(Mutex::new(StoryImageIndex::default()));
+    // Bounded article-URL -> image-URL index, persisted across launches so a
+    // saved story or a later feed load can reuse the resolved artwork URL
+    // without fetching article metadata again.
+    let article_images_path = news::default_article_images_path();
+    let story_images: Shared<StoryImageIndex> = Arc::new(Mutex::new(
+        article_images_path
+            .as_deref()
+            .map(|path| StoryImageIndex::from_entries(news::load_article_images(path)))
+            .unwrap_or_default(),
+    ));
     let saved_seq = Arc::new(AtomicU64::new(0));
+    let order_seq = Arc::new(AtomicU64::new(0));
     let news_ui = NewsUi {
         thumb_tx: thumb_tx.clone(),
         story_images: story_images.clone(),
         saved_seq: saved_seq.clone(),
+        order_seq: order_seq.clone(),
+        focus: focus.clone(),
     };
+    // One ThumbCache instance shared by the quote worker (warm seeding) and
+    // the artwork worker; its in-memory directory index must not diverge.
+    let thumb_cache_dir = news::default_thumb_cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("stocks").join("news-thumbs"));
+    let thumb_cache = news::ThumbCache::new(thumb_cache_dir);
 
-    // Dedicated thumbnail worker: metadata checks, artwork downloads, the
+    // Dedicated thumbnail workers: metadata checks, artwork downloads, the
     // byte/pixel caps and the local 160px normalization all run here, off
     // both the UI thread and the quote worker (a slow image host must never
     // delay quotes). Results are applied back on the UI thread via
     // invoke_from_event_loop, in place, behind stale-feed/page guards.
+    //
+    // A fixed pool (`THUMB_WORKERS`) serves a shared item scheduler
+    // (`ThumbScheduler`): newest work first, at most `THUMB_CONCURRENCY`
+    // items of one job order in flight, so the newest ticker keeps a free
+    // worker while an older job's blocking HTTP requests are still returning.
+    // In-flight requests are never claimed to be cancelled; relevance is
+    // re-checked before each item and between metadata/image attempts.
     {
         let weak = app.as_weak();
-        let cache_dir = news::default_thumb_cache_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join("stocks").join("news-thumbs"));
+        let cache = thumb_cache.clone();
         let story_images_w = story_images.clone();
         let saved_seq_w = saved_seq.clone();
         let thumb_focus = focus.clone();
-        std::thread::spawn(move || {
-            let Ok(client) = news::default_thumb_client() else {
-                return;
-            };
-            let cache = news::ThumbCache::new(cache_dir);
-            let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
-            while let Ok(job) = thumb_rx.recv() {
-                match job {
-                    ThumbJob::Feed { symbol, items } => {
-                        if !symbol.is_empty() && !thumb_focus.lock().unwrap().matches_symbol(&symbol) {
-                            continue;
+        let article_images_path_w = article_images_path.clone();
+        let meta: Shared<ThumbMetaCache> = Arc::new(Mutex::new(ThumbMetaCache::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let scheduler = Arc::new((Mutex::new(ThumbScheduler::default()), Condvar::new()));
+
+        for _ in 0..THUMB_WORKERS {
+            let scheduler = scheduler.clone();
+            let weak = weak.clone();
+            let cache = cache.clone();
+            let meta = meta.clone();
+            let story_images_w = story_images_w.clone();
+            let saved_seq_w = saved_seq_w.clone();
+            let thumb_focus = thumb_focus.clone();
+            let article_images_path_w = article_images_path_w.clone();
+            let dirty = dirty.clone();
+            std::thread::spawn(move || {
+                let Ok(client) = news::default_thumb_client() else {
+                    return;
+                };
+                loop {
+                    let task = {
+                        let (lock, cv) = &*scheduler;
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            if let Some(task) = guard.take_next() {
+                                break task;
+                            }
+                            guard = cv.wait(guard).unwrap();
                         }
-                        let indices: Vec<usize> = (0..items.len()).collect();
-                        for_each_bounded(&indices, |index| {
-                            if !symbol.is_empty() && !thumb_focus.lock().unwrap().matches_symbol(&symbol) {
-                                return;
-                            }
-                            let mut item = items[index].clone();
-                            fill_story_thumb(&client, &cache, &meta, &story_images_w, &mut item);
-                            if item.image_path.is_none() {
-                                return;
-                            }
-                            let weak = weak.clone();
-                            let symbol = symbol.clone();
-                            let _ = invoke_from_event_loop(move || {
-                                let Some(app) = weak.upgrade() else { return };
-                                if symbol.is_empty() && app.get_news_page() == 1 {
-                                    apply_story_thumb(&app.get_page_news(), index, &item);
-                                } else if !symbol.is_empty() && app.get_selected_symbol() == symbol.as_str() {
-                                    apply_story_thumb(&app.get_detail_news(), index, &item);
-                                }
-                            });
-                        });
+                    };
+                    let order = task.order;
+                    ThumbTaskRunner {
+                        client: &client,
+                        cache: &cache,
+                        meta: &meta,
+                        story_images: &story_images_w,
+                        thumb_focus: &thumb_focus,
+                        saved_seq: &saved_seq_w,
+                        dirty: &dirty,
+                        weak: &weak,
                     }
-                    ThumbJob::Saved { seq, items } => {
-                        let pending: Vec<usize> = items
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, item)| item.image_url.is_some())
-                            .map(|(index, _)| index)
-                            .collect();
-                        for_each_bounded(&pending, |index| {
-                            if saved_seq_w.load(Ordering::SeqCst) != seq {
-                                return;
-                            }
-                            let mut item = items[index].clone();
-                            item.image_path = item
-                                .image_url
-                                .as_deref()
-                                .and_then(|url| news::fetch_thumb(&client, &cache, url));
-                            if item.image_path.is_none() {
-                                return;
-                            }
-                            let weak = weak.clone();
-                            let seq_ui = saved_seq_w.clone();
-                            let _ = invoke_from_event_loop(move || {
-                                if seq_ui.load(Ordering::SeqCst) != seq {
-                                    return;
-                                }
-                                let Some(app) = weak.upgrade() else { return };
-                                if app.get_news_page() == 2 {
-                                    apply_story_thumb(&app.get_page_news(), index, &item);
-                                }
-                            });
-                        });
+                    .run(task);
+                    let idle = {
+                        let (lock, cv) = &*scheduler;
+                        let idle = lock.lock().unwrap().finish(order);
+                        cv.notify_all();
+                        idle
+                    };
+                    if idle && dirty.swap(false, Ordering::Relaxed) {
+                        persist_story_images(&story_images_w, article_images_path_w.as_deref());
                     }
                 }
+            });
+        }
+
+        // Dispatcher: coalesce queued jobs, split them into item tasks and
+        // enqueue them immediately. It never waits for network work.
+        std::thread::spawn(move || {
+            while let Ok(first_job) = thumb_rx.recv() {
+                let mut jobs = vec![first_job];
+                while let Ok(next) = thumb_rx.try_recv() {
+                    jobs.push(next);
+                }
+                let mut tasks = Vec::new();
+                for job in coalesce_thumb_jobs(jobs) {
+                    tasks.extend(job.into_tasks());
+                }
+                if tasks.is_empty() {
+                    continue;
+                }
+                let (lock, cv) = &*scheduler;
+                {
+                    let mut guard = lock.lock().unwrap();
+                    for task in tasks {
+                        guard.enqueue(task);
+                    }
+                }
+                cv.notify_all();
             }
         });
     }
@@ -1995,6 +2366,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     *focus.lock().unwrap() = DetailFocus {
         symbol: app.get_selected_symbol().to_string(),
         range: range_at(app.get_selected_range()),
+        page: 0,
     };
 
     {
@@ -3173,6 +3545,8 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
     let thumb_tx_w = thumb_tx.clone();
     let focus_w = focus.clone();
     let story_images_qw = story_images.clone();
+    let thumb_cache_qw = thumb_cache.clone();
+    let order_seq_qw = order_seq.clone();
     std::thread::spawn(move || {
         let search_client = search::default_client();
         let mut news_cache = NewsCache::default();
@@ -3496,7 +3870,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         if !business && !focus_w.lock().unwrap().matches_symbol(&symbol) {
                             continue;
                         }
-                        let prepared: Vec<NewsPrepared> = items
+                        let mut prepared: Vec<NewsPrepared> = items
                             .into_iter()
                             .map(|n| NewsPrepared {
                                 title: n.title,
@@ -3508,13 +3882,19 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                             })
                             .collect();
 
-                        // Feed-native image URLs (when a feed ships any) are
-                        // known before the artwork worker runs; remember them
-                        // immediately for early saves.
+                        // Seed already-known artwork (resolved URL first, then
+                        // a feed-native image URL) from the shared disk cache;
+                        // warm reloads keep showing artwork instead of
+                        // flashing publisher tiles.
+                        let needs_thumbs =
+                            seed_feed_artwork(&mut prepared, &story_images_qw, &thumb_cache_qw);
+
+                        // Feed-native/resolved image URLs are known before the
+                        // artwork worker runs; remember them immediately for
+                        // early saves and persist the bounded index.
                         remember_news_images(&story_images_qw, &prepared);
 
                         // Text first (never waits on thumbnails)...
-                        let needs_thumbs = !prepared.is_empty();
                         let weak = weak.clone();
                         let ui_items = prepared.clone();
                         let ui_symbol = symbol.clone();
@@ -3530,11 +3910,16 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                         });
 
                         // ...then let the thumbnail worker resolve og:image /
-                        // fetch artwork in the background and update rows in
-                        // place (bounded concurrency, stale results dropped).
+                        // fetch artwork for rows that still have none, in the
+                        // background and in place (bounded concurrency, stale
+                        // results dropped). Seeded rows are not queued.
                         if needs_thumbs {
                             thumb_tx_w
-                                .send(ThumbJob::Feed { symbol, items: prepared })
+                                .send(ThumbJob::Feed {
+                                    order: order_seq_qw.fetch_add(1, Ordering::SeqCst) + 1,
+                                    symbol,
+                                    items: prepared,
+                                })
                                 .ok();
                         }
                     }
@@ -3796,8 +4181,8 @@ fn open_web_url(url: &str) {    if url.starts_with("https://") || url.starts_wit
 }
 
 /// Render the Saved Stories page: every saved row appears immediately with
-/// its publisher tile (legacy rows have no artwork and stay that way). Rows
-/// with a known artwork URL are then loaded lazily by the thumbnail worker in
+/// its publisher tile; rows whose artwork (saved `image_url` or the resolved
+/// story-image index) is missing are then resolved by the thumbnail worker in
 /// bounded batches and updated in place while the page/sequence still match.
 fn show_saved_stories(
     app: &MainWindow,
@@ -3817,38 +4202,50 @@ fn show_saved_stories(
             ..Default::default()
         })
         .collect();
-    let prepared: Vec<NewsPrepared> = saved
-        .all()
-        .iter()
-        .map(|story| {
-            let image_url = story
-                .image_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|url| news::is_usable_image_url(url))
-                .map(str::to_owned)
-                .or_else(|| news_ui.story_images.lock().unwrap().get(&story.url));
-            NewsPrepared {
-                title: story.title.clone(),
-                publisher: story.publisher.clone(),
-                published: String::new(),
-                url: story.url.clone(),
-                image_url,
-                image_path: None,
-            }
-        })
-        .collect();
+    let prepared: Vec<NewsPrepared> = {
+        let images = news_ui.story_images.lock().unwrap();
+        saved
+            .all()
+            .iter()
+            .map(|story| saved_story_prepared(story, &images))
+            .collect()
+    };
     // Placeholder rows only (no synchronous disk/network work), then bounded
-    // thumbnail loading for rows that actually have artwork.
+    // artwork resolution for every row (legacy saves included).
     app.set_page_news(ModelRc::new(VecModel::from(items)));
-    if prepared.iter().any(|item| item.image_url.is_some()) {
+    if !prepared.is_empty() {
         news_ui
             .thumb_tx
             .send(ThumbJob::Saved {
                 seq,
+                order: news_ui.order_seq.fetch_add(1, Ordering::SeqCst) + 1,
                 items: prepared,
             })
             .ok();
+    }
+}
+
+/// Build the worker's view of one saved story, falling back to the resolved
+/// story-image index when the saved row itself has no `image_url` (legacy
+/// rows and rows saved before the artwork URL was known).
+fn saved_story_prepared(
+    story: &crate::data::saved::SavedStory,
+    images: &StoryImageIndex,
+) -> NewsPrepared {
+    let image_url = story
+        .image_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| news::is_usable_image_url(url))
+        .map(str::to_owned)
+        .or_else(|| images.get(&story.url));
+    NewsPrepared {
+        title: story.title.clone(),
+        publisher: story.publisher.clone(),
+        published: String::new(),
+        url: story.url.clone(),
+        image_url,
+        image_path: None,
     }
 }
 
@@ -4178,6 +4575,7 @@ mod tests {
         let focus = DetailFocus {
             symbol: "NVDA".into(),
             range: ChartRange::D1,
+            page: 0,
         };
         let pending = vec![
             Request::Preview("AAPL".into()),
@@ -4206,6 +4604,7 @@ mod tests {
         let focus = DetailFocus {
             symbol: "NVDA".into(),
             range: ChartRange::D1,
+            page: 0,
         };
         let pending = vec![
             Request::Refresh(syms(&["AAPL"])),
@@ -4231,6 +4630,7 @@ mod tests {
         let focus = DetailFocus {
             symbol: "NVDA".into(),
             range: ChartRange::D1,
+            page: 0,
         };
         let pending = vec![
             Request::Refresh(syms(&["AAPL"])),
@@ -4255,6 +4655,7 @@ mod tests {
         let focus = DetailFocus {
             symbol: "NVDA".into(),
             range: ChartRange::M1,
+            page: 0,
         };
         let pending = vec![
             Request::Refresh(syms(&["MSFT", "NVDA"])),
@@ -4393,6 +4794,7 @@ mod tests {
         let focus = DetailFocus {
             symbol: "AAPL".into(),
             range: ChartRange::M1,
+            page: 0,
         };
         requeue_focused_detail(&tx, &focus);
         assert_eq!(rx.try_recv().unwrap(), Request::Series("AAPL".into(), ChartRange::M1));
@@ -4653,6 +5055,313 @@ mod tests {
         }
         assert_eq!(meta.entries.len(), THUMB_META_CAP);
         assert_eq!(meta.get("https://example.com/a"), None, "oldest evicted");
+    }
+
+    fn prepared_news(url: &str, image_url: Option<&str>) -> NewsPrepared {
+        NewsPrepared {
+            title: url.to_string(),
+            publisher: "P".into(),
+            published: String::new(),
+            url: url.to_string(),
+            image_url: image_url.map(str::to_owned),
+            image_path: None,
+        }
+    }
+
+    #[test]
+    fn coalesce_thumb_jobs_keeps_each_key_and_serves_latest_first() {
+        let feed = |order: u64, symbol: &str| ThumbJob::Feed {
+            order,
+            symbol: symbol.into(),
+            items: vec![prepared_news("https://example.com/a", None)],
+        };
+        // A Business job queued after a ticker feed keeps the ticker job
+        // (needed when returning to the ticker feed), and the newest job runs
+        // first.
+        let batch = coalesce_thumb_jobs(vec![feed(1, "AAPL"), feed(2, ""), feed(3, "AAPL")]);
+        assert_eq!(
+            batch.iter().map(ThumbJob::order).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        match &batch[0] {
+            ThumbJob::Feed { symbol, .. } => assert_eq!(symbol, "AAPL", "newest ticker job kept"),
+            ThumbJob::Saved { .. } => panic!("expected ticker feed first"),
+        }
+        match &batch[1] {
+            ThumbJob::Feed { symbol, .. } => assert_eq!(symbol, "", "Business job survives"),
+            ThumbJob::Saved { .. } => panic!("expected Business feed"),
+        }
+
+        // A newer Saved job is not starved by an older Feed job.
+        let saved = ThumbJob::Saved {
+            seq: 1,
+            order: 4,
+            items: vec![],
+        };
+        let batch = coalesce_thumb_jobs(vec![saved, feed(2, "AAPL")]);
+        assert_eq!(
+            batch.iter().map(ThumbJob::order).collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        assert!(matches!(batch[0], ThumbJob::Saved { .. }));
+        assert!(matches!(batch[1], ThumbJob::Feed { .. }));
+    }
+
+    #[test]
+    fn business_feed_is_relevant_only_while_page_one_is_visible() {
+        let mut focus = DetailFocus {
+            symbol: "AAPL".into(),
+            range: ChartRange::D1,
+            page: 0,
+        };
+        assert!(thumb_feed_relevant(&focus, "AAPL"));
+        assert!(!thumb_feed_relevant(&focus, "MSFT"));
+        assert!(!thumb_feed_relevant(&focus, ""), "Business hidden on the ticker page");
+        focus.page = 1;
+        assert!(thumb_feed_relevant(&focus, ""), "Business visible on page 1");
+        assert!(
+            thumb_feed_relevant(&focus, "AAPL"),
+            "ticker job is kept for the return"
+        );
+        focus.page = 2;
+        assert!(!thumb_feed_relevant(&focus, ""), "Business hidden on Saved Stories");
+        assert!(thumb_feed_relevant(&focus, "AAPL"));
+    }
+
+    fn thumb_task(order: u64, symbol: &str, index: usize) -> ThumbTask {
+        ThumbTask {
+            order,
+            kind: ThumbTaskKind::Feed {
+                symbol: symbol.into(),
+            },
+            index,
+            item: prepared_news(&format!("https://example.com/{symbol}/{index}"), None),
+        }
+    }
+
+    #[test]
+    fn thumb_scheduler_reserves_a_worker_for_the_newest_ticker_job() {
+        let mut sched = ThumbScheduler::default();
+        for index in 0..5 {
+            sched.enqueue(thumb_task(10, "AAPL", index));
+        }
+        // The old job fills the per-order cap; no fourth old item starts.
+        for _ in 0..THUMB_CONCURRENCY {
+            assert!(sched.take_next().is_some());
+        }
+        assert!(
+            sched.take_next().is_none(),
+            "older job is capped at THUMB_CONCURRENCY"
+        );
+
+        // A symbol switch queues the newest ticker job; it starts immediately
+        // on the reserved worker even though the old job's requests are still
+        // in flight.
+        sched.enqueue(thumb_task(11, "NVDA", 0));
+        let newest = sched.take_next().expect("reserved slot serves newest job");
+        assert_eq!(newest.order, 11);
+        assert!(matches!(newest.kind, ThumbTaskKind::Feed { ref symbol } if symbol == "NVDA"));
+
+        // When one old request returns, the old job resumes and its cap still
+        // bounds its parallelism.
+        assert!(!sched.finish(10));
+        assert_eq!(sched.take_next().map(|t| t.order), Some(10));
+        assert!(
+            sched.take_next().is_none(),
+            "old order remains capped and newest order has no queued work"
+        );
+        // Finishing every started task reports idle for one index persist.
+        for _ in 0..THUMB_CONCURRENCY {
+            assert!(!sched.finish(10), "one old task remains queued");
+        }
+        assert!(!sched.finish(11), "queued old task still pending");
+        assert!(sched.take_next().is_some(), "one old task remained queued");
+        assert!(sched.finish(10), "idle once the final task finishes");
+    }
+
+    #[test]
+    fn thumb_scheduler_newer_job_replaces_only_queued_same_key_work() {
+        let mut sched = ThumbScheduler::default();
+        sched.enqueue(thumb_task(1, "AAPL", 0));
+        sched.enqueue(thumb_task(1, "AAPL", 1));
+        sched.enqueue(thumb_task(1, "", 0)); // Business job from the same burst
+        sched.enqueue(thumb_task(2, "AAPL", 0)); // newer ticker job
+
+        let first = sched.take_next().expect("newest ticker");
+        assert_eq!((first.order, first.index), (2, 0));
+        let second = sched.take_next().expect("Business job is preserved");
+        assert_eq!(second.order, 1);
+        assert!(
+            matches!(second.kind, ThumbTaskKind::Feed { ref symbol } if symbol.is_empty()),
+            "Business work is a separate key"
+        );
+        assert!(sched.queue.is_empty(), "older queued AAPL tasks were superseded");
+    }
+
+    #[test]
+    fn thumb_job_into_tasks_skips_seeded_rows_and_keeps_row_index() {
+        let mut items = vec![
+            prepared_news("https://example.com/0", None),
+            prepared_news("https://example.com/1", None),
+            prepared_news("https://example.com/2", None),
+        ];
+        items[1].image_path = Some(PathBuf::from("cached.png"));
+        let job = ThumbJob::Feed {
+            order: 5,
+            symbol: "AAPL".into(),
+            items,
+        };
+        let tasks = job.into_tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(
+            tasks.iter().map(|task| task.index).collect::<Vec<_>>(),
+            vec![0, 2],
+            "seeded row 1 is skipped without shifting the remaining row indices"
+        );
+        assert!(tasks.iter().all(|task| task.order == 5));
+    }
+
+    #[test]
+    fn thumb_scheduler_task_relevance_tracks_focus_and_saved_generation() {
+        let saved = ThumbTaskKind::Saved { seq: 7 };
+        let mut focus = DetailFocus {
+            symbol: "AAPL".into(),
+            range: ChartRange::D1,
+            page: 2,
+        };
+        assert!(thumb_task_relevant(&saved, &focus, 7));
+        assert!(!thumb_task_relevant(&saved, &focus, 8), "page generation changed");
+        focus.page = 0;
+        assert!(!thumb_task_relevant(&saved, &focus, 7), "Saved page left");
+
+        let ticker = ThumbTaskKind::Feed {
+            symbol: "AAPL".into(),
+        };
+        assert!(thumb_task_relevant(&ticker, &focus, 7), "ticker work kept for return");
+        assert!(
+            !thumb_task_relevant(&ThumbTaskKind::Feed { symbol: "NVDA".into() }, &focus, 7),
+            "stale ticker task is skipped"
+        );
+        focus.page = 1;
+        assert!(thumb_task_relevant(
+            &ThumbTaskKind::Feed { symbol: String::new() },
+            &focus,
+            7
+        ));
+    }
+
+    #[test]
+    fn seed_feed_artwork_prefers_resolved_url_and_skips_seeded_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "stocks-seed-thumb-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = news::ThumbCache::new(dir.clone());
+        let resolved_url = "https://img.example.com/resolved.jpg";
+        let path = cache
+            .store(resolved_url, b"\x89PNG\r\n\x1a\nstub")
+            .expect("store stub");
+        let images: Shared<StoryImageIndex> = Arc::new(Mutex::new(StoryImageIndex::default()));
+        images
+            .lock()
+            .unwrap()
+            .insert("https://example.com/a", resolved_url);
+
+        let mut items = vec![
+            // Feed-native image URL differs; the resolved persisted URL wins.
+            prepared_news("https://example.com/a", Some("https://img.example.com/feed.jpg")),
+            prepared_news("https://example.com/b", None),
+        ];
+        assert!(
+            seed_feed_artwork(&mut items, &images, &cache),
+            "row b still needs the worker"
+        );
+        assert_eq!(items[0].image_path.as_deref(), Some(path.as_path()));
+        assert_eq!(items[0].image_url.as_deref(), Some(resolved_url));
+        assert!(items[1].image_path.is_none(), "unknown row is not seeded");
+
+        // When every row was seeded, no worker job is needed.
+        let mut all = vec![items[0].clone()];
+        assert!(!seed_feed_artwork(&mut all, &images, &cache));
+
+        // The worker can look up the remembered URL independently. Seeding
+        // must preserve a different feed URL as a fallback.
+        images
+            .lock()
+            .unwrap()
+            .insert("https://example.com/c", "https://img.example.com/uncached.jpg");
+        let feed_url = "https://img.example.com/feed.jpg";
+        let mut uncached = vec![prepared_news("https://example.com/c", Some(feed_url))];
+        assert!(seed_feed_artwork(&mut uncached, &images, &cache));
+        assert_eq!(uncached[0].image_url.as_deref(), Some(feed_url));
+        assert!(uncached[0].image_path.is_none());
+
+        let feed_path = cache.store(feed_url, b"\x89PNG\r\n\x1a\nstub").unwrap();
+        assert!(!seed_feed_artwork(&mut uncached, &images, &cache));
+        assert_eq!(uncached[0].image_path.as_deref(), Some(feed_path.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_story_prepared_recovers_artwork_from_resolved_index() {
+        let mut images = StoryImageIndex::default();
+        images.insert("https://example.com/legacy", "https://img.example.com/legacy.jpg");
+        let legacy = crate::data::saved::SavedStory {
+            title: "Legacy".into(),
+            url: "https://example.com/legacy".into(),
+            publisher: "Reuters".into(),
+            saved_at: 1,
+            image_url: None,
+        };
+        let prepared = saved_story_prepared(&legacy, &images);
+        assert_eq!(
+            prepared.image_url.as_deref(),
+            Some("https://img.example.com/legacy.jpg"),
+            "legacy row resolves via the persisted index"
+        );
+
+        let mut with_saved = legacy.clone();
+        with_saved.image_url = Some(" https://img.example.com/saved.jpg ".into());
+        let prepared = saved_story_prepared(&with_saved, &images);
+        assert_eq!(
+            prepared.image_url.as_deref(),
+            Some("https://img.example.com/saved.jpg"),
+            "the saved row's own image_url wins and is trimmed"
+        );
+    }
+
+    #[test]
+    fn story_image_index_persists_across_launches() {
+        let dir = std::env::temp_dir().join(format!(
+            "stocks-images-index-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("stocks").join("news-images.json");
+
+        let mut index = StoryImageIndex::default();
+        index.insert("https://example.com/a", "https://img.example.com/a.jpg");
+        index.insert("https://example.com/b", "https://img.example.com/b.jpg");
+        news::save_article_images(&path, &index.snapshot()).expect("save index");
+
+        let loaded = StoryImageIndex::from_entries(news::load_article_images(&path));
+        assert_eq!(
+            loaded.get("https://example.com/a").as_deref(),
+            Some("https://img.example.com/a.jpg")
+        );
+        assert_eq!(
+            loaded.get("https://example.com/b").as_deref(),
+            Some("https://img.example.com/b.jpg")
+        );
+
+        // Corrupt or missing files degrade to an empty index.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(news::load_article_images(&path).is_empty());
+        assert!(news::load_article_images(&dir.join("missing.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

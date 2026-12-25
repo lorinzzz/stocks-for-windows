@@ -1,7 +1,7 @@
 // Earnings banner for the detail pane, placed above the chart.
 //
 // Purely presentational: the parent formats the message (for example
-// "Earnings Report Oct 30, 2026") and passes it in as `text`. An empty
+// "Earnings Report Tomorrow") and passes it in as `text`. An empty
 // `text` hides the banner, so the parent can bind it unconditionally to
 // `QuoteStats.earnings_date` without extra visibility logic.
 import { Theme } from "theme.slint";
@@ -13,56 +13,53 @@ export component EarningsBanner inherits Rectangle {
     visible: !root.text.is-empty;
     width: 100%;
     height: 28px;
-    background: Theme.accent.with-alpha(0.12);
-    border-width: 1px;
-    border-color: Theme.accent.with-alpha(0.30);
-    border-radius: 6px;
+    background: transparent;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 7px;
+        spacing: 8px;
         cross-axis-alignment: center;
-
-        // Calendar-like glyph: outlined page with a filled header bar.
-        Rectangle {
-            width: 11px;
-            height: 10px;
-            border-width: 1px;
-            border-color: Theme.accent;
-            border-radius: 2px;
-            background: transparent;
-
-            Rectangle {
-                width: parent.width;
-                height: 3px;
-                border-radius: 2px;
-                background: Theme.accent;
-            }
-        }
 
         Text {
             text: root.text;
-            color: Theme.accent;
+            color: Theme.text-primary;
             font-family: Theme.font-text;
-            font-size: 12px;
-            font-weight: FontWeight.medium;
+            font-size: 15px;
+            font-weight: 700;
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
         }
-        TouchArea {
-            width: 99px;
-            height: root.height;
-            mouse-cursor: pointer;
-            accessible-role: button;
-            accessible-label: "Add to Calendar";
-            clicked => { root.add-event(); }
-            Text {
-                text: "Add to Calendar";
-                color: Theme.accent;
-                font-family: Theme.font-text;
-                font-size: 12px;
+
+        // Rounded white pill in the reference; in the dark theme the raised
+        // card tone with accent-blue text preserves the same hierarchy.
+        pill := Rectangle {
+            height: 28px;
+            width: pill-row.preferred-width;
+            border-radius: 14px;
+            background: pill-ta.has-hover
+                ? Theme.elevated-card.brighter(0.25)
+                : Theme.elevated-card;
+            animate background { duration: 120ms; }
+
+            pill-row := HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                alignment: center;
+                cross-axis-alignment: center;
+                Text {
+                    text: "Add to Calendar";
+                    color: Theme.accent;
+                    font-family: Theme.font-text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            pill-ta := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Add to Calendar";
+                clicked => { root.add-event(); }
             }
         }
     }

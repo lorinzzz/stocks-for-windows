@@ -317,7 +317,13 @@ pub const EARNINGS_LOOKAHEAD_DAYS: i64 = 14;
 /// dates further out return `None`, so the banner stays hidden.
 pub fn upcoming_earnings_banner(date: Option<&str>, today: NaiveDate) -> Option<String> {
     let text = date?.trim();
-    upcoming_earnings_date(text, today).map(|_| format!("Earnings Report {text}"))
+    let reported = upcoming_earnings_date(text, today)?;
+    let label = match reported.signed_duration_since(today).num_days() {
+        0 => "Today".to_owned(),
+        1 => "Tomorrow".to_owned(),
+        _ => text.to_owned(),
+    };
+    Some(format!("Earnings Report {label}"))
 }
 
 pub fn upcoming_earnings_date(date: &str, today: NaiveDate) -> Option<NaiveDate> {
@@ -487,11 +493,18 @@ mod tests {
             None
         );
         assert_eq!(upcoming_earnings_banner(Some("Dec 18, 2026"), today), None);
-        // Same-day report and ISO-formatted dates are accepted.
+        // Same-day and next-day reports use Apple's relative wording.
         assert_eq!(
             upcoming_earnings_banner(Some("Dec 19, 2026"), today).as_deref(),
-            Some("Earnings Report Dec 19, 2026")
+            Some("Earnings Report Today")
         );
+        assert_eq!(
+            upcoming_earnings_banner(Some("Dec 20, 2026"), today).as_deref(),
+            Some("Earnings Report Tomorrow")
+        );
+        // Dates further out keep the formatted date.
+        let banner = upcoming_earnings_banner(Some("Dec 21, 2026"), today);
+        assert_eq!(banner.as_deref(), Some("Earnings Report Dec 21, 2026"));
         assert!(upcoming_earnings_banner(Some("2026-12-25"), today).is_some());
         // Missing / blank / unparseable text is hidden.
         assert_eq!(upcoming_earnings_banner(None, today), None);

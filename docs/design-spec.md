@@ -50,8 +50,8 @@ Region metrics (top → bottom):
 | Search hint | 24 px, search mode only: `Add symbols to "ListName".` |
 | Business News entry | 70 px (hidden while searching) |
 | Watchlist header | 42 px |
-| Watchlist rows | 90 px each in a scrollable list |
-| Sidebar footer | 34 px below a 1 px hairline |
+| Watchlist rows | 72 px each in a scrollable list |
+| Sidebar footer | 34 px slot with an above fade; no hard divider |
 | Detail toolbar | 38 px, detail column only; Share/More right-aligned, level with the sidebar top row |
 | Tab strip | 38 px, detail column only, below the toolbar |
 | Detail header | Content-sized: about 87 px (about 103 px when an extended-hours line is present) |
@@ -81,11 +81,11 @@ The sidebar is always visible (no show/hide control ships).
 | **Tab strip** | Detail column, below the toolbar | 38 px; segmented rounded track, evenly distributed segments, capsule active pill, `+` button; see §2.1 |
 | **Detail toolbar** | Detail column top | 38 px; share and `⋯` circular buttons (34 px) right-aligned with the tab strip's 6 px right inset |
 | **Detail header** | Detail pane | Symbol 40/800, name 19, `EXCHANGE · CURRENCY` 13 uppercase; price 18/700, change 15/600, range caption 12 |
-| **Earnings banner** | Above the range strip | 28 px accent-tinted banner: `Earnings Report <date>` + `Add to Calendar`; shown only within 14 days of the report |
+| **Earnings banner** | Above the range strip | 28 px row: bold `Earnings Report Today/Tomorrow/<date>` + pill `Add to Calendar`; shown only within 14 days of the report |
 | **Range strip** | Under the header | 11 ranges `1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL`, 14 px, spread edge to edge; selection is global and persisted |
 | **Chart** | Main body | 2 px trend-colored line, 22% area gradient, up to 5 × 5 gridlines, dotted baseline on 1D only, volume band, axis labels; 13% headroom above and 8% below the observed span |
 | **Hover readout** | Replaces the range strip while hovering | Two lines: date 14/700 + price 14/600 in accent blue |
-| **Custom range** | Over the plot during a drag | 18% accent wash, 1 px accent boundary lines, floating `start → end ±%` readout (prices carry no currency symbol) |
+| **Custom range** | Over the plot during a drag | Date heading and separate absolute/percent changes above the plot; endpoint dots, boundary lines, trend wash and outside dimming over the plot |
 | **Stats grid** | Under the volume band | 12 cells in 4 columns × 3 rows, 27 px rows, vertical separators; labels 14 secondary, values 15/600 right-aligned |
 | **Yahoo link** | Under the stats | `See More Data from Yahoo Finance ›` opens the Yahoo quote page in the browser |
 | **News feed** | Rest of the detail pane | Live per-symbol Yahoo RSS cards; see §2.2 |
@@ -105,7 +105,7 @@ The sidebar is always visible (no show/hide control ships).
 - Per-symbol headlines come from Yahoo's public RSS feed
   (`feeds.finance.yahoo.com/rss/2.0/headline?s={SYMBOL}&region=US&lang=en-US`).
 - The market-wide Business News page uses CNBC's public top-news RSS feed.
-- Card: `#1C1C1E`, radius 12, 16/12 px padding; publisher 11/600 uppercase with tracking, headline 17/700 (max 3 lines), meta 12 secondary; a 108 px rounded thumbnail appears **only when the feed supplies an image**; `…` expands `Save / Unsave` and `Copy Link`.
+- Card: `#1C1C1E`, radius 12, 16/12 px padding; publisher 11/600 uppercase with tracking, headline 17/700 (max 3 lines), meta 12 secondary; a fixed 108 px slot shows publisher-page artwork or a publisher tile; `…` sits below the artwork and expands `Save / Unsave` and `Copy Link`.
 - The whole card opens the story in the default browser.
 - Saved stories persist locally (max 100, newest first) and are listed on the Saved Stories page.
 
@@ -212,8 +212,8 @@ same family.
 **Chart**
 
 - Range is global across symbols and persisted.
-- Hover: full-height 2 px accent crosshair through a 21 px accent dot (window-colored ring); the two-line readout replaces the range strip (date on line 1, blue price on line 2). The line itself keeps its trend color.
-- Drag across the plot: the custom-range overlay and readout are visible only during the drag (18% accent wash, boundary lines, `start → end ±%` chip).
+- Hover: full-height 2 px accent crosshair through a 21 px accent dot (window-colored ring), with the plot line/area in the accent color; the two-line readout replaces the range strip (date on line 1, blue price on line 2).
+- Drag across the plot: during the drag the date heading, absolute and percent changes replace the range strip; the overlay shows endpoint dots, boundary lines, a trend wash and outside dimming.
 
 **Keyboard shortcuts (implemented)**
 

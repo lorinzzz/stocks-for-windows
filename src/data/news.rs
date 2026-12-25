@@ -1252,6 +1252,78 @@ fn entry_matches_url(name: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Return the cached normalized path for `url` if present on disk, without any
+/// network access. Only returns entries small enough for the UI to decode
+/// safely; legacy oversized files are ignored.
+pub fn cached_normalized_thumb(cache: &ThumbCache, url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(path) = cache.cached_path(url) {
+        if fs::metadata(&path)
+            .map(|meta| meta.len() <= MAX_NORMALIZED_BYTES as u64)
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Bounded, persisted article-URL -> image-URL index path. Lives next to the
+/// saved stories (`STOCKS_CONFIG_DIR/stocks` or the per-user config dir) so
+/// resolved artwork URLs survive launches; missing/unwritable paths are
+/// tolerated (the index just stays in memory).
+pub fn default_article_images_path() -> Option<PathBuf> {
+    if let Some(profile) = std::env::var_os("STOCKS_CONFIG_DIR") {
+        return Some(PathBuf::from(profile).join("stocks").join("news-images.json"));
+    }
+    dirs::config_dir().map(|base| base.join("stocks").join("news-images.json"))
+}
+
+/// Read the persisted article-URL -> image-URL index (oldest first). A
+/// missing, unreadable or malformed file yields an empty list.
+pub fn load_article_images(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<(String, String)>>(&text).unwrap_or_default()
+}
+
+/// Persist the bounded article-URL -> image-URL index via a temp file +
+/// rename (best effort; creates the parent directory).
+pub fn save_article_images(
+    path: &std::path::Path,
+    entries: &[(String, String)],
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let json = serde_json::to_vec(entries).map_err(std::io::Error::from)?;
+    // Multiple app instances may persist the cache concurrently. Use a
+    // unique temporary name and atomically replace the previous snapshot.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if let Err(error) = fs::write(&tmp, &json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
 /// Download (or reuse) the thumbnail for `url` and return its cached path.
 /// Cache hits are served directly; misses are fetched with the public-URL /
 /// redirect policy, streamed under a byte cap, downscaled to 160x160 and only

@@ -18,6 +18,16 @@ export component SearchResultRow inherits Rectangle {
         : (row-touch.has-hover || add-touch.has-hover) ? Theme.elevated-card
         : transparent;
 
+    // Inset hairline between search results, like Apple's search list and the
+    // watchlist rows. The highlighted pill replaces the line under it.
+    if !root.highlighted : Rectangle {
+        x: 16px;
+        y: parent.height - 1px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.separator.with-alpha(0.55);
+    }
+
     // The add target sits above the row target so it receives its own clicks.
     row-touch := TouchArea {
         mouse-cursor: pointer;
@@ -89,21 +99,6 @@ export component SearchResultRow inherits Rectangle {
                     font-size: 11px;
                     overflow: elide;
                 }
-
-                if root.result.price != "" : Text {
-                    text: root.result.price;
-                    color: Theme.text-primary;
-                    font-family: Theme.font-text;
-                    font-size: 15px;
-                    font-weight: FontWeight.bold;
-                }
-
-                if root.result.change != "" : Text {
-                    text: root.result.change;
-                    color: root.result.gain ? Theme.gain : Theme.loss;
-                    font-family: Theme.font-text;
-                    font-size: 12px;
-                }
             }
 
             Text {
@@ -112,6 +107,33 @@ export component SearchResultRow inherits Rectangle {
                 font-family: Theme.font-text;
                 font-size: 12px;
                 overflow: elide;
+            }
+        }
+
+        // Quote column: price over the signed change, right-aligned, as in
+        // the macOS search results. The 15px and 12px lines line up with the
+        // symbol and company-name rows on the left.
+        VerticalLayout {
+            alignment: start;
+            spacing: 2px;
+
+            if root.result.price != "" : Text {
+                text: root.result.price;
+                color: Theme.text-primary;
+                font-family: Theme.font-text;
+                font-size: 15px;
+                font-weight: FontWeight.bold;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+
+            if root.result.change != "" : Text {
+                text: root.result.change;
+                color: root.result.gain ? Theme.gain : Theme.loss;
+                font-family: Theme.font-text;
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
             }
         }
     }
