@@ -21,7 +21,8 @@ pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 // a share of the remaining space) so the graph is the same height on every
 // symbol: per-symbol fixed strips (earnings banner, stats, volume) take
 // their space from the news feed instead. The divider applies tighter
-// pixel-floor clamps while dragging (chart >=220px, news >=140px).
+// pixel-floor clamps while dragging (chart >=220px, news >=140px and
+// >=~30% of the split region).
 pub(crate) const MIN_CHART_HEIGHT: f32 = 140.0;
 pub(crate) const MAX_CHART_HEIGHT: f32 = 1600.0;
 pub(crate) const DEFAULT_CHART_HEIGHT: f32 = 400.0;

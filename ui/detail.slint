@@ -433,9 +433,11 @@ component NewsDivider inherits Rectangle {
 
     height: 6px;
     // Drag range derived from pixel floors: the news feed keeps at least
-    // 140px and the chart at least 220px of the split region, so the divider
-    // travels widely but cannot nearly collapse either pane.
-    private property <length> chart-max-height: max(140px, root.split-space - 140px);
+    // 140px (and at least ~30% of the split region on tall windows, which
+    // narrows the total travel by over 25% versus the old 140px-only floor)
+    // and the chart at least 220px, so neither pane can collapse.
+    private property <length> news-min-height: max(140px, root.split-space * 0.305);
+    private property <length> chart-max-height: max(140px, root.split-space - root.news-min-height);
     private property <length> chart-min-height: min(220px, root.chart-max-height);
     private property <length> press-y: 0px;
     private property <length> start-height: 400px;
@@ -459,7 +461,7 @@ component NewsDivider inherits Rectangle {
                 root.start-height = root.current-height;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
                 // Drag 1:1 with the pointer, bounded by the pixel floors
-                // above (chart >=220px, news >=140px of the split region).
+                // above (chart >=220px, news >=140px and >=~30% of the region).
                 root.chart-height = (root.start-height
                     + (self.absolute-position.y + self.mouse-y - root.press-y))
                     .clamp(root.chart-min-height, root.chart-max-height);
@@ -515,7 +517,8 @@ export component DetailPane inherits Rectangle {
     callback more-data();
     callback add-earnings-event();
     // Chart height in pixels, persisted by the app shell; the divider clamps
-    // it by pixel floors (chart >=220px, news >=140px). Absolute pixels keep
+    // it by pixel floors (chart >=220px, news >=140px and >=~30% of the
+    // split region). Absolute pixels keep
     // the graph the same height on every symbol — per-symbol fixed strips
     // (earnings banner, stats, volume) take space from the news feed instead.
     in-out property <length> chart-height: 400px;
@@ -554,14 +557,16 @@ export component DetailPane inherits Rectangle {
             - (root.stats.length > 0 ? 105px : 0px)
             - 28px - 6px);
     // The stored height clamped to this window: never below the 220px chart
-    // floor, never so tall that the feed loses its 140px (both relaxed only
-    // when the split region itself is too small to honor them). Updated
+    // floor, never so tall that the feed loses its 140px or ~30% of the
+    // split region (both relaxed only when the region is too small to
+    // honor them). Updated
     // imperatively: a binding from pair-space (which reads header.height)
     // into the chart's height would be a layout binding loop. The chart
     // height is a fixed pixel size (not a stretch share), so the graph has
     // the same height on every symbol; per-symbol fixed strips take their
     // space from the news feed, which is the layout's only stretch item.
-    private property <length> chart-max-height: max(140px, root.pair-space - 140px);
+    private property <length> news-min-height: max(140px, root.pair-space * 0.305);
+    private property <length> chart-max-height: max(140px, root.pair-space - root.news-min-height);
     private property <length> chart-min-height: min(220px, root.chart-max-height);
     private property <length> effective-chart-height: 400px;
     function update-effective-chart-height() {
