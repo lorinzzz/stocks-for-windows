@@ -173,8 +173,8 @@ export component MainWindow inherits Window {
     // breakpoints (see NewsFeed in ui/detail.slint).
     private property <length> detail-width:
         root.width - root.effective-sidebar-width - 1px;
-    // News feed's share of the chart/news split (see ui/detail.slint).
-    in-out property <float> news-share: 0.4;
+    // Chart height in pixels (see ui/detail.slint).
+    in-out property <length> chart-height: 400px;
 
     // Any menu or dialog is up. The overlays own the keyboard while open;
     // the sidebar's global shortcuts (Ctrl+F/R/Tab, arrows, Delete) are
@@ -408,8 +408,9 @@ export component MainWindow inherits Window {
             series: root.detail-series;
             series-commands: root.detail-series-commands;
             baseline-y: root.detail-baseline-y;
-            news-share <=> root.news-share;
-            news-share-committed => { root.layout-changed(); }
+            chart-height <=> root.chart-height;
+            chart-height-committed => { root.layout-changed(); }
+            detail-height: root.height;
             news-content-y <=> root.news-content-y;
             pending-news-scroll <=> root.pending-news-scroll;
             range-selected(i) => {
@@ -599,7 +600,7 @@ export component MainWindow inherits Window {
         reset-layout => {
             root.window-menu-open = false;
             root.sidebar-width = 260px;
-            root.news-share = 0.4;
+            root.chart-height = 400px;
             root.layout-changed();
         }
         share => {

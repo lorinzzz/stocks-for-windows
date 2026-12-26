@@ -2383,7 +2383,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             // Pane sizes are window layout, not window geometry: secondary
             // windows inherit them but never write them back.
             sidebar_width: session.sidebar_width,
-            news_share: session.news_share,
+            chart_height: session.chart_height,
             ..Default::default()
         };
     }
@@ -2414,7 +2414,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
             .sidebar_width
             .min((restored_width - 6.0 - 450.0).clamp(200.0, 460.0)),
     );
-    app.set_news_share(session.news_share);
+    app.set_chart_height(session.chart_height);
 
     let store: Shared<WatchlistStore> = Arc::new(Mutex::new(WatchlistStore::load()));
     // Which list a pending "Remove Symbol" confirmation will remove from. The
@@ -2475,7 +2475,7 @@ pub fn run(launch: LaunchArgs) -> Result<(), slint::PlatformError> {
                 position: geometry.map(|g| g.1),
                 maximized,
                 sidebar_width: app.get_sidebar_width(),
-                news_share: app.get_news_share(),
+                chart_height: app.get_chart_height(),
             };
             if let Err(error) = state.save(&session_path) {
                 eprintln!("Couldn't save Stocks view state: {error}");

@@ -17,12 +17,17 @@ pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 460.0;
 pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
-// The News feed's share of the chart/news split: broad persisted bounds
-// around the 0.4 default. The divider applies tighter pixel-floor clamps
-// (chart >=140px, news >=90px of the split region) while dragging.
-pub(crate) const MIN_NEWS_SHARE: f32 = 0.15;
-pub(crate) const MAX_NEWS_SHARE: f32 = 0.75;
-pub(crate) const DEFAULT_NEWS_SHARE: f32 = 0.4;
+// The chart's height in logical pixels, persisted as an absolute size (not
+// a share of the remaining space) so the graph is the same height on every
+// symbol: per-symbol fixed strips (earnings banner, stats, volume) take
+// their space from the news feed instead. The divider applies tighter
+// pixel-floor clamps while dragging (chart >=220px, news >=140px).
+pub(crate) const MIN_CHART_HEIGHT: f32 = 140.0;
+pub(crate) const MAX_CHART_HEIGHT: f32 = 1600.0;
+pub(crate) const DEFAULT_CHART_HEIGHT: f32 = 400.0;
+// Legacy files stored a news share fraction; convert it once using this
+// nominal split-region height so an existing layout keeps roughly its size.
+const LEGACY_SPLIT_SPACE: f32 = 680.0;
 
 /// One tab's view context. Market data and the chart range stay shared; the
 /// symbol, which news page is showing, and that feed's scroll offset belong to
@@ -154,7 +159,7 @@ pub struct ViewState {
     pub position: Option<(i32, i32)>,
     pub maximized: bool,
     pub sidebar_width: f32,
-    pub news_share: f32,
+    pub chart_height: f32,
 }
 
 impl Default for ViewState {
@@ -171,7 +176,7 @@ impl Default for ViewState {
             position: None,
             maximized: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            news_share: DEFAULT_NEWS_SHARE,
+            chart_height: DEFAULT_CHART_HEIGHT,
         }
     }
 }
@@ -184,11 +189,11 @@ fn clamp_sidebar_width(width: f32) -> f32 {
     }
 }
 
-fn clamp_news_share(share: f32) -> f32 {
-    if share.is_nan() {
-        DEFAULT_NEWS_SHARE
+fn clamp_chart_height(height: f32) -> f32 {
+    if height.is_nan() {
+        DEFAULT_CHART_HEIGHT
     } else {
-        share.clamp(MIN_NEWS_SHARE, MAX_NEWS_SHARE)
+        height.clamp(MIN_CHART_HEIGHT, MAX_CHART_HEIGHT)
     }
 }
 
@@ -228,7 +233,13 @@ impl ViewState {
             position: field(value, "position").unwrap_or_default(),
             maximized: field(value, "maximized").unwrap_or_default(),
             sidebar_width: field(value, "sidebar_width").unwrap_or(DEFAULT_SIDEBAR_WIDTH),
-            news_share: field(value, "news_share").unwrap_or(DEFAULT_NEWS_SHARE),
+            chart_height: field(value, "chart_height").unwrap_or_else(|| {
+                field::<f32>(value, "news_share")
+                    .map(|share| {
+                        (1.0 - share.clamp(0.0, 1.0)) * LEGACY_SPLIT_SPACE
+                    })
+                    .unwrap_or(DEFAULT_CHART_HEIGHT)
+            }),
         };
         state.tabs.truncate(64);
         state.active_tab = state.active_tab.min(state.tabs.len().saturating_sub(1));
@@ -237,7 +248,7 @@ impl ViewState {
                 && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(h)
         });
         state.sidebar_width = clamp_sidebar_width(state.sidebar_width);
-        state.news_share = clamp_news_share(state.news_share);
+        state.chart_height = clamp_chart_height(state.chart_height);
         state
     }
 
@@ -364,46 +375,55 @@ mod tests {
     fn pane_layout_round_trips_with_the_session() {
         let state = ViewState {
             sidebar_width: 320.0,
-            news_share: 0.55,
+            chart_height: 500.0,
             sort_key: 1,
             ..Default::default()
         };
         let restored: ViewState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(restored.sidebar_width, 320.0);
-        assert_eq!(restored.news_share, 0.55);
+        assert_eq!(restored.chart_height, 500.0);
         assert_eq!(restored.sort_key, 1);
     }
 
     #[test]
     fn pane_layout_loads_with_sane_clamps() {
-        let wide = load_json("wide", r#"{"sidebar_width":9999,"news_share":-3}"#);
+        let wide = load_json("wide", r#"{"sidebar_width":9999,"chart_height":-3}"#);
         assert_eq!(wide.sidebar_width, MAX_SIDEBAR_WIDTH);
-        assert_eq!(wide.news_share, MIN_NEWS_SHARE);
+        assert_eq!(wide.chart_height, MIN_CHART_HEIGHT);
 
-        let narrow = load_json("narrow", r#"{"sidebar_width":10,"news_share":7}"#);
+        let narrow = load_json("narrow", r#"{"sidebar_width":10,"chart_height":99999}"#);
         assert_eq!(narrow.sidebar_width, MIN_SIDEBAR_WIDTH);
-        assert_eq!(narrow.news_share, MAX_NEWS_SHARE);
+        assert_eq!(narrow.chart_height, MAX_CHART_HEIGHT);
 
-        let huge = load_json("huge", r#"{"sidebar_width":1e39,"news_share":1e39}"#);
+        let huge = load_json("huge", r#"{"sidebar_width":1e39,"chart_height":1e39}"#);
         assert_eq!(huge.sidebar_width, MAX_SIDEBAR_WIDTH);
-        assert_eq!(huge.news_share, MAX_NEWS_SHARE);
+        assert_eq!(huge.chart_height, MAX_CHART_HEIGHT);
+
+        // Legacy files stored a news share; it converts to a chart height
+        // once (0.45 news -> 55% of the nominal split space as chart).
+        let legacy = load_json("legacy-share", r#"{"news_share":0.45}"#);
+        assert!(
+            (legacy.chart_height - 374.0).abs() < 0.01,
+            "got {}",
+            legacy.chart_height
+        );
     }
 
     #[test]
     fn missing_or_malformed_pane_layout_keeps_other_settings() {
         let old = load_json("old", r#"{"sort_key":4,"show_currency":true}"#);
         assert_eq!(old.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
-        assert_eq!(old.news_share, DEFAULT_NEWS_SHARE);
+        assert_eq!(old.chart_height, DEFAULT_CHART_HEIGHT);
         assert_eq!(old.sort_key, 4);
         assert!(old.show_currency);
 
         let malformed = load_json(
             "malformed",
-            r#"{"sort_key":5,"show_currency":true,"sidebar_width":"wide","news_share":null}"#,
+            r#"{"sort_key":5,"show_currency":true,"sidebar_width":"wide","chart_height":null}"#,
         );
         assert_eq!(malformed.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
-        assert_eq!(malformed.news_share, DEFAULT_NEWS_SHARE);
+        assert_eq!(malformed.chart_height, DEFAULT_CHART_HEIGHT);
         assert_eq!(malformed.sort_key, 5);
         assert!(malformed.show_currency);
     }
@@ -421,7 +441,8 @@ mod tests {
         assert_eq!(state.range, 2);
         assert!(state.show_currency);
         assert_eq!(state.sidebar_width, 320.0);
-        assert_eq!(state.news_share, 0.45);
+        // Legacy news_share 0.45 converts on load (see LEGACY_SPLIT_SPACE).
+        assert!((state.chart_height - 374.0).abs() < 0.01, "got {}", state.chart_height);
     }
 
     #[test]

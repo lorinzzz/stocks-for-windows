@@ -421,10 +421,13 @@ component StatsGrid inherits Rectangle {
 }
 
 // 6px drag strip between the chart and the News feed. Dragging up grows the
-// feed; the share is persisted by the app shell.
+// feed; the chart height is an absolute pixel size persisted by the app
+// shell, so the graph keeps the same height on every symbol.
 component NewsDivider inherits Rectangle {
-    in-out property <float> share: 0.4;
-    // Live height of the chart + news region, for 1:1 pointer tracking.
+    in-out property <length> chart-height: 400px;
+    // Height currently laid out (the stored height clamped to this window).
+    in property <length> current-height: 400px;
+    // Live height of the chart + news region, for the drag range.
     in property <length> split-space: 300px;
     callback committed();
 
@@ -432,13 +435,10 @@ component NewsDivider inherits Rectangle {
     // Drag range derived from pixel floors: the news feed keeps at least
     // 140px and the chart at least 220px of the split region, so the divider
     // travels widely but cannot nearly collapse either pane.
-    private property <float> min-share:
-        (140px / max(1px, root.split-space)).clamp(0.12, 0.35);
-    private property <float> max-share: max(root.min-share,
-        (1.0 - 220px / max(1px, root.split-space)).clamp(0.55, 0.68));
+    private property <length> chart-max-height: max(140px, root.split-space - 140px);
+    private property <length> chart-min-height: min(220px, root.chart-max-height);
     private property <length> press-y: 0px;
-    private property <length> start-space: 300px;
-    private property <float> start-share: 0.4;
+    private property <length> start-height: 400px;
     private property <bool> dragging: false;
 
     Rectangle {
@@ -456,22 +456,20 @@ component NewsDivider inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                 root.dragging = true;
                 root.press-y = self.absolute-position.y + self.mouse-y;
-                root.start-space = root.split-space;
-                root.start-share = root.share;
+                root.start-height = root.current-height;
             } else if (ev.kind == PointerEventKind.move && root.dragging) {
                 // Drag 1:1 with the pointer, bounded by the pixel floors
                 // above (chart >=220px, news >=140px of the split region).
-                root.share = (root.start-share
-                    - (self.absolute-position.y + self.mouse-y - root.press-y)
-                        / max(1px, root.start-space))
-                    .clamp(root.min-share, root.max-share);
+                root.chart-height = (root.start-height
+                    + (self.absolute-position.y + self.mouse-y - root.press-y))
+                    .clamp(root.chart-min-height, root.chart-max-height);
             } else if ((ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)
                 && root.dragging) {
                 root.dragging = false;
                 root.committed();
             }
         }
-        double-clicked => { root.share = 0.4; root.committed(); }
+        double-clicked => { root.chart-height = 400px; root.committed(); }
     }
 }
 
@@ -516,10 +514,15 @@ export component DetailPane inherits Rectangle {
     callback story-action(string, string, string, bool);
     callback more-data();
     callback add-earnings-event();
-    // Graph/news split, persisted by the app shell; the divider clamps it
-    // by pixel floors (chart >=220px, news >=140px) rather than a narrow band.
-    in-out property <float> news-share: 0.4;
-    callback news-share-committed();
+    // Chart height in pixels, persisted by the app shell; the divider clamps
+    // it by pixel floors (chart >=220px, news >=140px). Absolute pixels keep
+    // the graph the same height on every symbol — per-symbol fixed strips
+    // (earnings banner, stats, volume) take space from the news feed instead.
+    in-out property <length> chart-height: 400px;
+    callback chart-height-committed();
+    // Window height supplied by the shell (reading root.height here would be
+    // a binding loop once the chart has a fixed height).
+    in property <length> detail-height: 600px;
     // Per-tab news scroll. `pending-news-scroll` holds a positive offset that
     // is applied once the feed has real content and a measured extent
     // (restoring a tab); -1px means nothing is pending.
@@ -544,12 +547,36 @@ export component DetailPane inherits Rectangle {
     // Space left for the chart + divider + feed after every fixed strip. The
     // header is content-sized now that Share/More live in the toolbar.
     private property <length> pair-space: max(200px,
-        root.height - header.height - 1px - 40px
+        root.detail-height - header.height - 1px - 40px
             - (root.earnings-text.is-empty ? 0px : 40px)
             - (root.x-count > 0 ? 30px : 0px)
             - (root.volume-bars.length > 0 ? 18px : 0px)
             - (root.stats.length > 0 ? 105px : 0px)
             - 28px - 6px);
+    // The stored height clamped to this window: never below the 220px chart
+    // floor, never so tall that the feed loses its 140px (both relaxed only
+    // when the split region itself is too small to honor them). Updated
+    // imperatively: a binding from pair-space (which reads header.height)
+    // into the chart's height would be a layout binding loop. The chart
+    // height is a fixed pixel size (not a stretch share), so the graph has
+    // the same height on every symbol; per-symbol fixed strips take their
+    // space from the news feed, which is the layout's only stretch item.
+    private property <length> chart-max-height: max(140px, root.pair-space - 140px);
+    private property <length> chart-min-height: min(220px, root.chart-max-height);
+    private property <length> effective-chart-height: 400px;
+    function update-effective-chart-height() {
+        root.effective-chart-height =
+            root.chart-height.clamp(root.chart-min-height, root.chart-max-height);
+    }
+    private property <length> header-height: header.height;
+    changed header-height => { root.update-effective-chart-height(); }
+    changed chart-height => { root.update-effective-chart-height(); }
+    changed detail-height => { root.update-effective-chart-height(); }
+    changed earnings-text => { root.update-effective-chart-height(); }
+    changed stats => { root.update-effective-chart-height(); }
+    changed volume-bars => { root.update-effective-chart-height(); }
+    changed axis-x-labels => { root.update-effective-chart-height(); }
+    init => { root.update-effective-chart-height(); }
 
 
     private property <[string]> range-labels: [
@@ -721,6 +748,11 @@ export component DetailPane inherits Rectangle {
         // Share/More moved to the 38 px toolbar above the tab strip, so the
         // header sizes to its content and the chart keeps the reclaimed height.
         header := VerticalLayout {
+            // Never absorb surplus space: with the chart at a fixed height
+            // the news feed is the only stretch item, so the header stays
+            // at its content height on every symbol (long company names
+            // otherwise inflate it during surplus distribution).
+            vertical-stretch: 0;
             padding-left: root.inset;
             padding-right: root.inset;
             padding-top: 10px;
@@ -769,6 +801,9 @@ export component DetailPane inherits Rectangle {
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                         overflow: elide;
+                        // Single line: cap the height so layout surplus can
+                        // never inflate this row (see header note above).
+                        max-height: 20px;
                     }
                 }
 
@@ -819,6 +854,7 @@ export component DetailPane inherits Rectangle {
                 color: root.secondary-gain ? Theme.gain : Theme.loss;
                 vertical-alignment: center;
                 overflow: elide;
+                max-height: 18px;
             }
         }
         Rectangle { height: 1px; background: Theme.separator; }
@@ -932,11 +968,9 @@ export component DetailPane inherits Rectangle {
         }
 
         chart-area := Rectangle {
-            // Let the stretch weights decide the whole chart/news split; the
-            // pair's total is fixed by the window and the share range is narrow.
-            min-height: 0px;
-            preferred-height: 0px;
-            vertical-stretch: (1 - root.news-share) * 100;
+            // Fixed pixel height, same on every symbol (see DetailPane);
+            // the news feed below absorbs whatever space is left.
+            height: root.effective-chart-height;
             plot := Rectangle {
                 x: root.inset;
                 width: parent.width - 2 * root.inset - root.gutter;
@@ -1125,12 +1159,13 @@ export component DetailPane inherits Rectangle {
             }
         }
         news-divider := NewsDivider {
-            share <=> root.news-share;
+            chart-height <=> root.chart-height;
+            current-height: chart-area.height;
             split-space: root.pair-space;
-            committed => { root.news-share-committed(); }
+            committed => { root.chart-height-committed(); }
         }
         news-feed := NewsFeed {
-            stretch-weight: root.news-share * 100;
+            stretch-weight: 1;
             feed-preferred-height: 0px;
             feed-min-height: 0px;
             content-y <=> root.news-content-y;
