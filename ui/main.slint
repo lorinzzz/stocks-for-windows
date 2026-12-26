@@ -164,7 +164,7 @@ export component MainWindow inherits Window {
     // Watchlist width; the divider next to it drags within 200..460 while
     // keeping at least 450px for the detail pane. 460 keeps the stats grid
     // readable, unlike half the window on a 1000px-wide window.
-    in-out property <length> sidebar-width: 260px;
+    in-out property <length> sidebar-width: 299px;
     private property <length> sidebar-max-width:
         max(200px, min(460px, root.width - 6px - 450px));
     private property <length> effective-sidebar-width:
@@ -331,7 +331,7 @@ export component MainWindow inherits Window {
                 }
             }
             double-clicked => {
-                root.sidebar-width = 260px;
+                root.sidebar-width = 299px;
                 root.layout-changed();
             }
             Rectangle {
@@ -599,7 +599,7 @@ export component MainWindow inherits Window {
         saved-stories => { root.window-menu-open = false; root.news-page-navigated(2); }
         reset-layout => {
             root.window-menu-open = false;
-            root.sidebar-width = 260px;
+            root.sidebar-width = 299px;
             root.chart-height = 400px;
             root.layout-changed();
         }

@@ -16,13 +16,12 @@ pub(crate) const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 // watchlist to 200..460 while leaving the detail pane at least 450 wide).
 pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 460.0;
-pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
+pub(crate) const DEFAULT_SIDEBAR_WIDTH: f32 = 299.0;
 // The chart's height in logical pixels, persisted as an absolute size (not
 // a share of the remaining space) so the graph is the same height on every
 // symbol: per-symbol fixed strips (earnings banner, stats, volume) take
-// their space from the news feed instead. The divider applies tighter
-// pixel-floor clamps while dragging (chart >=220px, news >=140px and
-// >=~30% of the split region).
+// their space from the news feed instead. The divider allows at most
+// +/-25% around the 400px default while dragging (300-500px).
 pub(crate) const MIN_CHART_HEIGHT: f32 = 140.0;
 pub(crate) const MAX_CHART_HEIGHT: f32 = 1600.0;
 pub(crate) const DEFAULT_CHART_HEIGHT: f32 = 400.0;
