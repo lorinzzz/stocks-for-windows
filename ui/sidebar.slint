@@ -3,6 +3,7 @@ import { RowData } from "common.slint";
 import { ControlMark } from "control-mark.slint";
 import { SearchResultRow } from "search-row.slint";
 import { ListView } from "std-widgets.slint";
+import { WindowDragArea } from "window-drag.slint";
 
 // Mac traffic light. Hovering any light reveals all three glyphs, as on macOS.
 component TrafficLight inherits TouchArea {
@@ -508,20 +509,11 @@ export component Sidebar inherits Rectangle {
             Rectangle {
                 height: 38px;
                 // Dragging this strip moves the window; double-click maximizes.
-                TouchArea {
-                    mouse-cursor: default;
-                    private property <bool> dragging: false;
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                            self.dragging = true;
-                            root.window-drag(0);
-                        } else if (ev.kind == PointerEventKind.move && self.dragging) {
-                            root.window-drag(1);
-                        } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                            if (self.dragging) { self.dragging = false; root.window-drag(2); }
-                        }
-                    }
-                    double-clicked => { root.window-maximize-requested(); }
+                WindowDragArea {
+                    width: parent.width;
+                    height: parent.height;
+                    window-drag(phase) => { root.window-drag(phase); }
+                    window-maximize-requested => { root.window-maximize-requested(); }
                 }
                 lights := HorizontalLayout {
                     x: 16px;

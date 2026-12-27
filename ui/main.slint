@@ -354,14 +354,16 @@ export component MainWindow inherits Window {
                 symbol: root.selected-symbol;
                 share-clicked => {
                     root.share-x = root.width - 222px;
-                    root.share-y = 40px;
+                    root.share-y = 37px;
                     root.share-symbol = root.selected-symbol;
                 }
                 more-clicked => {
                     root.window-menu-x = root.width - 220px;
-                    root.window-menu-y = 40px;
+                    root.window-menu-y = 37px;
                     root.window-menu-open = !root.window-menu-open;
                 }
+                window-drag(phase) => { root.drag-window(phase); }
+                window-maximize-requested => { root.maximize-window-requested(); }
             }
 
             Tabs {
@@ -372,6 +374,8 @@ export component MainWindow inherits Window {
                 tab-selected(i) => { root.tab-selected(i); }
                 tab-closed(i) => { root.tab-closed(i); }
                 new-tab-clicked => { root.new-tab-opened(); }
+                window-drag(phase) => { root.drag-window(phase); }
+                window-maximize-requested => { root.maximize-window-requested(); }
             }
 
             if root.news-page == 0 : DetailPane {

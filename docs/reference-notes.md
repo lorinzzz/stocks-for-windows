@@ -72,9 +72,11 @@ Sources: reference stills and video frames analyzed at
 
 ## 4. Detail pane
 
-- Toolbar (38 px, above the tab strip): two 34 px circular bordered buttons
-  (share, ⋯) right-aligned 6 px from the edge, level with the sidebar's
-  traffic-light row.
+- Toolbar (38 px, above the tab strip): two 28 px circular bordered buttons
+  (share, ⋯ capsule 42 px wide), vertically centered with 5 px top/bottom
+  slack and right-aligned 6 px from the edge, level with the sidebar's
+  traffic-light row. Empty toolbar space drags the window (double-click
+  maximizes).
 - Header: **symbol 40 px / weight 800** · inline 19 px gray company name ·
   own line: `EXCHANGE · CURRENCY` 13 px gray uppercase · right column: quote
   block centered on the symbol row · bold 18 px price + 15 px semibold signed
@@ -149,7 +151,8 @@ Sources: reference stills and video frames analyzed at
 - **Share menu**: Copy Link · Open in Browser.
 - **Tab strip** (over the detail pane only, 38 px, below the toolbar): rounded
   segmented track (`elevated-card` 55%), evenly distributed segments, capsule
-  active pill, hover close disc, circular `+`.
+  active pill, hover close disc, circular `+`. Its outer padding drags the
+  window.
 
 ## 6. Menus, dialogs, animation
 

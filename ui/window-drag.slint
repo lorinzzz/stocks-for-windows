@@ -1,0 +1,22 @@
+// Movable frameless-window surface for the chrome rows (sidebar top row,
+// detail toolbar, tab strip). 0 = press, 1 = drag, 2 = release/cancel;
+// double-click toggles maximize, matching macOS title-bar behavior.
+// The window edge resize grips sit above this layer in main.slint.
+export component WindowDragArea inherits TouchArea {
+    callback window-drag(int);
+    callback window-maximize-requested();
+
+    mouse-cursor: default;
+    private property <bool> dragging: false;
+    pointer-event(ev) => {
+        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+            self.dragging = true;
+            root.window-drag(0);
+        } else if (ev.kind == PointerEventKind.move && self.dragging) {
+            root.window-drag(1);
+        } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+            if (self.dragging) { self.dragging = false; root.window-drag(2); }
+        }
+    }
+    double-clicked => { root.window-maximize-requested(); }
+}

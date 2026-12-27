@@ -14,6 +14,7 @@
 import { Theme } from "theme.slint";
 import { TabData } from "common.slint";
 import { ControlMark } from "control-mark.slint";
+import { WindowDragArea } from "window-drag.slint";
 
 // One ticker tab. A SINGLE TouchArea covers the whole tab: a click inside the
 // hover-revealed close disc's zone closes the tab, anything else selects it,
@@ -125,9 +126,20 @@ export component Tabs inherits Rectangle {
     callback tab-selected(int);
     callback tab-closed(int);
     callback new-tab-clicked();
+    callback window-drag(int); // 0 press, 1 move, 2 release
+    callback window-maximize-requested();
 
     height: 38px;
     background: Theme.window-bg;
+
+    // The strip's padding and gaps (above/below and beside the track) drag the
+    // window; the track's own input layer and the + button sit above this.
+    WindowDragArea {
+        width: parent.width;
+        height: parent.height;
+        window-drag(phase) => { root.window-drag(phase); }
+        window-maximize-requested => { root.window-maximize-requested(); }
+    }
 
     // Pointer x in the scrolled content's coordinates: the input layer spans
     // the fixed track, while the tabs are shifted by content-x (negative once

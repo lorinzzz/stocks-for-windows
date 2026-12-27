@@ -3,12 +3,15 @@ import { EarningsBanner } from "earnings-banner.slint";
 import { CustomRangeOverlay } from "custom-range-overlay.slint";
 import { NewsItem } from "common.slint";
 import { PointData, StatItem } from "common.slint";
+import { WindowDragArea } from "window-drag.slint";
 
 // Restrained circular toolbar affordances (share / more), as on the Mac.
+// 28 px keeps them clear of the window's top/first-row controls inside the
+// 38 px toolbar (traffic lights, options capsule, 26 px tab track).
 component HeaderButton inherits Rectangle {
-    width: 34px;
-    height: 34px;
-    border-radius: 17px;
+    width: 28px;
+    height: 28px;
+    border-radius: self.height / 2;
     background: Theme.elevated-card.with-alpha(0.55);
     border-width: 1px;
     border-color: Theme.separator;
@@ -51,8 +54,21 @@ export component DetailToolbar inherits Rectangle {
     in property <string> symbol;
     callback share-clicked();
     callback more-clicked();
+    callback window-drag(int); // 0 press, 1 move, 2 release
+    callback window-maximize-requested();
 
     height: 38px;
+
+    // Empty toolbar space drags the frameless window (double-click
+    // maximizes). The buttons above own their clicks; the top 6 px remains the
+    // window resize grip.
+    WindowDragArea {
+        width: parent.width;
+        height: parent.height;
+        window-drag(phase) => { root.window-drag(phase); }
+        window-maximize-requested => { root.window-maximize-requested(); }
+    }
+
     HorizontalLayout {
         // Same 6 px right inset as the tab strip's + button, so both rows
         // end on one right edge.
@@ -71,7 +87,7 @@ export component DetailToolbar inherits Rectangle {
             }
         }
         HeaderButton {
-            width: 44px;
+            width: 42px;
             accessible-role: button;
             accessible-label: "More actions";
             // Wider capsule with a chevron, as on the Mac.

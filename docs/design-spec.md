@@ -63,7 +63,10 @@ Region metrics (top → bottom):
 | Yahoo link | 28 px |
 | News feed | Fills the remainder |
 
-The sidebar is always visible (no show/hide control ships).
+The sidebar is always visible (no show/hide control ships). The sidebar top
+row, the empty part of the detail toolbar, and the tab strip's outer padding
+drag the frameless window (double-click toggles maximize); the top 6 px of
+the window stays the resize grip.
 
 ---
 
@@ -79,7 +82,7 @@ The sidebar is always visible (no show/hide control ships).
 | **Watchlist row** | List | 90 px; see §5 |
 | **Sidebar footer** | Bottom | `yahoo!finance` wordmark left, market status right, 11 px secondary |
 | **Tab strip** | Detail column, below the toolbar | 38 px; segmented rounded track, evenly distributed segments, capsule active pill, `+` button; see §2.1 |
-| **Detail toolbar** | Detail column top | 38 px; share and `⋯` circular buttons (34 px) right-aligned with the tab strip's 6 px right inset |
+| **Detail toolbar** | Detail column top | 38 px; share (28 px circle) and `⋯` (42 × 28 px capsule) right-aligned with the tab strip's 6 px right inset; empty space drags the window |
 | **Detail header** | Detail pane | Symbol 40/800, name 19, `EXCHANGE · CURRENCY` 13 uppercase; price 18/700, change 15/600, range caption 12 |
 | **Earnings banner** | Above the range strip | 28 px row: bold `Earnings Report Today/Tomorrow/<date>` + pill `Add to Calendar`; shown only within 14 days of the report |
 | **Range strip** | Under the header | 11 ranges `1D 1W 1M 3M 6M YTD 1Y 2Y 5Y 10Y ALL`, 14 px, spread edge to edge; selection is global and persisted |
@@ -94,6 +97,7 @@ The sidebar is always visible (no show/hide control ships).
 ### 2.1 Tab strip
 
 - 38 px tall on the window background with a bottom hairline; sits **only over the detail pane**, below the detail toolbar, not over the sidebar.
+- The 38 px strip's padding and gaps around the track drag the frameless window (double-click maximizes); the track owns tab clicks and horizontal scroll drags, and `+` keeps its own button.
 - Track: 26 px rounded capsule (`elevated-card` at 55% alpha), 6 px inset, horizontally flickable when tabs overflow.
 - Segments are evenly distributed across the track (`content width / tab count`; 112 px minimum per tab when the strip overflows and scrolls).
 - Active segment: capsule pill (`elevated-card` brightened 22%) with bold 13 px primary text; inactive tabs are 13 px secondary; hover shows a soft pill.
