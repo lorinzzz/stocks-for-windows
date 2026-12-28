@@ -424,6 +424,8 @@ mod tests {
                 t_ms: day_start_ms(),
                 price: 101.0,
                 volume: None,
+                high: None,
+                low: None,
             }],
         }
     }

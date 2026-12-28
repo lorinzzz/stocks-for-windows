@@ -1189,8 +1189,8 @@ struct SeriesPrepared {
     axis_labels: Vec<String>,
     axis_x_labels: Vec<String>,
     volume_bars: Vec<f32>,
-    /// Formatted signed absolute move from the first to the last candle of the
-    /// selected period (empty on 1D, where the quote's daily change rules).
+    /// Formatted signed absolute move from the period's previous close to the
+    /// last candle (empty on 1D, where the quote's daily change rules).
     period_change: String,
     /// `None` when the period move is unavailable (single/empty series); the
     /// chart then keeps the regular-session trend.
@@ -1198,7 +1198,8 @@ struct SeriesPrepared {
     /// The real previous regular close mapped into the path's inverted
     /// 0..100 viewbox Y. `None` means unknown or outside the visible scale.
     baseline_y: Option<f32>,
-    /// Highest and lowest candle in the selected period, for the stats grid.
+    /// Highest and lowest price in the selected period (bar highs/lows when
+    /// reported, else closes), for the stats grid.
     range_high: Option<f64>,
     range_low: Option<f64>,
 }
@@ -1259,13 +1260,19 @@ fn prepare_series(
 ) -> SeriesPrepared {
     let prices: Vec<f64> = series.candles.iter().map(|c| c.price).collect();
     // Period move is computed from the selected series, never from the
-    // quote's daily change. The header replaces its quote-row change with
-    // this absolute move for multi-day ranges; the extended-hours line stays
-    // separate below the header.
-    let (period_change, period_gain) = if prices.len() < 2 || series.range == ChartRange::D1 {
+    // quote's daily change. The baseline is Yahoo's chartPreviousClose (the
+    // close before the range's first bar), falling back to the first candle
+    // close when the payload did not report one. The header replaces its
+    // quote-row change with this absolute move for multi-day ranges; the
+    // extended-hours line stays separate below the header.
+    let (period_change, period_gain) = if prices.is_empty() || series.range == ChartRange::D1 {
         (String::new(), None)
     } else {
-        match (prices.first().copied(), prices.last().copied()) {
+        let baseline = series
+            .chart_previous_close
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .or_else(|| prices.first().copied());
+        match (baseline, prices.last().copied()) {
             (Some(start), Some(end)) if start.is_finite() && end.is_finite() => {
                 let movement = end - start;
                 if movement.is_finite() {
@@ -1321,16 +1328,22 @@ fn prepare_series(
             })
             .collect()
     };
-    let (range_high, range_low) = prices
-        .iter()
-        .copied()
-        .filter(|price| price.is_finite())
-        .fold((None::<f64>, None::<f64>), |(high, low), price| {
+    // Period extremes use each bar's true high/low when reported, falling
+    // back to its close. (D1 stats keep the quote's authoritative day range.)
+    let (range_high, range_low) = series.candles.iter().fold(
+        (None::<f64>, None::<f64>),
+        |(high, low), candle| {
+            let bar_high = candle.high.filter(|v| v.is_finite()).unwrap_or(candle.price);
+            let bar_low = candle.low.filter(|v| v.is_finite()).unwrap_or(candle.price);
+            if !bar_high.is_finite() || !bar_low.is_finite() {
+                return (high, low);
+            }
             (
-                Some(high.map_or(price, |h| h.max(price))),
-                Some(low.map_or(price, |l| l.min(price))),
+                Some(high.map_or(bar_high, |h| h.max(bar_high))),
+                Some(low.map_or(bar_low, |l| l.min(bar_low))),
             )
-        });
+        },
+    );
     SeriesPrepared {
         commands: path_commands(&prices, DETAIL_TOP_PADDING),
         points: series
@@ -4922,9 +4935,9 @@ mod tests {
     #[test]
     fn period_change_uses_the_selected_series_not_the_daily_quote() {
         let candles = vec![
-            types::Candle { t_ms: 1, price: 100.0, volume: None },
-            types::Candle { t_ms: 2, price: 110.0, volume: None },
-            types::Candle { t_ms: 3, price: 120.0, volume: None },
+            types::Candle { t_ms: 1, price: 100.0, volume: None, high: None, low: None },
+            types::Candle { t_ms: 2, price: 110.0, volume: None, high: None, low: None },
+            types::Candle { t_ms: 3, price: 120.0, volume: None, high: None, low: None },
         ];
         let series = types::Series {
             range: ChartRange::M1,
@@ -4939,8 +4952,8 @@ mod tests {
         let down = types::Series {
             range: ChartRange::Y1,
             candles: vec![
-                types::Candle { t_ms: 1, price: 120.0, volume: None },
-                types::Candle { t_ms: 2, price: 100.0, volume: None },
+                types::Candle { t_ms: 1, price: 120.0, volume: None, high: None, low: None },
+                types::Candle { t_ms: 2, price: 100.0, volume: None, high: None, low: None },
             ],
             ..Default::default()
         };
@@ -4954,6 +4967,65 @@ mod tests {
         assert_eq!(prepared.period_change, "");
         assert_eq!(prepared.period_gain, None);
         assert!(prepared.baseline_y.is_some());
+    }
+
+    #[test]
+    fn period_change_prefers_chart_previous_close_as_baseline() {
+        let candles = vec![
+            types::Candle { t_ms: 1, price: 271.01, volume: None, high: None, low: None },
+            types::Candle { t_ms: 2, price: 280.0, volume: None, high: None, low: None },
+            types::Candle { t_ms: 3, price: 300.0, volume: None, high: None, low: None },
+        ];
+        let ytd = types::Series {
+            range: ChartRange::Ytd,
+            candles,
+            chart_previous_close: Some(271.86),
+            ..Default::default()
+        };
+        let prepared = prepare_series(&ytd, 0, None);
+        // 300.00 - 271.86 = +28.14, not last - first candle close (+28.99).
+        assert_eq!(prepared.period_change, "+28.14");
+        assert_eq!(prepared.period_gain, Some(true));
+
+        // Invalid/zero baseline falls back to the first candle close.
+        let fallback = types::Series {
+            chart_previous_close: Some(0.0),
+            ..ytd.clone()
+        };
+        let prepared = prepare_series(&fallback, 0, None);
+        assert_eq!(prepared.period_change, "+28.99");
+
+        // A one-bar range still reports its move from chartPreviousClose.
+        let one_bar = types::Series {
+            candles: vec![types::Candle {
+                t_ms: 1,
+                price: 300.0,
+                volume: None,
+                high: None,
+                low: None,
+            }],
+            ..ytd.clone()
+        };
+        let prepared = prepare_series(&one_bar, 0, None);
+        assert_eq!(prepared.period_change, "+28.14");
+        assert_eq!(prepared.period_gain, Some(true));
+    }
+
+    #[test]
+    fn period_extremes_use_bar_highs_and_lows_when_present() {
+        let series = types::Series {
+            range: ChartRange::M3,
+            candles: vec![
+                types::Candle { t_ms: 1, price: 100.0, volume: None, high: Some(104.0), low: Some(98.0) },
+                types::Candle { t_ms: 2, price: 102.0, volume: None, high: Some(101.0), low: Some(99.0) },
+                types::Candle { t_ms: 3, price: 101.0, volume: None, high: Some(103.0), low: Some(97.5) },
+            ],
+            ..Default::default()
+        };
+        let prepared = prepare_series(&series, 0, None);
+        // High is the true bar high (104.0), low the true bar low (97.5).
+        assert_eq!(prepared.range_high, Some(104.0));
+        assert_eq!(prepared.range_low, Some(97.5));
     }
 
     #[test]
@@ -4985,8 +5057,8 @@ mod tests {
         let series = types::Series {
             range: ChartRange::M1,
             candles: vec![
-                types::Candle { t_ms: 1, price: 98.0, volume: None },
-                types::Candle { t_ms: 2, price: 110.0, volume: None },
+                types::Candle { t_ms: 1, price: 98.0, volume: None, high: None, low: None },
+                types::Candle { t_ms: 2, price: 110.0, volume: None, high: None, low: None },
             ],
             ..Default::default()
         };
@@ -5234,9 +5306,9 @@ mod tests {
         let series = types::Series {
             range: ChartRange::M1,
             candles: vec![
-                types::Candle { t_ms: 1, price: 100.0, volume: None },
-                types::Candle { t_ms: 2, price: 120.0, volume: None },
-                types::Candle { t_ms: 3, price: 90.0, volume: None },
+                types::Candle { t_ms: 1, price: 100.0, volume: None, high: None, low: None },
+                types::Candle { t_ms: 2, price: 120.0, volume: None, high: None, low: None },
+                types::Candle { t_ms: 3, price: 90.0, volume: None, high: None, low: None },
             ],
             ..Default::default()
         };

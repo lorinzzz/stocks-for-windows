@@ -81,6 +81,12 @@ pub struct Candle {
     /// detail chart's volume band). Absent for e.g. index intraday points.
     #[serde(default)]
     pub volume: Option<f64>,
+    /// True bar high/low when the payload reported them. Multi-day stats use
+    /// these for the period High/Low; absent values fall back to `price`.
+    #[serde(default)]
+    pub high: Option<f64>,
+    #[serde(default)]
+    pub low: Option<f64>,
 }
 
 /// UTC epoch-ms bounds of each trading session, from the Yahoo chart response
@@ -170,6 +176,10 @@ pub struct Series {
     pub symbol: String,
     pub range: ChartRange,
     pub candles: Vec<Candle>,
+    /// Yahoo `meta.chartPreviousClose`: the close immediately before the
+    /// requested range's first bar. Used as the multi-day period-change
+    /// baseline; falls back to the first candle close when absent/invalid.
+    pub chart_previous_close: Option<f64>,
 }
 
 /// One symbol-search result (Yahoo search endpoint).

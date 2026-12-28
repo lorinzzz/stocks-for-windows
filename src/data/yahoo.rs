@@ -112,11 +112,28 @@
 //! Without `meta.tradingPeriods`, a holiday weekday the weekday heuristic does not know
 //! about has no candles in its window: the spark is empty and the D1 series falls back to
 //! every candle (every regular session in the 5-day payload).
+//!
+//! RANGE SERIES ACCURACY (1W..ALL):
+//! - Intraday series (D1/W1/M1) keep candles inside the reported actual sessions
+//!   `[start, end)`, which drops pre/post ticks AND Yahoo's zero-volume phantom bar at the
+//!   old close on early-close days, and handles DST, overnight futures, and 24-hour
+//!   crypto/FX. The fixed current-session time-of-day band is only the fallback when
+//!   `tradingPeriods` is absent or matches no candles.
+//! - ALL uses an explicit full-history weekly request (`period1=-2208988800&period2=now&
+//!   interval=1wk`); `range=max` is coarsened to 3-month bars starting in the mid-1980s.
+//! - Weekly/monthly range queries can append the latest day bar after an aggregate bucket
+//!   that already includes it (or a new live partial day). `fold_trailing_partial` merges
+//!   a trailing bar in the same week/month into the previous bucket (latest close, widened
+//!   high/low, deduplicated or added volume).
+//! - Every candle keeps the payload's true `high`/`low` (falling back to close in stats),
+//!   and `Series::chart_previous_close` exposes `meta.chartPreviousClose` as the multi-day
+//!   period-change baseline.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::Datelike;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 use reqwest::Url;
@@ -125,6 +142,11 @@ use serde_json::Value;
 
 use super::session::classify_session;
 use super::types::{Candle, ChartRange, MarketSession, QuoteSnapshot, Series, SessionWindows};
+
+/// Earliest epoch second Yahoo accepts for a full-history request (`1900-01-01Z`).
+/// `period1=0` is clamped to 1970 and loses earlier index/fund history; a negative
+/// value reaches the real start of the series (e.g. ^GSPC from 1927).
+const ALL_HISTORY_PERIOD1_S: i64 = -2_208_988_800;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -337,11 +359,20 @@ impl YahooClient {
         if symbol.is_empty() {
             return Err(DataError::NoData(String::new()));
         }
-        let (range_param, interval_param) = range.yahoo_params();
+        let now_ms = now_epoch_ms();
         // Charts show the regular session only; the quote snapshot below
         // still requests pre/post for the extended-hours line.
-        let payload = self.fetch_chart_value(symbol, range_param, interval_param, false)?;
-        parse_series_payload(&payload, symbol, range, now_epoch_ms())
+        let payload = if range == ChartRange::All {
+            // `range=max` is coarsened to 3-month bars and drops IPO/early-index
+            // history. An explicit period with weekly bars returns the full
+            // series (AAPL back to 1980, ^GSPC back to 1927).
+            let period = (ALL_HISTORY_PERIOD1_S, now_ms / 1000);
+            self.fetch_chart_value(symbol, None, "1wk", Some(period), false)?
+        } else {
+            let (range_param, interval_param) = range.yahoo_params();
+            self.fetch_chart_value(symbol, Some(range_param), interval_param, None, false)?
+        };
+        parse_series_payload(&payload, symbol, range, now_ms)
     }
 
     // -- HTTP ---------------------------------------------------------------
@@ -349,8 +380,9 @@ impl YahooClient {
     fn build_url(
         host: &str,
         symbol: &str,
-        range: &str,
+        range: Option<&str>,
         interval: &str,
+        period: Option<(i64, i64)>,
         include_pre_post: bool,
     ) -> Result<Url, DataError> {
         let mut url = Url::parse(&format!("https://{host}"))
@@ -361,10 +393,18 @@ impl YahooClient {
             .push("finance")
             .push("chart")
             .push(symbol);
-        url.query_pairs_mut()
-            .append_pair("range", range)
-            .append_pair("interval", interval)
-            .append_pair("includePrePost", if include_pre_post { "true" } else { "false" });
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some((period1, period2)) = period {
+                query.append_pair("period1", &period1.to_string());
+                query.append_pair("period2", &period2.to_string());
+            } else if let Some(range) = range {
+                query.append_pair("range", range);
+            }
+            query
+                .append_pair("interval", interval)
+                .append_pair("includePrePost", if include_pre_post { "true" } else { "false" });
+        }
         Ok(url)
     }
 
@@ -420,13 +460,14 @@ impl YahooClient {
     fn fetch_chart_value(
         &self,
         symbol: &str,
-        range: &str,
+        range: Option<&str>,
         interval: &str,
+        period: Option<(i64, i64)>,
         include_pre_post: bool,
     ) -> Result<Value, DataError> {
         let mut last_err: Option<DataError> = None;
         for (host_idx, host) in HOSTS.iter().enumerate() {
-            let url = match Self::build_url(host, symbol, range, interval, include_pre_post) {
+            let url = match Self::build_url(host, symbol, range, interval, period, include_pre_post) {
                 Ok(u) => u,
                 Err(e) => {
                     last_err = Some(e);
@@ -459,7 +500,8 @@ impl YahooClient {
         }
         let (range_param, interval_param) = ChartRange::D1.yahoo_params();
         // The snapshot needs pre/post prices for the extended-hours line.
-        let payload = self.fetch_chart_value(trimmed, range_param, interval_param, true)?;
+        let payload =
+            self.fetch_chart_value(trimmed, Some(range_param), interval_param, None, true)?;
         let view = parse_chart_view(&payload)?;
         build_snapshot(&view, trimmed, now_ms)
     }
@@ -655,6 +697,9 @@ struct ChartView {
     regular_price: Option<f64>,
     /// chartPreviousClose, falling back to previousClose.
     prev_close: Option<f64>,
+    /// The chart payload's own `chartPreviousClose` (close before the requested
+    /// range), used as the multi-day period-change baseline.
+    chart_prev_close: Option<f64>,
     pre_market_price: Option<f64>,
     post_market_price: Option<f64>,
     regular_market_time_s: Option<i64>,
@@ -888,6 +933,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     );
     let previous_close = pick_f64(tmeta.and_then(|m| m.previous_close), "previousClose");
     let prev_close = previous_close.or(chart_prev);
+    let chart_prev_close = chart_prev;
     let pre_market_price = pick_f64(tmeta.and_then(|m| m.pre_market_price), "preMarketPrice");
     let post_market_price = pick_f64(tmeta.and_then(|m| m.post_market_price), "postMarketPrice");
     let regular_market_time_s = tmeta
@@ -933,6 +979,16 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let highs = result
+        .pointer("/indicators/quote/0/high")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let lows = result
+        .pointer("/indicators/quote/0/low")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut candles: Vec<Candle> = Vec::with_capacity(timestamps.len());
     for (i, ts) in timestamps.iter().enumerate() {
@@ -944,10 +1000,14 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
             continue;
         }
         let volume = v_f64(volumes.get(i));
+        let high = v_f64(highs.get(i)).filter(|v| v.is_finite() && *v > 0.0);
+        let low = v_f64(lows.get(i)).filter(|v| v.is_finite() && *v > 0.0);
         candles.push(Candle {
             t_ms: normalize_ts_ms(t_s),
             price,
             volume,
+            high,
+            low,
         });
     }
     candles.sort_by_key(|c| c.t_ms);
@@ -965,6 +1025,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         is_index,
         regular_price,
         prev_close,
+        chart_prev_close,
         pre_market_price,
         post_market_price,
         regular_market_time_s,
@@ -995,21 +1056,39 @@ fn parse_series_payload(
     } else {
         view.candles.clone()
     };
-    // Intraday payloads include pre/post-market ticks (a 1W chart can start at
-    // 4 AM, 1M uses 30-minute bars). Keep the exchange's regular session for
-    // every intraday range; 24-hour markets and unknown offsets are left alone.
-    let candles = if matches!(range, ChartRange::D1 | ChartRange::W1 | ChartRange::M1) {
-        regular_session_candles(candles, view.windows.regular, view.gmtoffset_sec,
-            view.gmtoffset_reported)
+    // Intraday payloads can include pre/post-market ticks and early-close
+    // phantom bars. Filter against the reported actual sessions first; the
+    // time-of-day band is only the fallback when tradingPeriods is absent.
+    let mut candles = if matches!(range, ChartRange::D1 | ChartRange::W1 | ChartRange::M1) {
+        regular_session_candles(
+            candles,
+            &view.regular_sessions,
+            view.windows.regular,
+            view.gmtoffset_sec,
+            view.gmtoffset_reported,
+        )
     } else {
         candles
     };
+    // Yahoo range queries can append the latest session as an extra bar after
+    // the current week/month bucket. Fold that partial bar into its bucket so
+    // aggregated views end on the latest price without a duplicate bar.
+    match range {
+        ChartRange::Y2 | ChartRange::Y5 | ChartRange::All => {
+            fold_trailing_partial(&mut candles, AggPeriod::Week, view.gmtoffset_sec);
+        }
+        ChartRange::Y10 => {
+            fold_trailing_partial(&mut candles, AggPeriod::Month, view.gmtoffset_sec);
+        }
+        _ => {}
+    }
     let offset = view.gmtoffset_reported.then_some(view.gmtoffset_sec);
     Ok((
         Series {
             symbol: resolved_symbol,
             range,
             candles,
+            chart_previous_close: view.chart_prev_close,
         },
         offset,
     ))
@@ -1110,20 +1189,34 @@ fn d1_series_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
     view.candles.clone()
 }
 
-/// Drop pre/post-market ticks from an intraday series.
+/// Drop pre/post-market ticks and early-close phantom bars from an intraday series.
 ///
-/// Uses the exchange's own regular-session window to learn the local open and
-/// close times, then keeps candles inside that time-of-day band. A 24-hour
-/// market (crypto), an overnight session, an unknown offset, or no window
-/// leaves the candles untouched. Known limit: the band is the current
-/// session's, so a week spanning a DST switch or an early close can be off by
-/// an hour or the shortened afternoon.
+/// Preferred path: keep candles inside any actual regular session reported in
+/// `meta.tradingPeriods` (`[start, end)`). Those windows are exact UTC bounds,
+/// so early closes, holidays, DST switches, overnight futures sessions and
+/// 24-hour crypto/FX markets all filter correctly.
+///
+/// Fallback when no usable sessions are present: use the exchange's current
+/// regular-session window to learn the local open and close times, then keep
+/// candles inside that time-of-day band. A 24-hour market, an overnight
+/// session, an unknown offset, or no window leaves the candles untouched.
 fn regular_session_candles(
     candles: Vec<Candle>,
+    sessions: &[(i64, i64)],
     regular: Option<(i64, i64)>,
     offset_sec: i32,
     offset_reported: bool,
 ) -> Vec<Candle> {
+    if !sessions.is_empty() {
+        let filtered: Vec<Candle> = candles
+            .iter()
+            .copied()
+            .filter(|candle| sessions.iter().any(|&(s, e)| candle.t_ms >= s && candle.t_ms < e))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
     let Some((start, end)) = regular else {
         return candles;
     };
@@ -1140,13 +1233,117 @@ fn regular_session_candles(
     // No weekday check: exchanges that trade Sunday-Thursday (Tadawul, TASE)
     // use the same time-of-day band, and Mon-Fri markets have no weekend
     // candles to keep anyway.
-    candles
-        .into_iter()
+    let kept: Vec<Candle> = candles
+        .iter()
+        .copied()
         .filter(|candle| {
             let day_sec = (candle.t_ms / 1000 + offset).rem_euclid(86_400);
             (start_sec..end_sec).contains(&day_sec)
         })
-        .collect()
+        .collect();
+    if kept.is_empty() {
+        candles
+    } else {
+        kept
+    }
+}
+
+/// Calendar granularity of an aggregated chart series.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggPeriod {
+    Week,
+    Month,
+}
+
+/// Local calendar day containing `t_ms`, rounded to the nearest local midnight
+/// so a bucket stamped at local midnight still lands on its day even when the
+/// exchange's current `gmtoffset` differs by an hour from the bucket's date
+/// (DST on the other side of the transition).
+fn local_day_rounded(t_ms: i64, offset_ms: i64) -> i64 {
+    let local = t_ms.saturating_add(offset_ms);
+    let day = local.div_euclid(DAY_MS);
+    let rem = local.rem_euclid(DAY_MS);
+    if rem >= DAY_MS / 2 {
+        day.saturating_add(1)
+    } else {
+        day
+    }
+}
+
+/// Monday index for a local calendar day (1970-01-01 was a Thursday).
+fn monday_of(local_day: i64) -> i64 {
+    local_day.saturating_sub((local_day + 3).rem_euclid(7))
+}
+
+/// `(year, month)` for a local calendar day.
+fn year_month_of(local_day: i64) -> Option<(i32, u32)> {
+    // 1970-01-01 is CE day 719163 in chrono's proleptic Gregorian calendar.
+    let ce_day = i32::try_from(local_day.checked_add(719_163)?).ok()?;
+    let date = chrono::NaiveDate::from_num_days_from_ce_opt(ce_day)?;
+    Some((date.year(), date.month()))
+}
+
+/// Whether `last_t` belongs to the same aggregation bucket as the previous
+/// bucket stamped at `prev_t`.
+fn same_aggregate_period(prev_t: i64, last_t: i64, period: AggPeriod, offset_ms: i64) -> bool {
+    let last_local_day = local_day_rounded(last_t, offset_ms);
+    let prev_day = local_day_rounded(prev_t, offset_ms);
+    match period {
+        AggPeriod::Week => {
+            if monday_of(prev_day) == monday_of(last_local_day) {
+                return true;
+            }
+            // Weekly buckets are normally Monday-stamped, but explicit-period
+            // requests can anchor them on another weekday; a trailing day bar
+            // inside the same bucket is still much closer than the next week.
+            let gap = last_t.saturating_sub(prev_t);
+            gap > 0 && gap.saturating_mul(2) < 13 * DAY_MS
+        }
+        AggPeriod::Month => match (year_month_of(prev_day), year_month_of(last_local_day)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    }
+}
+
+/// Fold a trailing partial bar that shares the previous bar's week/month bucket
+/// into that bucket. Keeps the bucket's timestamp, advances its close to the
+/// latest price, widens high/low, and combines volume (summing only when the
+/// tail is new information; a duplicate of an already-included day keeps the
+/// larger volume so it is not double counted).
+fn fold_trailing_partial(candles: &mut Vec<Candle>, period: AggPeriod, offset_sec: i32) {
+    let offset_ms = (offset_sec as i64).saturating_mul(1000);
+    while candles.len() >= 2 {
+        let last = candles[candles.len() - 1];
+        let prev = candles[candles.len() - 2];
+        if !same_aggregate_period(prev.t_ms, last.t_ms, period, offset_ms) {
+            break;
+        }
+        let prev_high = prev.high.unwrap_or(prev.price).max(prev.price);
+        let prev_low = prev.low.unwrap_or(prev.price).min(prev.price);
+        let last_high = last.high.unwrap_or(last.price).max(last.price);
+        let last_low = last.low.unwrap_or(last.price).min(last.price);
+        let same_close = (last.price - prev.price).abs() <= prev.price.abs() * 1e-4;
+        let contained = last_high <= prev_high + prev_high.abs() * 1e-4
+            && last_low >= prev_low - prev_low.abs() * 1e-4;
+        let volume = match (prev.volume, last.volume) {
+            (Some(a), Some(b)) => Some(if same_close && contained { a.max(b) } else { a + b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let merged = Candle {
+            t_ms: prev.t_ms,
+            price: last.price,
+            volume,
+            high: Some(prev_high.max(last_high)),
+            low: Some(prev_low.min(last_low)),
+        };
+        candles.pop();
+        if let Some(slot) = candles.last_mut() {
+            *slot = merged;
+        }
+    }
 }
 
 /// Sparkline candles: ONLY the regular session of the anchor regular session
@@ -1452,6 +1649,8 @@ mod tests {
                 t_ms: 1_797_498_000_000,
                 price: 328.05,
                 volume: Some(0.0),
+                high: Some(328.72),
+                low: Some(328.05),
             }
         );
         assert_eq!(
@@ -1460,6 +1659,8 @@ mod tests {
                 t_ms: 1_797_555_597_000,
                 price: 329.6835,
                 volume: Some(0.0),
+                high: Some(329.6835),
+                low: Some(329.6835),
             }
         );
 
@@ -1544,6 +1745,8 @@ mod tests {
                 t_ms: 1_797_517_800_000,
                 price: 325.3949890136719,
                 volume: Some(2_446_500.0),
+                high: Some(326.95001220703125),
+                low: Some(325.06500244140625),
             }
         );
         assert_eq!(
@@ -1552,6 +1755,8 @@ mod tests {
                 t_ms: 1_797_540_900_000,
                 price: 328.70001220703125,
                 volume: Some(3_776_548.0),
+                high: Some(328.7699890136719),
+                low: Some(327.4700012207031),
             }
         );
         assert!(q
@@ -1718,11 +1923,15 @@ mod tests {
                     t_ms: et_ms(2, 9 * 3_600 + 35 * 60),
                     price: 10.2,
                     volume: None,
+                    high: None,
+                    low: None,
                 },
                 Candle {
                     t_ms: et_ms(2, 9 * 3_600 + 40 * 60),
                     price: 10.6,
                     volume: None,
+                    high: None,
+                    low: None,
                 }
             ]
         );
@@ -1785,11 +1994,15 @@ mod tests {
                     t_ms: et_ms(3, 9 * 3_600 + 35 * 60),
                     price: 20.0,
                     volume: None,
+                    high: None,
+                    low: None,
                 },
                 Candle {
                     t_ms: et_ms(3, 9 * 3_600 + 40 * 60),
                     price: 19.5,
                     volume: None,
+                    high: None,
+                    low: None,
                 }
             ]
         );
@@ -1876,11 +2089,15 @@ mod tests {
                     t_ms: t0 * 1000,
                     price: 10.5,
                     volume: Some(200.0),
+                    high: None,
+                    low: None,
                 },
                 Candle {
                     t_ms: (t0 + 300) * 1000,
                     price: 11.0,
                     volume: None,
+                    high: None,
+                    low: None,
                 }
             ]
         );
@@ -1929,11 +2146,15 @@ mod tests {
                     t_ms: t0 * 1000,
                     price: 10.5,
                     volume: Some(200.0),
+                    high: None,
+                    low: None,
                 },
                 Candle {
                     t_ms: (t0 + 300) * 1000,
                     price: 11.0,
                     volume: Some(300.0),
+                    high: None,
+                    low: None,
                 },
             ]
         );
@@ -2232,6 +2453,16 @@ mod tests {
     const AAPL_5D_POST_HOLIDAY_FIXTURE: &str =
         include_str!("../../tests/fixtures/chart_aapl_5d_post_holiday.json");
 
+    /// Real `range=5d&interval=15m&includePrePost=false` capture from query1
+    /// (2026-12-28 premarket): 119 bars Dec 18 + Dec 21..24; Dec 24 early close
+    /// has 15 bars ending with the zero-volume 13:00 ET phantom bar.
+    const AAPL_5D_15M_FIXTURE: &str = include_str!("../../tests/fixtures/chart_aapl_5d_15m.json");
+
+    /// Real `range=1mo&interval=30m&includePrePost=false` capture (2026-12-28
+    /// premarket): 263 bars Nov 25..Dec 24; Nov 27 and Dec 24 early closes each
+    /// have 8 raw bars ending with the 13:00 ET phantom bar.
+    const AAPL_1MO_30M_FIXTURE: &str = include_str!("../../tests/fixtures/chart_aapl_1mo_30m.json");
+
     #[test]
     fn real_five_day_fixture_premarket_anchor_and_spark() {
         let payload: Value = serde_json::from_str(AAPL_5D_FIXTURE).expect("5d fixture JSON");
@@ -2337,6 +2568,8 @@ mod tests {
                 t_ms: et_ms(3, REG_OPEN_S + 300),
                 price: 1.0,
                 volume: None,
+                high: None,
+                low: None,
             }],
             ..Default::default()
         };
@@ -2539,15 +2772,20 @@ mod tests {
         let series = d1_series_candles(&view, now_ms);
         assert_eq!(series.len(), 43);
         assert_eq!(series.first().unwrap().t_ms, dec24.0);
-        assert_eq!(series.last().unwrap().t_ms, dec24.1); // 13:00 ET early-close bar
+        assert_eq!(series.last().unwrap().t_ms, dec24.1); // 13:00 ET phantom close bar
         assert!(series.iter().all(|c| c.t_ms >= dec24.0));
 
-        // The D1 series parse (same regular-only payload) is Thursday Dec 24 alone.
+        // The D1 series parse (same regular-only payload) is Thursday Dec 24
+        // alone, with the zero-volume 13:00 early-close phantom bar removed
+        // because the actual session ends at 13:00 (`[start, end)`).
         let (d1, offset) =
             parse_series_payload(&payload, "AAPL", ChartRange::D1, now_ms).unwrap();
         assert_eq!(offset, Some(ET_OFFSET_S));
         assert_eq!(d1.range, ChartRange::D1);
-        assert_eq!(d1.candles, series);
+        assert_eq!(d1.candles.len(), 42);
+        assert_eq!(d1.candles, series[..42]);
+        assert_eq!(d1.candles.last().unwrap().t_ms, dec24.1 - 300_000);
+        assert_eq!(d1.chart_previous_close, Some(328.73));
 
         // Snapshot spark covers the exact early-close regular session (09:30..13:00).
         let q = build_snapshot(&view, "aapl", now_ms).unwrap();
@@ -2653,13 +2891,45 @@ mod tests {
 
     #[test]
     fn chart_url_controls_pre_and_post_market() {
-        let on = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", true)
-            .unwrap();
+        let on = YahooClient::build_url(
+            "query1.finance.yahoo.com",
+            "AAPL",
+            Some("5d"),
+            "5m",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(on.as_str().contains("range=5d"));
         assert!(on.as_str().contains("includePrePost=true"));
         // Detail charts ask for regular hours only; snapshots ask for all.
-        let off = YahooClient::build_url("query1.finance.yahoo.com", "AAPL", "5d", "5m", false)
-            .unwrap();
+        let off = YahooClient::build_url(
+            "query1.finance.yahoo.com",
+            "AAPL",
+            Some("5d"),
+            "5m",
+            None,
+            false,
+        )
+        .unwrap();
         assert!(off.as_str().contains("includePrePost=false"));
+
+        // ALL uses an explicit full-history weekly period instead of range=max
+        // (which Yahoo coarsens to 3-month bars starting in the mid-1980s).
+        let all = YahooClient::build_url(
+            "query1.finance.yahoo.com",
+            "%5EGSPC",
+            None,
+            "1wk",
+            Some((ALL_HISTORY_PERIOD1_S, 1_798_445_591)),
+            false,
+        )
+        .unwrap();
+        let text = all.to_string();
+        assert!(text.contains("period1=-2208988800"));
+        assert!(text.contains("period2=1798445591"));
+        assert!(text.contains("interval=1wk"));
+        assert!(!text.contains("range="));
     }
 
     #[test]
@@ -2671,7 +2941,7 @@ mod tests {
                 .unwrap()
                 .timestamp_millis()
         };
-        let candle = |t_ms| Candle { t_ms, price: 1.0, volume: None };
+        let candle = |t_ms| Candle { t_ms, price: 1.0, volume: None, high: None, low: None };
         let offset = -5 * 3600;
         // Monday Dec 21 2026: 09:30-16:00 ET = 14:30-21:00 UTC.
         let start = at(21, 14, 30);
@@ -2683,16 +2953,218 @@ mod tests {
             candle(end),           // 16:00 ET close
             candle(at(26, 13, 0)),  // Saturday 8 AM ET, before the band
         ];
-        let kept = regular_session_candles(candles.clone(), Some((start, end)), offset, true);
+        // Fallback time-band path when no tradingPeriods are available.
+        let kept = regular_session_candles(
+            candles.clone(),
+            &[],
+            Some((start, end)),
+            offset,
+            true,
+        );
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].t_ms, start);
         assert_eq!(kept[1].t_ms, at(21, 20, 59));
         // Unknown offset, no window, or a 24-hour market keeps everything.
-        assert_eq!(regular_session_candles(candles.clone(), Some((start, end)), offset, false).len(), 5);
-        assert_eq!(regular_session_candles(candles.clone(), None, offset, true).len(), 5);
         assert_eq!(
-            regular_session_candles(candles, Some((start, start + 86_400_000)), offset, true).len(),
+            regular_session_candles(candles.clone(), &[], Some((start, end)), offset, false).len(),
             5
         );
+        assert_eq!(regular_session_candles(candles.clone(), &[], None, offset, true).len(), 5);
+        assert_eq!(
+            regular_session_candles(
+                candles.clone(),
+                &[],
+                Some((start, start + 86_400_000)),
+                offset,
+                true
+            )
+            .len(),
+            5
+        );
+        // If the fallback band excludes every candle (stale window / mismatched
+        // session) the original series is kept rather than returning empty.
+        let only_premarket = vec![candle(at(21, 9, 0)), candle(at(26, 13, 0))];
+        assert_eq!(
+            regular_session_candles(only_premarket.clone(), &[], Some((start, end)), offset, true),
+            only_premarket
+        );
+
+        // Actual sessions take precedence: exact UTC bounds keep the in-session
+        // candles even when the fallback band/offset would be wrong, and drop a
+        // candle exactly at the exclusive session end.
+        let sessions = vec![(start, end)];
+        let kept = regular_session_candles(candles.clone(), &sessions, Some((start, end)), 9 * 3600, true);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].t_ms, start);
+        assert_eq!(kept[1].t_ms, at(21, 20, 59));
+
+        // DST: a Friday before the switch (EDT, UTC-4) and a Monday after (EST,
+        // UTC-5) use different session bounds; both keep their full regular day.
+        let fri_start = at(30, 13, 30); // Oct 30 2026 09:30 EDT
+        let fri_end = at(30, 20, 0); //   16:00 EDT
+        let mon_start = at(2, 14, 30); // Nov 2 2026 09:30 EST
+        let mon_end = at(2, 21, 0); //    16:00 EST
+        let dst_candles = vec![
+            candle(at(30, 13, 0)), // pre-market before Fri open
+            candle(fri_start),
+            candle(at(30, 19, 59)),
+            candle(fri_end), // exact close excluded
+            candle(at(2, 14, 0)), // pre-market before Mon open
+            candle(mon_start),
+            candle(at(2, 20, 59)),
+        ];
+        let dst_kept = regular_session_candles(
+            dst_candles,
+            &[(fri_start, fri_end), (mon_start, mon_end)],
+            Some((mon_start, mon_end)),
+            offset,
+            true,
+        );
+        let times: Vec<i64> = dst_kept.iter().map(|c| c.t_ms).collect();
+        assert_eq!(
+            times,
+            vec![fri_start, at(30, 19, 59), mon_start, at(2, 20, 59)]
+        );
+
+        // 24-hour market: per-day sessions are contiguous 24h windows and keep
+        // every bar including just before midnight.
+        let day0 = at(28, 0, 0);
+        let sessions = vec![(day0, day0 + 86_399_000), (day0 + 86_400_000, day0 + 172_799_000)];
+        let crypto = vec![
+            candle(day0),
+            candle(day0 + 86_340_000), // 23:59? 23:50 actually; inside day 0
+            candle(day0 + 86_400_000),
+        ];
+        let all = regular_session_candles(crypto, &sessions, None, 0, true);
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn weekly_and_monthly_trailing_partials_fold_into_their_bucket() {
+        use chrono::{TimeZone, Utc};
+        let utc = |y, m, d, h, min| {
+            Utc.with_ymd_and_hms(y, m, d, h, min, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let day = 86_400_000i64;
+        let c = |t_ms, price, high, low, volume| Candle {
+            t_ms,
+            price,
+            volume: Some(volume),
+            high: Some(high),
+            low: Some(low),
+        };
+        // Monday Dec 21 2026 05:00 UTC bucket + Thursday Dec 24 duplicate.
+        let mon = utc(2026, 12, 21, 5, 0);
+        let thu = utc(2026, 12, 24, 18, 0);
+        let mut duplicate = vec![
+            c(mon - 7 * day, 90.0, 95.0, 85.0, 500.0),
+            c(mon, 100.0, 105.0, 95.0, 1000.0),
+            c(thu, 100.0, 104.0, 98.0, 200.0),
+        ];
+        fold_trailing_partial(&mut duplicate, AggPeriod::Week, -5 * 3600);
+        assert_eq!(duplicate.len(), 2);
+        assert_eq!(duplicate[1].t_ms, mon);
+        assert_eq!(duplicate[1].price, 100.0);
+        assert_eq!(duplicate[1].high, Some(105.0));
+        assert_eq!(duplicate[1].low, Some(95.0));
+        // Already included in the weekly bucket -> do not double count.
+        assert_eq!(duplicate[1].volume, Some(1000.0));
+
+        // A new live day (close moved) updates the bucket and adds its volume.
+        let mut live = vec![
+            c(mon, 100.0, 105.0, 95.0, 1000.0),
+            c(utc(2026, 12, 23, 15, 0), 110.0, 115.0, 100.0, 300.0),
+        ];
+        fold_trailing_partial(&mut live, AggPeriod::Week, -5 * 3600);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].t_ms, mon);
+        assert_eq!(live[0].price, 110.0);
+        assert_eq!(live[0].high, Some(115.0));
+        assert_eq!(live[0].low, Some(95.0));
+        assert_eq!(live[0].volume, Some(1300.0));
+
+        // A normal next-week bucket exactly 7 days later is not folded.
+        let mut next_week = vec![
+            c(mon, 100.0, 105.0, 95.0, 1000.0),
+            c(mon + 7 * day, 101.0, 106.0, 96.0, 900.0),
+        ];
+        fold_trailing_partial(&mut next_week, AggPeriod::Week, -5 * 3600);
+        assert_eq!(next_week.len(), 2);
+
+        // Monthly: October bucket stamped 2026-10-01 00:00 CEST = Sep 30 22:00 UTC;
+        // current winter offset is +1h, so it reads Sep 30 23:00 local and must
+        // still round to Oct 1 and merge with the mid-October live bar.
+        let oct_bucket = utc(2026, 9, 30, 22, 0);
+        let mid_oct = utc(2026, 10, 15, 6, 0);
+        let mut monthly = vec![
+            c(utc(2026, 8, 31, 22, 0), 10.0, 12.0, 9.0, 100.0),
+            c(oct_bucket, 11.0, 13.0, 10.0, 1000.0),
+            c(mid_oct, 12.0, 14.0, 10.5, 200.0),
+        ];
+        fold_trailing_partial(&mut monthly, AggPeriod::Month, 3600);
+        assert_eq!(monthly.len(), 2);
+        assert_eq!(monthly[1].t_ms, oct_bucket);
+        assert_eq!(monthly[1].price, 12.0);
+        assert_eq!(monthly[1].high, Some(14.0));
+        assert_eq!(monthly[1].low, Some(10.0)); // min(10.0, 10.5)
+        assert_eq!(monthly[1].volume, Some(1200.0));
+
+        // Next month's bucket (Nov 1) is not same-month and stays separate.
+        let mut next_month = vec![
+            c(oct_bucket, 11.0, 13.0, 10.0, 1000.0),
+            c(utc(2026, 11, 1, 23, 0), 12.0, 14.0, 11.0, 200.0),
+        ];
+        fold_trailing_partial(&mut next_month, AggPeriod::Month, 3600);
+        assert_eq!(next_month.len(), 2);
+    }
+
+    #[test]
+    fn weekly_and_monthly_fixtures_drop_early_close_phantom_bars() {
+        use chrono::{TimeZone, Utc};
+        let utc_ms = |y, m, d, h, min| {
+            Utc.with_ymd_and_hms(y, m, d, h, min, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        // Real range=5d&interval=15m capture: 119 raw bars; Dec 24 has 15 bars
+        // ending with the zero-volume 13:00 ET phantom close bar.
+        let w1_payload: Value = serde_json::from_str(AAPL_5D_15M_FIXTURE).unwrap();
+        let (w1, _) = parse_series_payload(&w1_payload, "AAPL", ChartRange::W1, 0).unwrap();
+        assert_eq!(w1.candles.len(), 118);
+        assert_eq!(w1.chart_previous_close, Some(328.73));
+        let last = w1.candles.last().unwrap();
+        assert_eq!(last.t_ms, utc_ms(2026, 12, 24, 17, 45)); // 12:45 EST
+        approx(last.high.unwrap(), 345.8299865722656);
+        approx(last.low.unwrap(), 344.75);
+        assert!(w1.candles.iter().all(|c| c.t_ms != utc_ms(2026, 12, 24, 18, 0)));
+
+        // Real range=1mo&interval=30m capture: 263 raw bars; Nov 27 and Dec 24
+        // early closes each have 8 raw bars ending with a 13:00 phantom bar.
+        let m1_payload: Value = serde_json::from_str(AAPL_1MO_30M_FIXTURE).unwrap();
+        let (m1, _) = parse_series_payload(&m1_payload, "AAPL", ChartRange::M1, 0).unwrap();
+        assert_eq!(m1.candles.len(), 261);
+        assert_eq!(m1.chart_previous_close, Some(354.07));
+        let last = m1.candles.last().unwrap();
+        assert_eq!(last.t_ms, utc_ms(2026, 12, 24, 17, 30)); // 12:30 EST
+        approx(last.high.unwrap(), 345.8299865722656);
+        approx(last.low.unwrap(), 344.4599914550781);
+        let nov27_end = utc_ms(2026, 11, 27, 17, 30); // 12:30 EST
+        let nov27: Vec<&Candle> = m1
+            .candles
+            .iter()
+            .filter(|c| (utc_ms(2026, 11, 27, 14, 30)..=nov27_end).contains(&c.t_ms))
+            .collect();
+        assert_eq!(nov27.len(), 7);
+        assert_eq!(nov27.last().unwrap().t_ms, nov27_end);
+        assert!(m1.candles.iter().all(|c| c.t_ms != utc_ms(2026, 12, 24, 18, 0)));
+
+        // Deck end: stats high/low from raw bar arrays exist on kept candles.
+        let first = m1.candles.first().unwrap();
+        assert_eq!(first.t_ms, utc_ms(2026, 11, 25, 14, 30)); // 09:30 EST
+        approx(first.high.unwrap(), 353.8399963378906);
+        approx(first.low.unwrap(), 347.70001220703125);
     }
 }
