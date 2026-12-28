@@ -90,8 +90,13 @@
 //! the partial current session. The realigned windows are what `QuoteSnapshot.windows`
 //! exposes and what session classification and extended-price extraction use.
 //!
-//! D1 ANCHOR (5d/5m payload slicing): `anchor_regular_window(now_ms, gmtoffset_sec)` gives
-//! the weekday 09:30–16:00 exchange-local regular session the 1D view belongs to:
+//! D1 ANCHOR (5d/5m payload slicing): `anchor_session(view, now_ms)` gives the regular
+//! session the 1D view belongs to. It first uses the payload's `meta.tradingPeriods`
+//! regular sessions (the actual exchange sessions covered by the 5-day range, so market
+//! holidays are absent and early closes carry their shortened end) and picks the latest
+//! session that has already opened by `now_ms`. If the payload has no usable trading
+//! periods it falls back to `anchor_regular_window(now_ms, gmtoffset_sec)`, a wall-clock
+//! weekday 09:30–16:00 exchange-local heuristic:
 //!   * now inside a weekday regular session -> that in-progress window;
 //!   * otherwise the most recent COMPLETED weekday regular session strictly before now
 //!     (walking back over Sat/Sun; at most 7 days).
@@ -104,8 +109,9 @@
 //! `meta.gmtoffset` (UTC + gmtoffset_sec); DST transitions inside the 5-day look-back are
 //! ignored (offset taken as constant — acceptable: at worst a boundary is an hour off for a
 //! few days around a DST switch, and Yahoo's 5-minute bars still align in practice).
-//! A holiday weekday the anchor does not know about simply has no candles in its window:
-//! the spark is empty and the D1 series falls back to every candle.
+//! Without `meta.tradingPeriods`, a holiday weekday the weekday heuristic does not know
+//! about has no candles in its window: the spark is empty and the D1 series falls back to
+//! every candle (every regular session in the 5-day payload).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -654,6 +660,9 @@ struct ChartView {
     regular_market_time_s: Option<i64>,
     /// Session windows (UTC epoch-ms), realigned to the trading day the candles cover.
     windows: SessionWindows,
+    /// Actual exchange regular sessions (UTC epoch-ms) from `meta.tradingPeriods`,
+    /// ascending by start. Empty when the payload omits them or has an unknown shape.
+    regular_sessions: Vec<(i64, i64)>,
     /// Every usable close in the response, ascending by time.
     candles: Vec<Candle>,
 }
@@ -684,6 +693,49 @@ fn windows_from(typed: Option<&RawTradingPeriods>, value: Option<&Value>) -> Ses
         regular: one("regular", typed.and_then(|p| p.regular.as_ref())),
         post: one("post", typed.and_then(|p| p.post.as_ref())),
     }
+}
+
+/// Regular-session windows (UTC epoch-ms) reported in `meta.tradingPeriods`, ascending.
+///
+/// Yahoo sends two shapes for the same data: with `includePrePost=true` (snapshots)
+/// `tradingPeriods` is an object `{pre, regular, post}` whose entries are arrays of
+/// one-or-more `{start,end}` period objects (epoch seconds); with
+/// `includePrePost=false` (detail series) it is the regular-period array itself.
+/// Each listed entry is an actual exchange session, so holidays are absent and early
+/// closes have their shortened end. Unknown shapes yield an empty list.
+fn regular_sessions_from(meta_v: Option<&Value>) -> Vec<(i64, i64)> {
+    let Some(periods) = meta_v.and_then(|m| v_get(m, "tradingPeriods")) else {
+        return Vec::new();
+    };
+    let regular = if periods.is_object() {
+        v_get(periods, "regular")
+    } else {
+        Some(periods)
+    };
+    let Some(entries) = regular.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<(i64, i64)> = Vec::new();
+    for entry in entries {
+        let list: &[Value] = match entry.as_array() {
+            Some(list) => list.as_slice(),
+            None => std::slice::from_ref(entry),
+        };
+        for period in list {
+            let Some(start_s) = v_i64(period.get("start")) else { continue };
+            let Some(end_s) = v_i64(period.get("end")) else { continue };
+            if start_s <= 0 || end_s <= start_s {
+                continue;
+            }
+            let window = (normalize_ts_ms(start_s), normalize_ts_ms(end_s));
+            if window.1 > window.0 {
+                sessions.push(window);
+            }
+        }
+    }
+    sessions.sort_by_key(|&(start, _)| start);
+    sessions.dedup();
+    sessions
 }
 
 /// Shift every window of `windows` by `shift_ms` (saturating).
@@ -901,6 +953,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     candles.sort_by_key(|c| c.t_ms);
 
     let windows = align_windows_to_candles(raw_windows, &candles);
+    let regular_sessions = regular_sessions_from(meta_v);
 
     Ok(ChartView {
         symbol,
@@ -916,6 +969,7 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         post_market_price,
         regular_market_time_s,
         windows,
+        regular_sessions,
         candles,
     })
 }
@@ -1022,14 +1076,27 @@ fn anchor_regular_window(now_ms: i64, gmtoffset_sec: i32) -> Option<(i64, i64)> 
     None
 }
 
-/// D1 chart series from the 5d/5m payload: candles from the anchor session's 09:30 open
+/// Regular-session anchor for the 1D view: the latest actual exchange session in
+/// `meta.tradingPeriods` that has already opened by `now_ms` (skipping market holidays and
+/// honoring early closes). Without usable trading periods, fall back to the wall-clock
+/// weekday heuristic `anchor_regular_window`.
+fn anchor_session(view: &ChartView, now_ms: i64) -> Option<(i64, i64)> {
+    view.regular_sessions
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start <= now_ms && start < end)
+        .max_by_key(|&(start, _)| start)
+        .or_else(|| anchor_regular_window(now_ms, view.gmtoffset_sec))
+}
+
+/// D1 chart series from the 5d/5m payload: candles from the anchor session's open
 /// through the latest candle (`[anchor_start, last candle]`). That includes the anchor
 /// session's regular hours, its post-market and any later pre-market candles (e.g.
 /// pre-market Friday: Thursday's regular open -> Thursday post -> Friday pre so far).
 /// Falls back to every candle when no anchor can be computed, or when the slice would be
-/// empty (the anchor window holds no candles, e.g. an unknown holiday).
+/// empty (e.g. a stale payload missing trading periods whose heuristic anchor holds none).
 fn d1_series_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
-    if let Some((start, _end)) = anchor_regular_window(now_ms, view.gmtoffset_sec) {
+    if let Some((start, _end)) = anchor_session(view, now_ms) {
         let sliced: Vec<Candle> = view
             .candles
             .iter()
@@ -1089,7 +1156,7 @@ fn regular_session_candles(
 /// when known, else every candle. (An anchor that captures no candles yields an empty
 /// spark, not the fallback.)
 fn spark_candles(view: &ChartView, now_ms: i64) -> Vec<Candle> {
-    match anchor_regular_window(now_ms, view.gmtoffset_sec).or(view.windows.regular) {
+    match anchor_session(view, now_ms).or(view.windows.regular) {
         Some((start, end)) => view
             .candles
             .iter()
@@ -2157,6 +2224,14 @@ mod tests {
     /// live Friday 09:38:08Z tick. meta.previousClose=326.57, chartPreviousClose=338.65.
     const AAPL_5D_FIXTURE: &str = include_str!("../../tests/fixtures/chart_aapl_5d.json");
 
+    /// Real `range=5d&interval=5m&includePrePost=false` capture from query1 (2026-12-28
+    /// 06:54Z = Sunday 22:54 PT / Monday 01:54 ET, before Monday's pre-market): 355
+    /// regular-session candles Fri Dec 18 .. Thu Dec 24 (Dec 24 early close at 13:00 ET,
+    /// 43 bars). `meta.tradingPeriods` is the array shape listing those 5 actual sessions;
+    /// `meta.currentTradingPeriod` already points at Monday Dec 28.
+    const AAPL_5D_POST_HOLIDAY_FIXTURE: &str =
+        include_str!("../../tests/fixtures/chart_aapl_5d_post_holiday.json");
+
     #[test]
     fn real_five_day_fixture_premarket_anchor_and_spark() {
         let payload: Value = serde_json::from_str(AAPL_5D_FIXTURE).expect("5d fixture JSON");
@@ -2435,6 +2510,76 @@ mod tests {
         let view_empty = parse_chart_view(&empty).unwrap();
         assert!(d1_series_candles(&view_empty, now_ms).is_empty());
         assert!(build_snapshot(&view_empty, "FIVE", now_ms).unwrap().spark.is_empty());
+    }
+
+    #[test]
+    fn post_holiday_weekend_anchor_uses_reported_trading_sessions() {
+        let payload: Value = serde_json::from_str(AAPL_5D_POST_HOLIDAY_FIXTURE)
+            .expect("post-holiday fixture JSON");
+        let view = parse_chart_view(&payload).expect("post-holiday fixture parses");
+        assert_eq!(view.gmtoffset_sec, ET_OFFSET_S);
+        assert_eq!(view.candles.len(), 355);
+        // Array-shape tradingPeriods = the five actual sessions, Dec 18 + Dec 21..24.
+        let dec24 = (
+            (MON_0000_ET_S + 10 * DAY_S + REG_OPEN_S) * 1000,
+            (MON_0000_ET_S + 10 * DAY_S + 13 * 3_600) * 1000,
+        );
+        assert_eq!(view.regular_sessions.len(), 5);
+        assert_eq!(view.regular_sessions[4], dec24);
+
+        // Sunday Dec 27 12:00 ET: the weekday heuristic anchors to Friday Dec 25
+        // (Christmas, no session), whose slice is empty and falls back to all 355 candles.
+        let now_ms = (MON_0000_ET_S + 13 * DAY_S + 12 * 3_600) * 1000;
+        let holiday_anchor = anchor_regular_window(now_ms, view.gmtoffset_sec).unwrap();
+        assert_eq!(holiday_anchor.0, et_ms(11, REG_OPEN_S)); // Fri Dec 25 09:30 ET
+        assert!(view.candles.iter().all(|c| c.t_ms < holiday_anchor.0));
+
+        // The reported sessions anchor to Thursday Dec 24's early-close session.
+        assert_eq!(anchor_session(&view, now_ms), Some(dec24));
+        let series = d1_series_candles(&view, now_ms);
+        assert_eq!(series.len(), 43);
+        assert_eq!(series.first().unwrap().t_ms, dec24.0);
+        assert_eq!(series.last().unwrap().t_ms, dec24.1); // 13:00 ET early-close bar
+        assert!(series.iter().all(|c| c.t_ms >= dec24.0));
+
+        // The D1 series parse (same regular-only payload) is Thursday Dec 24 alone.
+        let (d1, offset) =
+            parse_series_payload(&payload, "AAPL", ChartRange::D1, now_ms).unwrap();
+        assert_eq!(offset, Some(ET_OFFSET_S));
+        assert_eq!(d1.range, ChartRange::D1);
+        assert_eq!(d1.candles, series);
+
+        // Snapshot spark covers the exact early-close regular session (09:30..13:00).
+        let q = build_snapshot(&view, "aapl", now_ms).unwrap();
+        assert_eq!(q.spark.len(), 42);
+        assert_eq!(q.spark.first().unwrap().t_ms, dec24.0);
+        assert_eq!(q.spark.last().unwrap().t_ms, dec24.1 - 300_000);
+        assert!(q.spark.iter().all(|c| c.t_ms >= dec24.0 && c.t_ms < dec24.1));
+    }
+
+    #[test]
+    fn trading_periods_parse_both_yahoo_shapes() {
+        let p: Value = serde_json::from_str(AAPL_5D_FIXTURE).expect("5d fixture JSON");
+        let object_view = parse_chart_view(&p).unwrap();
+        let expected: Vec<(i64, i64)> = (0..=4)
+            .map(|day| et_windows(day).regular.unwrap())
+            .collect();
+        assert_eq!(object_view.regular_sessions, expected);
+
+        // includePrePost=false returns the regular-period array directly (live shape).
+        let mut array_payload = p.clone();
+        array_payload["chart"]["result"][0]["meta"]["tradingPeriods"] =
+            p["chart"]["result"][0]["meta"]["tradingPeriods"]["regular"].clone();
+        let array_view = parse_chart_view(&array_payload).unwrap();
+        assert_eq!(array_view.regular_sessions, expected);
+
+        // Missing or malformed tradingPeriods -> empty list, wall-clock fallback stays.
+        let mut missing = p.clone();
+        missing["chart"]["result"][0]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tradingPeriods");
+        assert!(parse_chart_view(&missing).unwrap().regular_sessions.is_empty());
     }
 
     #[test]
