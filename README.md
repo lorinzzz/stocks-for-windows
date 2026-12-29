@@ -64,9 +64,9 @@ The live-network probe is ignored by default.
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-This builds the release binary, writes `dist\Stocks\` (`stocks.exe`,
-`stocks.ico`, `README.txt`) and refreshes the Desktop shortcut
-`Stocks.lnk`. Close the running app first: Windows locks the packaged exe.
+This builds the release binary and writes `dist\Stocks\` (`stocks.exe`,
+`stocks.ico`, `README.txt`). It does not create a Desktop or Start Menu
+shortcut. Close the running app first: Windows locks the packaged exe.
 
 For quick local testing, use the fast profile (no whole-program LTO, parallel
 codegen, incremental):
@@ -75,8 +75,7 @@ codegen, incremental):
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Fast
 ```
 
-It writes `dist\Stocks-fast\` and leaves the Desktop shortcut and the shipping
-package untouched.
+It writes `dist\Stocks-fast\` and leaves the shipping package untouched.
 
 For fast compile feedback without linking, `cargo check --locked` is much
 quicker than a build. Rust linters available here: `cargo clippy --locked

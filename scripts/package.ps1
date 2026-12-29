@@ -1,12 +1,12 @@
 # Builds the Stocks app and produces a repeatable distributable package:
-#   dist/Stocks/{stocks.exe, stocks.ico, README.txt}  +  Desktop\Stocks.lnk
+#   dist/Stocks/{stocks.exe, stocks.ico, README.txt}
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 #         powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -Fast
 # Idempotent: re-running rebuilds and overwrites the package in place.
 # -Fast uses the release-fast profile (no LTO, 16 codegen units, incremental)
-# and writes dist\Stocks-fast without touching the Desktop shortcut. Use it
-# while iterating; run without -Fast for the shipping build.
+# and writes dist\Stocks-fast. Use it while iterating; run without -Fast for
+# the shipping build. No Desktop or Start Menu shortcut is created.
 [CmdletBinding()]
 param([switch]$Fast)
 
@@ -83,36 +83,11 @@ Where your data lives
   Nothing else is written outside that folder.
 
 How to launch
-  Double-click stocks.exe in this folder, or use the Stocks shortcut on
-  your Desktop.
+  Double-click stocks.exe in this folder.
 '@
 Set-Content -Path (Join-Path $distDir 'README.txt') -Value $readme -Encoding UTF8
 Write-Host '    wrote: README.txt'
 
-# --- 3. Desktop shortcut ----------------------------------------------------
-if ($Fast) {
-    Write-Step 'Fast build: Desktop shortcut left untouched'
-    Write-Host "    run: $(Join-Path $distDir 'stocks.exe')"
-} else {
-    Write-Step 'Updating Desktop shortcut'
-    $desktop = [Environment]::GetFolderPath('Desktop')
-    $lnkPath = Join-Path $desktop 'Stocks.lnk'
-    $exeDst  = Join-Path $distDir 'stocks.exe'
-    $icoDst  = Join-Path $distDir 'stocks.ico'
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($lnkPath)
-    $shortcut.TargetPath       = $exeDst
-    $shortcut.WorkingDirectory = $distDir
-    $shortcut.IconLocation     = "$icoDst,0"
-    $shortcut.Description      = 'Stocks - desktop stock watchlist'
-    $shortcut.Save()
-    Write-Host "    saved: $lnkPath"
-    Write-Host "    target: $exeDst"
-    Write-Host "    icon:   $icoDst"
-}
-
 Write-Step 'Done'
 Write-Host "Package:  $distDir"
-if (-not $Fast) {
-    Write-Host "Shortcut: $lnkPath"
-}
+Write-Host "Run:      $(Join-Path $distDir 'stocks.exe')"
