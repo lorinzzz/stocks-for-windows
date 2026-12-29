@@ -851,6 +851,45 @@ fn display_exchange(raw: &str) -> String {
     }
 }
 
+/// Yahoo's daily/weekly/monthly responses can leave the newest bar's `close`
+/// null (while high/low/volume, or at least its timestamp, are present) even
+/// though `meta.regularMarketPrice` already carries the session's price.
+/// Aggregated payloads can also have a null-close bucket bar followed by a
+/// non-null trailing partial bar, both inside the current week/month. Use the
+/// meta price only when the bar and `regularMarketTime` fall in the same
+/// calendar bucket for the payload's `dataGranularity`, so a stale earlier bar
+/// never gets the current quote spliced onto it. Intraday ranges and bars with
+/// a non-null close are left untouched.
+fn trailing_meta_close(
+    bar_t_s: i64,
+    meta_t_s: i64,
+    meta_price: f64,
+    data_granularity: &str,
+    offset_sec: i32,
+) -> Option<f64> {
+    if !meta_price.is_finite() || meta_price <= 0.0 {
+        return None;
+    }
+    let offset_ms = (offset_sec as i64).checked_mul(1000)?;
+    let local_day = |t_s: i64| {
+        normalize_ts_ms(t_s)
+            .checked_add(offset_ms)
+            .map(|ms| ms.div_euclid(DAY_MS))
+    };
+    let bar_day = local_day(bar_t_s)?;
+    let meta_day = local_day(meta_t_s)?;
+    let same_bucket = match data_granularity {
+        "1d" => bar_day == meta_day,
+        "1wk" => monday_of(bar_day) == monday_of(meta_day),
+        "1mo" => match (year_month_of(bar_day), year_month_of(meta_day)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+        _ => false,
+    };
+    same_bucket.then_some(meta_price)
+}
+
 /// Parse a full chart JSON payload into a `ChartView`.
 fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
     let chart = payload
@@ -989,16 +1028,26 @@ fn parse_chart_view(payload: &Value) -> Result<ChartView, DataError> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let data_granularity = v_str(meta_v.and_then(|m| v_get(m, "dataGranularity"))).unwrap_or_default();
 
     let mut candles: Vec<Candle> = Vec::with_capacity(timestamps.len());
     for (i, ts) in timestamps.iter().enumerate() {
         let Some(t_s) = v_i64(Some(ts)) else { continue };
-        let Some(price) = v_f64(closes.get(i)) else {
+        let mut price = v_f64(closes.get(i)).filter(|p| p.is_finite() && *p > 0.0);
+        if price.is_none() {
+            if let (Some(meta_t), Some(meta_price)) = (regular_market_time_s, regular_price) {
+                price = trailing_meta_close(
+                    t_s,
+                    meta_t,
+                    meta_price,
+                    &data_granularity,
+                    gmtoffset_sec,
+                );
+            }
+        }
+        let Some(price) = price else {
             continue;
         };
-        if !price.is_finite() || price <= 0.0 {
-            continue;
-        }
         let volume = v_f64(volumes.get(i));
         let high = v_f64(highs.get(i)).filter(|v| v.is_finite() && *v > 0.0);
         let low = v_f64(lows.get(i)).filter(|v| v.is_finite() && *v > 0.0);
@@ -3166,5 +3215,347 @@ mod tests {
         assert_eq!(first.t_ms, utc_ms(2026, 11, 25, 14, 30)); // 09:30 EST
         approx(first.high.unwrap(), 353.8399963378906);
         approx(first.low.unwrap(), 347.70001220703125);
+    }
+
+    fn synth_two_bar_payload(
+        granularity: Option<&str>,
+        t0: i64,
+        t1: i64,
+        c0: Option<f64>,
+        c1: Option<f64>,
+        meta_time: i64,
+        meta_price: f64,
+    ) -> Value {
+        let js = |v: Option<f64>| v.map_or(Value::Null, |x| json!(x));
+        json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": "TEST",
+                        "gmtoffset": ET_OFFSET_S,
+                        "regularMarketPrice": meta_price,
+                        "chartPreviousClose": 214.111,
+                        "regularMarketTime": meta_time,
+                        "dataGranularity": granularity
+                    },
+                    "timestamp": [t0, t1],
+                    "indicators": {
+                        "quote": [{
+                            "open": [80.0, 83.46],
+                            "high": [91.51, 88.2779],
+                            "low": [86.44, 82.8],
+                            "close": [js(c0), js(c1)],
+                            "volume": [51_508_200.0, 72_615_005.0]
+                        }]
+                    }
+                }],
+                "error": null
+            }
+        })
+    }
+
+    #[test]
+    fn trailing_null_daily_close_uses_meta_price() {
+        // Mon 2026-12-28: real range=3mo&interval=1d shape from query1 — the
+        // newest bar has high/low/volume but close=null while meta already has
+        // the official regularMarketPrice.
+        let prev = et_s(10, REG_OPEN_S); // Thu Dec 24 09:30 ET
+        let today = et_s(14, REG_OPEN_S); // Mon Dec 28 09:30 ET
+        let meta_time = et_s(14, REG_CLOSE_S); // Mon Dec 28 16:00 ET
+        let payload = synth_two_bar_payload(
+            Some("1d"),
+            prev,
+            today,
+            Some(87.46),
+            None,
+            meta_time,
+            87.70,
+        );
+        let (series, offset) =
+            parse_series_payload(&payload, "SNDK", ChartRange::M3, meta_time * 1000).unwrap();
+        assert_eq!(offset, Some(ET_OFFSET_S));
+        assert_eq!(series.candles.len(), 2);
+        assert_eq!(
+            *series.candles.last().unwrap(),
+            Candle {
+                t_ms: today * 1000,
+                price: 87.70,
+                volume: Some(72_615_005.0),
+                high: Some(88.2779),
+                low: Some(82.8),
+            }
+        );
+        assert_eq!(series.chart_previous_close, Some(214.111));
+
+        // A mutual-fund-style bar can have no OHLC/volume at all; the meta
+        // price still completes today's close when the bucket matches.
+        let mut fund = payload.clone();
+        fund["chart"]["result"][0]["indicators"]["quote"][0]["high"][1] = Value::Null;
+        fund["chart"]["result"][0]["indicators"]["quote"][0]["low"][1] = Value::Null;
+        fund["chart"]["result"][0]["indicators"]["quote"][0]["volume"][1] = Value::Null;
+        fund["chart"]["result"][0]["meta"]["regularMarketPrice"] = json!(257.6);
+        let (fund_series, _) =
+            parse_series_payload(&fund, "FXAIX", ChartRange::M3, meta_time * 1000).unwrap();
+        assert_eq!(
+            *fund_series.candles.last().unwrap(),
+            Candle {
+                t_ms: today * 1000,
+                price: 257.6,
+                volume: None,
+                high: None,
+                low: None,
+            }
+        );
+    }
+
+    #[test]
+    fn trailing_null_close_matches_weekly_and_monthly_buckets() {
+        // Weekly: bar stamped Mon Dec 28 00:00 ET while meta time is Wed
+        // Dec 30 16:00 ET — same week bucket, so the null-close weekly bar is kept.
+        let prev_week = et_s(7, 0);
+        let this_week = et_s(14, 0);
+        let meta_wed = et_s(16, REG_CLOSE_S);
+        let weekly = synth_two_bar_payload(
+            Some("1wk"),
+            prev_week,
+            this_week,
+            Some(87.46),
+            None,
+            meta_wed,
+            87.70,
+        );
+        let (w, _) = parse_series_payload(&weekly, "SNDK", ChartRange::Y2, meta_wed * 1000).unwrap();
+        assert_eq!(w.candles.len(), 2);
+        assert_eq!(w.candles[1].t_ms, this_week * 1000);
+        approx(w.candles[1].price, 87.70);
+        assert_eq!(w.candles[1].high, Some(88.2779));
+        assert_eq!(w.candles[1].low, Some(82.8));
+        assert_eq!(w.candles[1].volume, Some(72_615_005.0));
+
+        // Meta time in the previous week must NOT backfill the next week's bar.
+        let prior_sun = et_s(13, REG_CLOSE_S);
+        let mismatch = synth_two_bar_payload(
+            Some("1wk"),
+            prev_week,
+            this_week,
+            Some(87.46),
+            None,
+            prior_sun,
+            87.70,
+        );
+        let (w_mismatch, _) =
+            parse_series_payload(&mismatch, "SNDK", ChartRange::Y2, prior_sun * 1000).unwrap();
+        assert_eq!(w_mismatch.candles.len(), 1);
+        assert_eq!(w_mismatch.candles[0].t_ms, prev_week * 1000);
+
+        // Monthly: Dec 1 bucket matches Dec 28 meta time; Jan meta time does not.
+        let prev_month = et_s(-43, 0);
+        let this_month = et_s(-13, 0);
+        let meta_dec = et_s(14, REG_CLOSE_S);
+        let monthly = synth_two_bar_payload(
+            Some("1mo"),
+            prev_month,
+            this_month,
+            Some(87.46),
+            None,
+            meta_dec,
+            87.70,
+        );
+        let (m, _) =
+            parse_series_payload(&monthly, "SNDK", ChartRange::Y10, meta_dec * 1000).unwrap();
+        assert_eq!(m.candles.len(), 2);
+        assert_eq!(m.candles[1].t_ms, this_month * 1000);
+        approx(m.candles[1].price, 87.70);
+
+        let meta_jan = et_s(21, REG_CLOSE_S);
+        let monthly_mismatch = synth_two_bar_payload(
+            Some("1mo"),
+            prev_month,
+            this_month,
+            Some(87.46),
+            None,
+            meta_jan,
+            87.70,
+        );
+        let (m_mismatch, _) =
+            parse_series_payload(&monthly_mismatch, "SNDK", ChartRange::Y10, meta_jan * 1000)
+                .unwrap();
+        assert_eq!(m_mismatch.candles.len(), 1);
+    }
+
+    #[test]
+    fn trailing_close_backfill_only_fills_missing_close_in_matching_bucket() {
+        let prev = et_s(10, REG_OPEN_S);
+        let today = et_s(14, REG_OPEN_S);
+        let meta_time = et_s(14, REG_CLOSE_S);
+
+        // A present trailing close always wins over meta.regularMarketPrice.
+        let present = synth_two_bar_payload(
+            Some("1d"),
+            prev,
+            today,
+            Some(87.46),
+            Some(86.90),
+            meta_time,
+            87.70,
+        );
+        let view = parse_chart_view(&present).unwrap();
+        assert_eq!(view.candles.len(), 2);
+        approx(view.candles[1].price, 86.90);
+
+        // Daily bucket mismatch (meta time next day) -> trailing null skipped.
+        let next_day = et_s(15, REG_CLOSE_S);
+        let stale = synth_two_bar_payload(
+            Some("1d"),
+            prev,
+            today,
+            Some(87.46),
+            None,
+            next_day,
+            87.70,
+        );
+        assert_eq!(parse_chart_view(&stale).unwrap().candles.len(), 1);
+
+        // Intraday granularity, missing granularity, and non-positive meta
+        // prices are never backfilled.
+        let intraday = synth_two_bar_payload(
+            Some("5m"),
+            prev,
+            today,
+            Some(87.46),
+            None,
+            meta_time,
+            87.70,
+        );
+        assert_eq!(parse_chart_view(&intraday).unwrap().candles.len(), 1);
+        let no_gran = synth_two_bar_payload(None, prev, today, Some(87.46), None, meta_time, 87.70);
+        assert_eq!(parse_chart_view(&no_gran).unwrap().candles.len(), 1);
+        let zero_price = synth_two_bar_payload(
+            Some("1d"),
+            prev,
+            today,
+            Some(87.46),
+            None,
+            meta_time,
+            0.0,
+        );
+        assert_eq!(parse_chart_view(&zero_price).unwrap().candles.len(), 1);
+
+        // A non-trailing null close is still skipped (only the newest bar may
+        // be completed from meta).
+        let middle_payload = json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": "TEST",
+                        "gmtoffset": ET_OFFSET_S,
+                        "regularMarketPrice": 87.70,
+                        "regularMarketTime": meta_time,
+                        "dataGranularity": "1d"
+                    },
+                    "timestamp": [prev, today],
+                    "indicators": { "quote": [{ "close": [null, 87.70] }] }
+                }],
+                "error": null
+            }
+        });
+        let middle = parse_chart_view(&middle_payload).unwrap();
+        assert_eq!(middle.candles.len(), 1);
+        assert_eq!(middle.candles[0].t_ms, today * 1000);
+    }
+
+    #[test]
+    fn null_close_bucket_before_partial_bar_is_recovered_and_folded() {
+        use chrono::{TimeZone, Utc};
+        let utc_s = |y, m, d, h, min| {
+            Utc.with_ymd_and_hms(y, m, d, h, min, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let prev_week = utc_s(2026, 12, 21, 0, 0);
+        let cur_week = utc_s(2026, 12, 28, 0, 0);
+        let partial = utc_s(2026, 12, 29, 1, 8);
+        let meta_t = partial;
+
+        // Real BTC-USD range=max shape: Monday's weekly bucket has open/high/
+        // low/volume but close=null, followed by a non-null trailing partial
+        // bar carrying the same week's data at the live timestamp.
+        let weekly = json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": "BTC-USD",
+                        "gmtoffset": 0,
+                        "regularMarketPrice": 48911.97,
+                        "chartPreviousClose": 465.864,
+                        "regularMarketTime": meta_t,
+                        "dataGranularity": "1wk"
+                    },
+                    "timestamp": [prev_week, cur_week, partial],
+                    "indicators": { "quote": [{
+                        "open": [46406.33, 48965.51, 48965.51],
+                        "high": [50651.16, 49030.83203125, 49030.83203125],
+                        "low": [44472.09, 48886.203125, 48886.203125],
+                        "close": [49236.99, null, 48911.97],
+                        "volume": [166276580335.0, 21307492352.0, 21307492352.0]
+                    }] }
+                }],
+                "error": null
+            }
+        });
+        let view = parse_chart_view(&weekly).unwrap();
+        assert_eq!(view.candles.len(), 3);
+        assert_eq!(view.candles[1].t_ms, cur_week * 1000);
+        approx(view.candles[1].price, 48911.97);
+        approx(view.candles[1].high.unwrap(), 49030.83203125);
+        approx(view.candles[1].low.unwrap(), 48886.203125);
+
+        let (series, _) =
+            parse_series_payload(&weekly, "BTC-USD", ChartRange::Y2, meta_t * 1000).unwrap();
+        assert_eq!(series.candles.len(), 2);
+        let last = series.candles.last().unwrap();
+        assert_eq!(last.t_ms, cur_week * 1000);
+        approx(last.price, 48911.97);
+        approx(last.high.unwrap(), 49030.83203125);
+        approx(last.low.unwrap(), 48886.203125);
+        // Bucket and partial carry the same volume; folding must not double it.
+        assert_eq!(last.volume, Some(21307492352.0));
+
+        // Same shape on a monthly payload: December's bucket close=null and a
+        // late-December partial bar both land on the December bucket.
+        let nov_bucket = utc_s(2026, 11, 1, 0, 0);
+        let dec_bucket = utc_s(2026, 12, 1, 0, 0);
+        let monthly = json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": "BTC-USD",
+                        "gmtoffset": 0,
+                        "regularMarketPrice": 48911.97,
+                        "chartPreviousClose": 973.497,
+                        "regularMarketTime": meta_t,
+                        "dataGranularity": "1mo"
+                    },
+                    "timestamp": [nov_bucket, dec_bucket, partial],
+                    "indicators": { "quote": [{
+                        "open": [41000.0, 48965.51, 48965.51],
+                        "high": [52000.0, 49030.83203125, 49030.83203125],
+                        "low": [39000.0, 48886.203125, 48886.203125],
+                        "close": [49297.64453125, null, 48911.97],
+                        "volume": [200000000000.0, 21307492352.0, 21307492352.0]
+                    }] }
+                }],
+                "error": null
+            }
+        });
+        let (m, _) =
+            parse_series_payload(&monthly, "BTC-USD", ChartRange::Y10, meta_t * 1000).unwrap();
+        assert_eq!(m.candles.len(), 2);
+        let last = m.candles.last().unwrap();
+        assert_eq!(last.t_ms, dec_bucket * 1000);
+        approx(last.price, 48911.97);
+        approx(last.high.unwrap(), 49030.83203125);
+        approx(last.low.unwrap(), 48886.203125);
+        assert_eq!(last.volume, Some(21307492352.0));
     }
 }
