@@ -66,21 +66,28 @@ Copy-Item -Path $icoSrc -Destination (Join-Path $distDir 'stocks.ico') -Force
 Write-Host '    copied: stocks.exe, stocks.ico'
 
 $readme = @'
-Stocks - desktop stock watchlist for Windows
-============================================
+Stocks for Windows - macOS Stocks-style watchlist for Windows
+=============================================================
 
 What it is
-  A macOS Stocks-style desktop app built with Rust + Slint: watchlists,
-  quotes, charts and a detail pane for every symbol.
+  A native desktop app built with Rust + Slint: watchlists, quotes, charts,
+  stats, news and tabs.
 
 Data source
   Quotes, charts and symbol search come from Yahoo Finance's public
-  endpoints. An internet connection is required for live data.
+  endpoints; news comes from Yahoo Finance and CNBC feeds. An internet
+  connection is required for live data.
+
+Disclaimer
+  Unofficial project, not affiliated with or endorsed by Apple Inc. Market data
+  may be delayed or inaccurate. For personal viewing only - not financial
+  advice; no warranty. Built with the help of AI coding assistants. See the
+  repository README for details. Licensed under GPL-3.0.
 
 Where your data lives
-  Watchlists are stored locally on this machine at:
-    %APPDATA%\stocks\watchlists.json
-  Nothing else is written outside that folder.
+  Watchlists and settings are stored locally at:
+    %APPDATA%\stocks\
+  No account is needed and no telemetry is collected.
 
 How to launch
   Double-click stocks.exe in this folder.

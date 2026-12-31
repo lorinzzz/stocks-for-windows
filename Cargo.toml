@@ -2,6 +2,9 @@
 name = "stocks"
 version = "0.1.0"
 edition = "2021"
+description = "A macOS Stocks-style watchlist for Windows"
+license = "GPL-3.0-only"
+repository = "https://github.com/lorinzzz/stocks-for-windows"
 
 [dependencies]
 slint = { version = "1.19", features = ["mcp"] }

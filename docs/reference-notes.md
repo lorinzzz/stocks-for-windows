@@ -4,12 +4,11 @@ Compiled 2026-12-18 from the Apple Stocks User Guide (macOS 27), official
 screenshots and the macOS 13 Ventura tutorial video. **Updated 2026-12-20:** the
 Windows clone has shipped, so this revision records how the open questions were
 resolved and what the app actually renders. Checked against `ui/*.slint` and
-`src/*.rs` at commit `a44a881` on branch `docs/fidelity-sync`. Where the Mac
-reference and the shipped app differ, the shipped behavior is stated.
-Documentation callouts in the screenshots are NOT app UI.
+`src/*.rs`. Where the Mac reference and the shipped app differ, the shipped
+behavior is stated. Documentation callouts in the screenshots are NOT app UI.
 
-Sources: reference stills and video frames analyzed at
-`C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs`.
+Sources: reference stills and video frames from the Apple Stocks User Guide
+and a macOS tutorial video.
 
 ## 1. Sidebar
 

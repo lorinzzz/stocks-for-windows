@@ -4,10 +4,9 @@ A desktop clone of the macOS Stocks app (macOS 27 "Golden Gate"), **dark mode on
 Apple's Stocks User Guide is the behavioral reference; this document records what the
 Windows app actually ships.
 
-> Status (2026-12-20): **shipped**. Verified against `ui/*.slint` and `src/*.rs` at
-> commit `a44a881` on branch `docs/fidelity-sync`. Where the original Apple-derived
-> brief and the implementation disagreed, the implementation is documented here.
-> All measurements are logical pixels.
+> Status: **shipped**. Verified against `ui/*.slint` and `src/*.rs`. Where the
+> original brief and the implementation disagreed, the implementation is
+> documented here. All measurements are logical pixels.
 
 ---
 
@@ -294,5 +293,6 @@ Not shipped (deferred):
 - Read and share business news — https://support.apple.com/guide/stocks/read-and-share-business-news-st220531654a/mac
 - Keyboard shortcuts and gestures — https://support.apple.com/guide/stocks/keyboard-shortcuts-and-gestures-stcdfbb99e90/mac
 
-Reference screenshots used during the build (main window, range selector, hover
-point, custom range) were analyzed at `C:\Users\<you>\AppData\Local\Temp\opencode\stocks-refs`.
+Reference screenshots from the Apple Stocks User Guide were used during the
+build to verify layout and interaction (main window, range selector, hover
+point, custom range).
